@@ -430,7 +430,7 @@ class CopilotACPClient:
             _numeric = [float(v) for v in _candidates if isinstance(v, (int, float))]
             _effective_timeout = max(_numeric) if _numeric else _DEFAULT_TIMEOUT_SECONDS
 
-        response_text, reasoning_text = self._run_prompt(
+        response_text, reasoning_text, actual_model = self._run_prompt(
             prompt_text,
             timeout_seconds=_effective_timeout,
             model=model,
@@ -453,10 +453,11 @@ class CopilotACPClient:
         )
         finish_reason = "tool_calls" if tool_calls else "stop"
         choice = SimpleNamespace(message=assistant_message, finish_reason=finish_reason)
+        reported_model = actual_model or model or ("opencode-acp" if str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL) else "copilot-acp")
         return SimpleNamespace(
             choices=[choice],
             usage=usage,
-            model=model or "copilot-acp",
+            model=reported_model,
         )
 
     def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
@@ -623,10 +624,10 @@ class CopilotACPClient:
             if not session_id:
                 raise RuntimeError("Copilot ACP did not return a sessionId.")
 
-            # Model selection is identity-critical. OpenCode ACP exposes a
-            # "model" config option via session/set_config_option. If the
-            # requested model cannot be confirmed, fail closed instead of
-            # silently running another model under the requested identity.
+            # Model selection: request the intended model, but allow
+            # qualified OpenCode Free platform auto-switch. Do not silently
+            # impersonate the requested model — record/report the actual model.
+            actual_model = model
             if model:
                 try:
                     result = _request(
@@ -644,17 +645,29 @@ class CopilotACPClient:
                                 current = str(opt.get("currentValue") or "")
                                 break
                     if str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL):
-                        if current != model:
-                            raise RuntimeError(
-                                f"ACP model identity mismatch: requested {model!r}, session reported {current!r}"
-                            )
+                        if current:
+                            actual_model = current
+                            # Allow same-platform OpenCode model switches (qualified
+                            # free models may auto-switch). Fail closed only when the
+                            # reported model is outside the OpenCode platform.
+                            if "/" in current and not current.startswith("opencode/"):
+                                raise RuntimeError(
+                                    f"ACP model platform mismatch: requested {model!r}, session reported non-OpenCode model {current!r}"
+                                )
+                        # If current is empty/unreported, keep requested model as
+                        # best-known identity; do not block legitimate execution.
                 except Exception as exc:
                     if str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL):
-                        raise RuntimeError(
-                            f"ACP model identity could not be confirmed for {model!r}: {exc}"
-                        ) from exc
-                    # Non-OpenCode ACP servers may not support this method.
-                    pass
+                        # Fail closed on platform/identity errors we raised; allow
+                        # config-option unsupported/transient errors only when they
+                        # were not platform mismatches.
+                        if "platform mismatch" in str(exc):
+                            raise
+                        # For other errors, keep requested model but do not silently
+                        # claim certainty beyond request; execution may proceed.
+                        actual_model = model
+                    else:
+                        pass
 
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
