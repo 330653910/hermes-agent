@@ -14683,6 +14683,48 @@ def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
     )
 
 
+def _kanban_block_on_dead_end(last_message=None) -> None:
+    """Block a dispatched kanban card that its worker left running.
+
+    Only acts for dispatcher-spawned workers (``HERMES_KANBAN_TASK`` set) whose
+    card is still ``running`` after the single-query turn returned — i.e. the
+    worker ended by talking instead of calling ``kanban_complete`` /
+    ``kanban_block``. Recording a block with the worker's own closing text is
+    the honest terminal state; without it the dispatcher sees a clean exit, calls
+    it a protocol violation, and burns the card's failure budget.
+    """
+    task_id = os.environ.get("HERMES_KANBAN_TASK")
+    if not task_id:
+        return
+    try:
+        from hermes_cli import kanban_db as _kb
+
+        conn = _kb.connect()
+        try:
+            task = _kb.get_task(conn, task_id)
+            if task is None or getattr(task, "status", None) != "running":
+                return
+            detail = " ".join(str(last_message or "").split())[:600]
+            reason = "worker ended its turn without kanban_complete/kanban_block"
+            if detail:
+                reason = f"{reason}; last message: {detail}"
+            run_id = os.environ.get("HERMES_KANBAN_RUN_ID")
+            _kb.block_task(
+                conn,
+                task_id,
+                reason=reason,
+                expected_run_id=int(run_id) if run_id and run_id.isdigit() else None,
+            )
+            print(
+                f"[kanban] {task_id} left running by the worker — recorded as blocked",
+                file=sys.stderr,
+            )
+        finally:
+            conn.close()
+    except Exception as _dead_end_exc:  # never break the run over bookkeeping
+        logger.debug("kanban dead-end block failed: %s", _dead_end_exc)
+
+
 def main(
     query: str = None,
     q: str = None,
@@ -15171,7 +15213,16 @@ def main(
                 # Surface security advisories before the agent runs — short
                 # banner, doesn't depend on the welcome banner being shown.
                 cli._show_security_advisories()
-                cli.chat(query, images=single_query_images or None)
+                _final_message = cli.chat(query, images=single_query_images or None)
+                # A dispatcher-spawned worker is headless: if it ends the turn
+                # by *talking* (asking a clarifying question, reporting a
+                # half-finished result) instead of calling
+                # kanban_complete/kanban_block, the card stays 'running' and
+                # the dispatcher later classifies the clean exit as a protocol
+                # violation and trips its circuit breaker. Turn that dead end
+                # into an honest block carrying the worker's own last words so
+                # the card is actionable instead of silently looped.
+                _kanban_block_on_dead_end(_final_message)
                 cli._print_exit_summary()
         finally:
             _finalize_single_query(cli)
