@@ -25,6 +25,7 @@ from agent.file_safety import get_read_block_error, is_write_denied
 from agent.redact import redact_sensitive_text
 
 ACP_MARKER_BASE_URL = "acp://copilot"
+ACP_OPENCODE_BASE_URL = "acp://opencode"
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
@@ -53,7 +54,31 @@ def _is_gh_copilot_deprecation_message(stderr_text: str) -> bool:
     return any(marker in lower for marker in _DEPRECATION_MARKERS)
 
 
-def _resolve_command() -> str:
+def _resolve_command(base_url: str | None = None) -> str:
+    if str(base_url or "").startswith(ACP_OPENCODE_BASE_URL):
+        explicit = (
+            os.getenv("HERMES_OPENCODE_ACP_COMMAND", "").strip()
+            or os.getenv("OPENCODE_CLI_PATH", "").strip()
+        )
+        if explicit:
+            return explicit
+        # Prefer the installed OpenCode desktop CLI; fall back to PATH.
+        from pathlib import Path as _Path
+        desktop_cli = _Path.home() / "Library/Application Support/ai.opencode.desktop/cli"
+        if desktop_cli.is_dir():
+            try:
+                candidates = sorted(
+                    (p for p in desktop_cli.iterdir() if p.is_dir()),
+                    key=lambda p: p.name,
+                    reverse=True,
+                )
+                for candidate in candidates:
+                    binary = candidate / "opencode-cli"
+                    if binary.is_file():
+                        return str(binary)
+            except Exception:
+                pass
+        return "opencode"
     return (
         os.getenv("HERMES_COPILOT_ACP_COMMAND", "").strip()
         or os.getenv("COPILOT_CLI_PATH", "").strip()
@@ -61,7 +86,12 @@ def _resolve_command() -> str:
     )
 
 
-def _resolve_args() -> list[str]:
+def _resolve_args(base_url: str | None = None) -> list[str]:
+    if str(base_url or "").startswith(ACP_OPENCODE_BASE_URL):
+        raw = os.getenv("HERMES_OPENCODE_ACP_ARGS", "").strip()
+        if not raw:
+            return ["acp"]
+        return shlex.split(raw)
     raw = os.getenv("HERMES_COPILOT_ACP_ARGS", "").strip()
     if not raw:
         return ["--acp", "--stdio"]
@@ -340,11 +370,11 @@ class CopilotACPClient:
         args: list[str] | None = None,
         **_: Any,
     ):
-        self.api_key = api_key or "copilot-acp"
         self.base_url = base_url or ACP_MARKER_BASE_URL
+        self.api_key = api_key or ("opencode-acp" if str(self.base_url).startswith(ACP_OPENCODE_BASE_URL) else "copilot-acp")
         self._default_headers = dict(default_headers or {})
-        self._acp_command = acp_command or command or _resolve_command()
-        self._acp_args = list(acp_args or args or _resolve_args())
+        self._acp_command = acp_command or command or _resolve_command(self.base_url)
+        self._acp_args = list(acp_args or args or _resolve_args(self.base_url))
         self._acp_cwd = str(Path(acp_cwd or os.getcwd()).resolve())
         self.chat = _ACPChatNamespace(self)
         self.is_closed = False
@@ -403,6 +433,7 @@ class CopilotACPClient:
         response_text, reasoning_text = self._run_prompt(
             prompt_text,
             timeout_seconds=_effective_timeout,
+            model=model,
         )
 
         tool_calls, cleaned_text = _extract_tool_calls_from_text(response_text)
@@ -428,8 +459,32 @@ class CopilotACPClient:
             model=model or "copilot-acp",
         )
 
-    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float) -> tuple[str, str]:
+    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
+        if str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL) and not model:
+            raise RuntimeError("OpenCode ACP requires an explicit model; refusing to run with ambiguous model identity")
+        staged_opencode_dir: Path | None = None
         try:
+            # Thin execution boundary: for OpenCode ACP, stage a restrictive
+            # project config in the task cwd so the spawned agent cannot escape
+            # to external directories. Do not overwrite an existing .opencode.
+            if str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL):
+                opencode_dir = Path(self._acp_cwd) / ".opencode"
+                config_path = opencode_dir / "opencode.json"
+                if not opencode_dir.exists():
+                    try:
+                        opencode_dir.mkdir(mode=0o700)
+                        config_path.write_text(
+                            json.dumps({
+                                "permission": {
+                                    "external_directory": "deny",
+                                }
+                            }) + "\n",
+                            encoding="utf-8",
+                        )
+                        staged_opencode_dir = opencode_dir
+                    except Exception:
+                        staged_opencode_dir = None
+
             proc = subprocess.Popen(
                 [self._acp_command] + self._acp_args,
                 stdin=subprocess.PIPE,
@@ -568,6 +623,39 @@ class CopilotACPClient:
             if not session_id:
                 raise RuntimeError("Copilot ACP did not return a sessionId.")
 
+            # Model selection is identity-critical. OpenCode ACP exposes a
+            # "model" config option via session/set_config_option. If the
+            # requested model cannot be confirmed, fail closed instead of
+            # silently running another model under the requested identity.
+            if model:
+                try:
+                    result = _request(
+                        "session/set_config_option",
+                        {
+                            "sessionId": session_id,
+                            "configId": "model",
+                            "value": model,
+                        },
+                    )
+                    current = None
+                    if isinstance(result, dict):
+                        for opt in (result.get("configOptions") or []):
+                            if isinstance(opt, dict) and opt.get("id") == "model":
+                                current = str(opt.get("currentValue") or "")
+                                break
+                    if str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL):
+                        if current != model:
+                            raise RuntimeError(
+                                f"ACP model identity mismatch: requested {model!r}, session reported {current!r}"
+                            )
+                except Exception as exc:
+                    if str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL):
+                        raise RuntimeError(
+                            f"ACP model identity could not be confirmed for {model!r}: {exc}"
+                        ) from exc
+                    # Non-OpenCode ACP servers may not support this method.
+                    pass
+
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
             _request(
@@ -586,6 +674,12 @@ class CopilotACPClient:
             )
             return "".join(text_parts), "".join(reasoning_parts)
         finally:
+            if staged_opencode_dir is not None:
+                try:
+                    import shutil
+                    shutil.rmtree(staged_opencode_dir, ignore_errors=True)
+                except Exception:
+                    pass
             self.close()
 
     def _handle_server_message(
