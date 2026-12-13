@@ -16,19 +16,70 @@ import pytest
 # Shared fixture — mirrors test_kanban_tools.py
 # ---------------------------------------------------------------------------
 
-@pytest.fixture
-def worker_env(monkeypatch, tmp_path):
-    """Isolated HERMES_HOME with a running task; returns the task id."""
+# Self-contained isolation: HERMES_KANBAN_DB (highest precedence in
+# kanban_db.kanban_db_path()) must be pinned before importing hermes_cli
+# kanban modules.  Works even when this file is copied to tests_tools/
+# where tests/conftest.py does not apply.
+_KANBAN_PATH_ENV_KEYS = (
+    "HERMES_KANBAN_DB",
+    "HERMES_KANBAN_BOARD",
+    "HERMES_KANBAN_HOME",
+    "HERMES_KANBAN_WORKSPACES_ROOT",
+    "HERMES_KANBAN_LOGS_ROOT",
+    "HERMES_KANBAN_TASK",
+    "HERMES_KANBAN_WORKSPACE",
+    "HERMES_KANBAN_RUN_ID",
+    "HERMES_KANBAN_CLAIM_LOCK",
+    "HERMES_KANBAN_DISPATCH_IN_GATEWAY",
+    "HERMES_SESSION_ID",
+)
+
+
+def _isolated_kanban_env(monkeypatch, tmp_path):
+    """Pin every kanban path override to tmp_path, then fail closed before
+    any DB is opened if the resolved path is not the temp DB."""
+    import os
+    from pathlib import Path
+
     home = tmp_path / ".hermes"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
+    kanban_dir = home / "kanban"
+    kanban_dir.mkdir(exist_ok=True)
+    worktrees = home / "worktrees"
+    worktrees.mkdir(exist_ok=True)
+    db = kanban_dir / "kanban.db"
+
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
-    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
-    from pathlib import Path as _Path
-    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    for key in _KANBAN_PATH_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db))
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(worktrees))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
     from hermes_cli import kanban_db as kb
+    resolved = Path(kb.kanban_db_path()).resolve()
+    expected = db.resolve()
+    if resolved != expected or not resolved.is_relative_to(tmp_path.resolve()):
+        raise AssertionError(
+            "KANBAN_TEST_DB_NOT_ISOLATED: refusing to open DB at "
+            f"{resolved}; expected {expected} under {tmp_path}"
+        )
     kb._INITIALIZED_PATHS.clear()
+    return home, db
+
+
+def _isolated_child_env():
+    """Explicit environment to pass to any subprocess spawned by a test."""
+    import os
+    return dict(os.environ)
+
+
+@pytest.fixture
+def worker_env(monkeypatch, tmp_path):
+    """Isolated HERMES_HOME + temp kanban DB with a running task."""
+    _isolated_kanban_env(monkeypatch, tmp_path)
+    from hermes_cli import kanban_db as kb
     kb.init_db()
     conn = kb.connect()
     try:

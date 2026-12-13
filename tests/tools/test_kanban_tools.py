@@ -146,20 +146,78 @@ def test_kanban_tools_visible_with_toolset_config(monkeypatch, tmp_path):
 # Handler happy paths
 # ---------------------------------------------------------------------------
 
-@pytest.fixture
-def worker_env(monkeypatch, tmp_path):
-    """Simulate being a worker: HERMES_HOME isolated, HERMES_KANBAN_TASK set
-    after we've created the task."""
+# Kanban path overrides a dispatched worker may inherit.  HERMES_KANBAN_DB
+# has the highest precedence in kanban_db.kanban_db_path(), so setting only
+# HERMES_HOME is NOT isolation: a test copy run outside tests/ (no conftest)
+# would silently read/write the production ~/.hermes/kanban.db.
+_KANBAN_PATH_ENV_KEYS = (
+    "HERMES_KANBAN_DB",
+    "HERMES_KANBAN_BOARD",
+    "HERMES_KANBAN_HOME",
+    "HERMES_KANBAN_WORKSPACES_ROOT",
+    "HERMES_KANBAN_LOGS_ROOT",
+    "HERMES_KANBAN_TASK",
+    "HERMES_KANBAN_WORKSPACE",
+    "HERMES_KANBAN_RUN_ID",
+    "HERMES_KANBAN_CLAIM_LOCK",
+    "HERMES_KANBAN_DISPATCH_IN_GATEWAY",
+    "HERMES_SESSION_ID",
+)
+
+
+def _isolated_kanban_env(monkeypatch, tmp_path):
+    """Pin every kanban path override to tmp_path BEFORE importing any
+    hermes_cli kanban module or opening a connection.
+
+    Self-contained by design: this file must stay safe when copied to a
+    tests_tools/ directory where tests/conftest.py's hermetic env fixture
+    does not apply.  Returns (home, db_path).
+    """
+    import os
+    from pathlib import Path
+
     home = tmp_path / ".hermes"
-    home.mkdir()
+    home.mkdir(exist_ok=True)
+    kanban_dir = home / "kanban"
+    kanban_dir.mkdir(exist_ok=True)
+    worktrees = home / "worktrees"
+    worktrees.mkdir(exist_ok=True)
+    db = kanban_dir / "kanban.db"
+
     monkeypatch.setenv("HERMES_HOME", str(home))
     monkeypatch.setenv("HERMES_PROFILE", "test-worker")
-    monkeypatch.delenv("HERMES_SESSION_ID", raising=False)
-    from pathlib import Path as _Path
-    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    for key in _KANBAN_PATH_ENV_KEYS:
+        monkeypatch.delenv(key, raising=False)
+    # Set after clearing so an inherited production path can never win.
+    monkeypatch.setenv("HERMES_KANBAN_DB", str(db))
+    monkeypatch.setenv("HERMES_KANBAN_WORKSPACES_ROOT", str(worktrees))
+    monkeypatch.setattr(Path, "home", lambda: tmp_path)
 
+    # Fail closed BEFORE init_db()/connect() opens anything: resolve the
+    # exact path production code will use and require it to be our temp DB.
     from hermes_cli import kanban_db as kb
+    resolved = Path(kb.kanban_db_path()).resolve()
+    expected = db.resolve()
+    if resolved != expected or not resolved.is_relative_to(tmp_path.resolve()):
+        raise AssertionError(
+            "KANBAN_TEST_DB_NOT_ISOLATED: refusing to open DB at "
+            f"{resolved}; expected {expected} under {tmp_path}"
+        )
     kb._INITIALIZED_PATHS.clear()
+    return home, db
+
+
+def _isolated_child_env():
+    """Explicit environment to pass to any subprocess spawned by a test."""
+    import os
+    return dict(os.environ)
+
+
+@pytest.fixture
+def worker_env(monkeypatch, tmp_path):
+    """Simulate being a worker with a fully isolated temp kanban DB."""
+    _isolated_kanban_env(monkeypatch, tmp_path)
+    from hermes_cli import kanban_db as kb
     kb.init_db()
     conn = kb.connect()
     try:
@@ -614,6 +672,49 @@ def test_block_rejects_empty_reason(worker_env):
     for bad in ["", "   ", None]:
         out = kt._handle_block({"reason": bad})
         assert json.loads(out).get("error")
+
+
+def test_block_rejects_unverified_review_layer_revocation(worker_env):
+    """A tool-revocation claim with no real denial must not park the card."""
+    from hermes_cli.tool_state import clear_tool_denials
+    clear_tool_denials()
+
+    from tools import kanban_tools as kt
+    out = kt._handle_block({
+        "reason": "Tool access denied by review layer: terminal/write_file/patch revoked",
+    })
+    d = json.loads(out)
+    assert "BLOCK_REASON_UNVERIFIED" in d.get("error", "")
+
+    from hermes_cli import kanban_db as kb
+    conn = kb.connect()
+    try:
+        assert kb.get_task(conn, worker_env).status == "running"
+    finally:
+        conn.close()
+
+
+def test_block_allows_revocation_with_recorded_denial(worker_env):
+    """A real pre-tool denial still permits an honest block."""
+    from hermes_cli.tool_state import record_tool_denial, clear_tool_denials
+    clear_tool_denials()
+    record_tool_denial(
+        "terminal",
+        "Background review denied non-whitelisted tool: terminal. Only memory/skill tools are allowed.",
+    )
+
+    from tools import kanban_tools as kt
+    out = kt._handle_block({
+        "reason": "Tool access denied by review layer: terminal/write_file/patch revoked",
+    })
+    assert json.loads(out).get("ok") is True
+
+    from hermes_cli import kanban_db as kb
+    conn = kb.connect()
+    try:
+        assert kb.get_task(conn, worker_env).status == "blocked"
+    finally:
+        conn.close()
 
 
 def test_heartbeat_happy_path(worker_env):
@@ -1456,15 +1557,9 @@ def test_worker_complete_rejects_stale_run_id(worker_env, monkeypatch):
 def test_orchestrator_complete_any_task_allowed(monkeypatch, tmp_path):
     """Orchestrator profiles (no HERMES_KANBAN_TASK) can still complete
     any task via explicit task_id. The check only applies to workers."""
-    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
-    home = tmp_path / ".hermes"
-    home.mkdir()
-    monkeypatch.setenv("HERMES_HOME", str(home))
-    from pathlib import Path as _P
-    monkeypatch.setattr(_P, "home", lambda: tmp_path)
-
+    # Self-contained isolation: this test also runs from tests_tools/.
+    _isolated_kanban_env(monkeypatch, tmp_path)
     from hermes_cli import kanban_db as kb
-    kb._INITIALIZED_PATHS.clear()
     kb.init_db()
     conn = kb.connect()
     try:
