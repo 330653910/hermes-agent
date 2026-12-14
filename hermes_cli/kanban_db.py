@@ -89,6 +89,7 @@ from pathlib import Path
 from typing import Any, Iterable, Optional
 
 from toolsets import get_toolset_names
+from hermes_cli.kanban_delivery import DeliveryEvidenceError
 
 _log = logging.getLogger(__name__)
 
@@ -3764,6 +3765,60 @@ class HallucinatedCardsError(ValueError):
         )
 
 
+def _material_section_for_completion(
+    *,
+    summary: Optional[str],
+    result: Optional[str],
+    metadata: Optional[dict],
+) -> str:
+    """Build the one-line native construction receipt from a completion call.
+
+    This is the producer the outcome projection already expects
+    (``order_pool._parse_material_section``). It uses only values the worker
+    actually supplied — completion summary/result plus structured metadata —
+    never inferred progress, percentages or acceptance. Writing it into the
+    native task body makes the receipt survive worker exit and feed the
+    existing outcome tree without a second ledger or a model round-trip.
+    """
+    md = metadata if isinstance(metadata, dict) else {}
+    text = str(summary or result or "").strip()
+    first = next((line.strip() for line in text.splitlines() if line.strip()), "")
+    implemented = str(md.get("implemented") or first or "").strip()
+    if not implemented:
+        return ""
+
+    def clean(value, limit: int = 400) -> str:
+        if value is None:
+            return ""
+        if isinstance(value, (list, tuple, set)):
+            value = ", ".join(str(v) for v in value if str(v).strip())
+        text = " ".join(str(value).replace("|", ",").replace(";", ",").split())
+        return text[:limit]
+
+    artifacts = md.get("artifact_refs") or md.get("artifacts") or md.get("changed_files")
+    version = (
+        md.get("publish_commit") or md.get("published_commit_main")
+        or md.get("published_commit") or md.get("actual_commit")
+        or md.get("main_commit") or md.get("equivalent_main_commit")
+        or md.get("merge_commit") or md.get("commit")
+        or md.get("commit_sha") or md.get("version")
+    )
+    tests = md.get("tests_run") or md.get("test")
+    remaining = md.get("remaining_gap") or md.get("remaining") or "UNKNOWN"
+    next_action = md.get("next_action") or md.get("next") or "UNKNOWN"
+    fields = [
+        ("implemented", clean(implemented)),
+        ("artifact_refs", clean(artifacts)),
+        ("version", clean(version)),
+        ("tests_run", clean(tests)),
+        ("remaining_gap", clean(remaining)),
+        ("next_action", clean(next_action)),
+    ]
+    return "material_section " + "; ".join(
+        f"{key}={value}" for key, value in fields if value
+    )
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3831,13 +3886,92 @@ def complete_task(
     else:
         verified_cards = []
 
+    # Gate: delivery acceptance. A card that declares its own runnable test
+    # in the contract (`PASS:`) may not close unless that test really ran and
+    # passed in the card's workspace. Rejection keeps the card in flight so
+    # the worker fixes the real cause in the same run — there is no timer,
+    # no repair episode and no second scheduler involved.
+    acceptance: Optional[dict] = None
+    receipt_run_id = None
+    try:
+        from hermes_cli import kanban_delivery as _delivery
+    except Exception:  # pragma: no cover - import path is always available
+        _delivery = None
+    if _delivery is not None and _delivery.acceptance_enabled():
+        row = conn.execute(
+            "SELECT status, body, workspace_path, current_run_id FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if row is not None and row["status"] == "running":
+            receipt_run_id = row["current_run_id"]
+            try:
+                acceptance = _delivery.evaluate_completion(
+                    row["body"] or "", row["workspace_path"]
+                )
+            except _delivery.DeliveryEvidenceError as ded:
+                with write_txn(conn):
+                    _append_event(
+                        conn, task_id, "completion_blocked_acceptance",
+                        {
+                            "code": ded.code,
+                            "command": ded.command,
+                            "output_tail": (ded.output or "")[-4000:],
+                        },
+                    )
+                raise
+
+    # Persist the minimal construction receipt (implemented / artifacts /
+    # version / tests / remaining / next) into the native task body. The
+    # projection in order_pool.py reads exactly this line; without a producer
+    # it stayed UNKNOWN forever even when the worker had reported the facts.
+    _receipt = _material_section_for_completion(
+        summary=summary, result=result, metadata=metadata,
+    )
+    _body_row = conn.execute(
+        "SELECT body FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    _existing_body = (_body_row["body"] if _body_row is not None else "") or ""
+    _append_receipt = bool(
+        _receipt and "material_section " not in _existing_body.lower()
+    )
+
     with write_txn(conn):
+        tested_commit = (acceptance or {}).get("tested_main_commit")
+        if (
+            tested_commit
+            and (acceptance or {}).get("tested_native_task") == task_id
+            and receipt_run_id is not None
+        ):
+            # Scope evidence to the originally tested Run and contract even
+            # when the caller uses the compatible unfenced completion form.
+            active = conn.execute(
+                "SELECT t.body, t.workspace_path FROM tasks t "
+                "JOIN task_runs r ON r.id = t.current_run_id AND r.task_id = t.id "
+                "WHERE t.id = ? AND t.current_run_id = ? "
+                "AND t.status = 'running' AND r.status = 'running'",
+                (task_id, receipt_run_id),
+            ).fetchone()
+            tokens = {
+                token.split("=", 1)[0]
+                for token in (result or "").replace("|", " ").split()
+                if "=" in token
+            }
+            if (
+                active is not None
+                and (expected_run_id is None or expected_run_id == receipt_run_id)
+                and active["body"] == row["body"]
+                and active["workspace_path"] == row["workspace_path"]
+                and tokens.isdisjoint({"publish_ref", "publish_commit", "publish_at", "test"})
+            ):
+                receipt = f"publish_ref=refs/heads/main|publish_commit={tested_commit}|test=PASS"
+                result = f"{result}\n{receipt}" if result else receipt
         if expected_run_id is None:
             cur = conn.execute(
                 """
                 UPDATE tasks
                    SET status       = 'done',
                        result       = ?,
+                       body         = CASE WHEN ? THEN coalesce(body, '') || char(10) || ? ELSE body END,
                        completed_at = ?,
                        claim_lock   = NULL,
                        claim_expires= NULL,
@@ -3845,7 +3979,7 @@ def complete_task(
                  WHERE id = ?
                    AND status IN ('running', 'ready', 'blocked')
                 """,
-                (result, now, task_id),
+                (result, 1 if _append_receipt else 0, _receipt, now, task_id),
             )
         else:
             cur = conn.execute(
@@ -3853,6 +3987,7 @@ def complete_task(
                 UPDATE tasks
                    SET status       = 'done',
                        result       = ?,
+                       body         = CASE WHEN ? THEN coalesce(body, '') || char(10) || ? ELSE body END,
                        completed_at = ?,
                        claim_lock   = NULL,
                        claim_expires= NULL,
@@ -3861,10 +3996,51 @@ def complete_task(
                    AND status IN ('running', 'ready', 'blocked')
                    AND current_run_id = ?
                 """,
-                (result, now, task_id, int(expected_run_id)),
+                (result, 1 if _append_receipt else 0, _receipt, now, task_id,
+                 int(expected_run_id)),
             )
         if cur.rowcount != 1:
             return False
+        # Persist the acceptance audit event atomically with the successful
+        # completion and at most once per (task, run, kind). A rejected or
+        # duplicate completion attempt can therefore never emit a second
+        # acceptance_passed event for the same Run.
+        if receipt_run_id is not None and acceptance is not None:
+            if acceptance.get("gate") == "passed":
+                event_kind = "acceptance_passed"
+                commands = acceptance.get("commands") or (
+                    [acceptance.get("command")] if acceptance.get("command") else []
+                )
+                event_payload = {
+                    "command": acceptance.get("command"),
+                    "commands": commands,
+                    "gate": "passed",
+                    "tests": acceptance.get("tests") or {
+                        "status": "passed", "commands": commands,
+                    },
+                }
+                if acceptance.get("publish") is not None:
+                    event_payload["publish"] = acceptance.get("publish")
+                if acceptance.get("tested_main_commit"):
+                    event_payload["tested_main_commit"] = acceptance.get("tested_main_commit")
+                if acceptance.get("tested_native_task"):
+                    event_payload["tested_native_task"] = acceptance.get("tested_native_task")
+                if acceptance.get("deployment_source"):
+                    event_payload["deployment_source"] = acceptance.get("deployment_source")
+                    event_payload["source_sha"] = acceptance.get("source_sha")
+            else:
+                event_kind = "acceptance_not_applicable"
+                event_payload = acceptance
+            existing_event = conn.execute(
+                "SELECT 1 FROM task_events WHERE task_id = ? AND run_id IS ? "
+                "AND kind = ? LIMIT 1",
+                (task_id, receipt_run_id, event_kind),
+            ).fetchone()
+            if existing_event is None:
+                _append_event(
+                    conn, task_id, event_kind, event_payload,
+                    run_id=receipt_run_id,
+                )
         run_id = _end_run(
             conn, task_id,
             outcome="completed", status="done",
@@ -3944,6 +4120,10 @@ def complete_task(
     # Clean up the scratch workspace and any stale tmux session for the worker.
     _cleanup_workspace(conn, task_id)
     _done_task = get_task(conn, task_id)
+    # A real successful run proves the profile is usable again; clear any
+    # quota-wall cooldown recorded by a prior failed attempt.
+    if _done_task and _done_task.assignee:
+        clear_provider_quota_cooldown(_done_task.assignee)
     _fire_kanban_lifecycle_hook(
         "kanban_task_completed",
         task_id,
@@ -4321,6 +4501,402 @@ def edit_completed_task_result(
             run_id=run_id,
         )
     return True
+
+
+
+DOT_REPAIR_EVIDENCE_ONLY = frozenset(
+    {"", "NONE", "UNKNOWN", "NO_EVIDENCE", "EVIDENCE_GAP"}
+)
+DOT_REPAIR_REAL_DEFECTS = frozenset(
+    {
+        "DECLARED_PATH_NOT_IN_COMMIT",
+        "DECLARED_PATH_MISSING",
+        "COMMIT_NOT_ON_REF",
+        "DELIVERY_CONTRACT_MISMATCH",
+    }
+)
+
+
+def verify_dot_rework_evidence(
+    conn: sqlite3.Connection,
+    task_id: str,
+    dot_evidence: Optional[dict],
+    authorization: Optional[dict],
+    *,
+    trusted_actors,
+) -> Optional[str]:
+    """Execution-entry verification of a DOT REPAIR and its authorization.
+
+    Candidate filtering (``taskReworkEligibility`` / gap scan) is NOT authority.
+    The execution entry itself must prove that a real DOT consumer recorded a
+    genuine failure verdict for THIS card, and that a trusted actor was granted
+    a bounded, in-domain mandate by a real native order. Any missing or
+    self-asserted field fails closed; no raw-SQL bypass is accepted.
+    """
+    if not isinstance(dot_evidence, dict):
+        return "reopen-for-rework requires DOT_REPAIR evidence object"
+    if not isinstance(authorization, dict):
+        return "reopen-for-rework requires a trusted authorization object"
+
+    verdict = str(dot_evidence.get("verdict", "")).upper()
+    defect = str(dot_evidence.get("defect", "")).upper()
+    if verdict != "REPAIR":
+        return f"DOT verdict is {verdict!r}, not REPAIR; refuse reopen"
+    if defect in DOT_REPAIR_EVIDENCE_ONLY or defect not in DOT_REPAIR_REAL_DEFECTS:
+        return f"DOT defect {defect!r} is not a real failure; refuse reopen"
+    if dot_evidence.get("source_task") != task_id:
+        return "DOT evidence names a different source_task; refuse cross-card reopen"
+    contract = conn.execute(
+        "SELECT body FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if contract is None:
+        return "DOT evidence source_task is not a real card"
+    contract_body = contract["body"] or ""
+    if str(dot_evidence.get("gap_key") or "") not in contract_body:
+        return "DOT evidence gap_key is outside the original card contract"
+    gap_key = str(dot_evidence.get("gap_key") or "").strip()
+    if not gap_key:
+        return "DOT evidence has no gap_key"
+    paths = dot_evidence.get("allowed_paths")
+    if not isinstance(paths, list) or not paths or not all(
+        isinstance(p, str) and p.strip() for p in paths
+    ):
+        return "DOT evidence has no concrete allowed_paths"
+    outside = [p for p in paths if p not in contract_body]
+    if outside:
+        return (
+            "DOT evidence write domain exceeds the original card contract: "
+            + ", ".join(outside)
+        )
+    base_sha = str(dot_evidence.get("base_sha") or "")
+    if not re.fullmatch(r"[0-9a-f]{7,40}", base_sha):
+        return "DOT evidence base_sha is not a git SHA"
+
+    # The verdict must be backed by a REAL recorded DOT consumer run/event on
+    # this board — never by a caller-supplied object alone.
+    run_id = dot_evidence.get("dot_run_id")
+    run_row = None
+    if run_id is not None and str(run_id).isdigit():
+        run_row = conn.execute(
+            "SELECT metadata, outcome FROM task_runs WHERE id = ? LIMIT 1",
+            (int(run_id),),
+        ).fetchone()
+    event_row = conn.execute(
+        """SELECT payload FROM task_events
+            WHERE task_id = ? AND kind IN ('dot_repair_verdict','dot_consumed')
+            ORDER BY id DESC LIMIT 1""",
+        (task_id,),
+    ).fetchone()
+    backed = False
+    for raw in (run_row["metadata"] if run_row else None,
+                event_row["payload"] if event_row else None):
+        try:
+            meta = json.loads(raw or "{}")
+        except (ValueError, TypeError):
+            continue
+        if (
+            str(meta.get("gap_key") or "") == gap_key
+            and str(meta.get("source_task") or task_id) == task_id
+            and str(meta.get("verdict") or "REPAIR").upper() == "REPAIR"
+            and str(meta.get("defect") or "").upper() == defect
+        ):
+            backed = True
+            break
+    if not backed:
+        return "DOT REPAIR is not backed by a real recorded DOT run/event; refuse reopen"
+
+    # Trusted authorization: actor and grantor in the allow-list, bounded scope,
+    # in-domain paths, real issuing native order, not expired.
+    trusted = {str(a).strip() for a in (trusted_actors or ()) if str(a).strip()}
+    if not trusted:
+        trusted = {"foreman-gpt"}
+    grant_actor = str(authorization.get("actor") or "")
+    granted_by = str(authorization.get("granted_by") or "")
+    if grant_actor not in trusted or granted_by not in trusted:
+        return "reopen authorization actor/grantor is not a trusted actor"
+    if str(authorization.get("scope") or "") != "dot-rework":
+        return "reopen authorization scope is not 'dot-rework'"
+    auth_paths = authorization.get("allowed_paths")
+    if not isinstance(auth_paths, list) or not set(auth_paths).issubset(set(paths)):
+        return "reopen authorization paths exceed the DOT defect's write domain"
+    expires = authorization.get("expires_at_ms")
+    if not isinstance(expires, (int, float)) or expires <= time.time() * 1000:
+        return "reopen authorization is missing or expired"
+    source_order = str(authorization.get("source_order") or "")
+    if not source_order:
+        return "reopen authorization has no issuing native order"
+    order = conn.execute(
+        "SELECT status, body FROM tasks WHERE id = ? LIMIT 1", (source_order,)
+    ).fetchone()
+    if order is None or order["status"] not in ("done", "running"):
+        return "reopen authorization issuing order is not a real terminal/active order"
+    order_body = order["body"] or ""
+    if gap_key not in order_body:
+        return "reopen authorization issuing order does not carry this gap_key"
+    return None
+
+
+def reopen_task_rework(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    actor: str,
+    reason: str,
+    dot_evidence: Optional[dict],
+    authorization: Optional[dict],
+    trusted_actors=None,
+    allowed_write_domain: Optional[str] = None,
+    max_rework_depth: int = 3,
+    dry_run: bool = False,
+) -> tuple[bool, Optional[str]]:
+    """Legally re-open an already-``done`` task for rework, in-lifecycle.
+
+    A delivered card can fail real acceptance after it was closed (e.g. a
+    DOT review proves the declared path was never in the completion
+    commit). The honest recovery is to resume the SAME card - preserving
+    its id, assignee, idempotency key, result/summary artefacts, task
+    links and full run history - rather than minting a duplicate order or
+    editing state with raw SQL.
+
+    Caller contract (who may trigger): ONLY the authorized DOT rework
+    consumer, after a `REPAIR` verdict names this card and eligibility was
+    proven. This function is not an arbitrary reopen switch: it applies
+    the same guards independently so a rogue caller cannot reopen a
+    random Done card.
+
+    Guards, all checked BEFORE any write:
+      * ``status == 'done'`` and a non-empty delivered ``result``;
+      * non-empty ``actor`` and ``reason`` (audit provenance);
+      * optional ``allowed_write_domain``: the task body must name it,
+        so rework stays inside the original contract's write domain;
+      * no in-flight / unfinished run (unknown effect -> refuse, never
+        silently stack a second worker on top of a live one);
+      * parent dependencies either satisfied (terminal) or explicitly
+        forced by the caller, mirroring ``promote_task``;
+      * rework depth below ``max_rework_depth`` (no infinite loops).
+
+    The whole state change is one IMMEDIATE transaction. A closed
+    ``outcome='reopened'`` run row is the lifecycle boundary marker; the
+    prior ``completed`` run, links and result are left untouched.
+    ``dry_run=True`` validates without mutating anything.
+    """
+    if not (actor or "").strip():
+        return False, "reopen-for-rework requires a non-empty actor"
+    if not (reason or "").strip():
+        return False, "reopen-for-rework requires a non-empty reason"
+    # Execution-entry gate: real DOT failure evidence + trusted authorization.
+    verify_err = verify_dot_rework_evidence(
+        conn, task_id, dot_evidence, authorization,
+        trusted_actors=trusted_actors,
+    )
+    if verify_err:
+        return False, verify_err
+
+    idem_key = json.dumps(
+        {
+            "gap_key": str(dot_evidence.get("gap_key") or ""),
+            "defect": str(dot_evidence.get("defect") or ""),
+            "dot_run_id": dot_evidence.get("dot_run_id"),
+        },
+        sort_keys=True,
+    )
+    # Idempotence comes BEFORE the done-only check: a replay after the card was
+    # reopened must be a no-op, not a "not done" error or a second cycle.
+    last_reopen = conn.execute(
+        """SELECT payload FROM task_events
+            WHERE task_id = ? AND kind = 'reopened_for_rework'
+            ORDER BY id DESC LIMIT 1""",
+        (task_id,),
+    ).fetchone()
+    if last_reopen:
+        try:
+            last_payload = json.loads(last_reopen["payload"] or "{}")
+        except (ValueError, TypeError):
+            last_payload = {}
+        current = conn.execute(
+            "SELECT status FROM tasks WHERE id = ?", (task_id,)
+        ).fetchone()
+        if (
+            last_payload.get("idempotence_key") == idem_key
+            and current is not None
+            and current["status"] in ("ready", "running")
+        ):
+            return True, None
+
+    row = conn.execute(
+        """SELECT status, result, assignee, current_step_key,
+                  idempotency_key, body
+             FROM tasks WHERE id = ?""",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return False, f"task {task_id} not found"
+    if row["status"] != "done":
+        return False, (
+            f"task {task_id} is {row['status']!r}; "
+            "reopen-for-rework only applies to 'done'"
+        )
+    if not (row["result"] or "").strip():
+        return False, (
+            f"task {task_id} has no delivered result; "
+            "nothing to rework (use normal promote for empty cards)"
+        )
+
+    # Unknown-effect protection: never reopen while a run is still active
+    # for this card. A live worker may be about to write the real result.
+    live = conn.execute(
+        "SELECT COUNT(*) AS n FROM task_runs "
+        "WHERE task_id = ? AND status IN ('running','claimed')",
+        (task_id,),
+    ).fetchone()["n"]
+    if live:
+        return False, (
+            f"task {task_id} has {live} in-flight run(s); "
+            "unknown effect — refuse reopen until they settle"
+        )
+
+    # Write-domain protection: the authorized caller passes the gap's
+    # allowed_paths domain; the original task body must carry it.
+    if allowed_write_domain:
+        if allowed_write_domain not in (row["body"] or ""):
+            return False, (
+                f"task {task_id} original contract does not name write domain "
+                f"{allowed_write_domain!r}; refusing cross-domain reopen"
+            )
+
+    # Dependency protection: mirror promote_task — unsatisfied parents
+    # block reopen so we do not resume work whose prerequisites are gone.
+    parents = conn.execute(
+        """SELECT t.id, t.status FROM tasks t
+             JOIN task_links l ON l.parent_id = t.id
+            WHERE l.child_id = ?""",
+        (task_id,),
+    ).fetchall()
+    unsatisfied = [
+        pr["id"] for pr in parents
+        if pr["status"] not in ("done", "archived")
+    ]
+    if unsatisfied:
+        return False, (
+            "unsatisfied parent dependencies: " + ", ".join(unsatisfied)
+        )
+
+    prior_runs = conn.execute(
+        "SELECT COUNT(*) AS n FROM task_runs WHERE task_id = ?",
+        (task_id,),
+    ).fetchone()["n"]
+    prior_reopens = conn.execute(
+        "SELECT COUNT(*) AS n FROM task_events "
+        "WHERE task_id = ? AND kind = 'reopened_for_rework'",
+        (task_id,),
+    ).fetchone()["n"]
+    if prior_reopens >= max_rework_depth:
+        return False, (
+            f"task {task_id} rework depth {prior_reopens} >= "
+            f"limit {max_rework_depth}; refusing unbounded reopen"
+        )
+    if dry_run:
+        return True, None
+
+    # Idempotence under concurrency: claim the done->ready transition with
+    # a CAS inside the transaction; no `return False` inside write_txn —
+    # returning normally would COMMIT partial writes, so a lost CAS raises.
+    now = int(time.time())
+    try:
+        with write_txn(conn):
+            upd = conn.execute(
+                """UPDATE tasks
+                      SET status = 'ready', current_run_id = NULL,
+                          consecutive_failures = 0, last_failure_error = NULL
+                    WHERE id = ? AND status = 'done'""",
+                (task_id,),
+            )
+            if upd.rowcount != 1:
+                raise _ReopenRace(f"task {task_id} status changed during reopen")
+            # Re-check concurrency/dependencies INSIDE the same IMMEDIATE txn:
+            # a worker or parent may have changed between the early read and
+            # the write. A changed effect fails closed and rolls the txn back.
+            live_now = conn.execute(
+                "SELECT COUNT(*) AS n FROM task_runs "
+                "WHERE task_id = ? AND status IN ('running','claimed')",
+                (task_id,),
+            ).fetchone()["n"]
+            if live_now:
+                raise _ReopenRace(
+                    f"task {task_id} gained {live_now} in-flight run during reopen"
+                )
+            unsat_now = conn.execute(
+                """SELECT t.id FROM tasks t JOIN task_links l ON l.parent_id = t.id
+                    WHERE l.child_id = ? AND t.status NOT IN ('done','archived')""",
+                (task_id,),
+            ).fetchall()
+            if unsat_now:
+                raise _ReopenRace(
+                    "parent dependencies changed during reopen: "
+                    + ", ".join(r["id"] for r in unsat_now)
+                )
+
+            conn.execute(
+                """INSERT INTO task_runs (
+                        task_id, profile, step_key,
+                        status, outcome, summary, metadata,
+                        started_at, ended_at
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)""",
+                (
+                    task_id,
+                    row["assignee"],
+                    row["current_step_key"],
+                    "done",
+                    "reopened",
+                    reason.strip().splitlines()[0][:400],
+                    json.dumps(
+                        {
+                            "actor": actor,
+                            "reason": reason,
+                            "rework_depth": prior_reopens + 1,
+                            "prior_run_count": prior_runs,
+                            "reopens_task_id": task_id,
+                            "allowed_write_domain": allowed_write_domain,
+                            "idempotence_key": idem_key,
+                            "dot_run_id": dot_evidence.get("dot_run_id"),
+                            "gap_key": dot_evidence.get("gap_key"),
+                            "defect": dot_evidence.get("defect"),
+                            "authorization_source_order": authorization.get(
+                                "source_order"
+                            ),
+                        },
+                        ensure_ascii=False,
+                    ),
+                    now,
+                    now,
+                ),
+            )
+            _append_event(
+                conn,
+                task_id,
+                "reopened_for_rework",
+                {
+                    "actor": actor,
+                    "reason": reason,
+                    "rework_depth": prior_reopens + 1,
+                    "prior_run_count": prior_runs,
+                    "preserved_result": True,
+                    "allowed_write_domain": allowed_write_domain,
+                    "idempotence_key": idem_key,
+                    "dot_run_id": dot_evidence.get("dot_run_id"),
+                    "gap_key": dot_evidence.get("gap_key"),
+                    "defect": dot_evidence.get("defect"),
+                    "authorization_source_order": authorization.get("source_order"),
+                },
+            )
+    except _ReopenRace as exc:
+        return False, str(exc)
+    return True, None
+
+
+class _ReopenRace(Exception):
+    """Internal: CAS lost during reopen; forces write_txn to roll back."""
+
 
 
 def block_task(
@@ -5025,6 +5601,137 @@ def _repo_root_for_worktree_target(path: Path) -> Optional[Path]:
         current = current.parent
 
 
+def _worktree_admin_dir(repo_common: Path, target: Path) -> Path:
+    """Admin directory git keeps for a linked worktree of ``target``."""
+    return repo_common / "worktrees" / target.name
+
+
+def _git_worktree_is_locked(repo_root: Path, target: Path) -> bool:
+    try:
+        result = subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "list", "--porcelain"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except Exception:
+        return False
+    if result.returncode != 0:
+        return False
+    wants = str(target.resolve(strict=False))
+    current_path = None
+    for line in (result.stdout or "").splitlines():
+        if line.startswith("worktree "):
+            current_path = line[len("worktree "):].strip()
+        elif line.strip() == "locked" and current_path:
+            try:
+                if str(Path(current_path).resolve(strict=False)) == wants:
+                    return True
+            except Exception:
+                continue
+    return False
+
+
+def _lock_git_worktree(repo_root: Path, target: Path, *, task_id: str = "") -> None:
+    """Pin a task worktree against the global ``git worktree prune``.
+
+    A prune run in the anchor repo deletes admin dirs whose ``gitdir`` file
+    momentarily fails to resolve (observed when another process held the
+    worktree). Once the admin dir is gone the checkout's ``.git`` pointer is
+    dangling and the card is unusable. Locking is the native mechanism that
+    makes prune skip the entry, and it is idempotent — an already-locked
+    worktree is a no-op, never an error.
+    """
+    if not target.exists():
+        return
+    if _git_worktree_is_locked(repo_root, target):
+        return
+    reason = f"kanban task {task_id}".strip() if task_id else "kanban task worktree"
+    try:
+        subprocess.run(
+            ["git", "-C", str(repo_root), "worktree", "lock",
+             "--reason", reason, str(target)],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+    except Exception:
+        _log.debug("kanban worktree lock failed for %s", target, exc_info=True)
+
+
+def _heal_orphaned_worktree(
+    repo_root: Path, repo_common: Path, target: Path, branch_name: str
+) -> bool:
+    """Re-register a checkout whose admin dir was pruned; keep its files.
+
+    Only the *git plumbing* is rebuilt (``.git`` pointer, ``worktrees/<name>``
+    admin dir, HEAD, index). Working-tree files are never touched — they are
+    the card's in-flight product and the reason this function exists instead
+    of a fresh ``worktree add``.
+    """
+    if not target.is_dir():
+        return False
+    dot_git = target / ".git"
+    if dot_git.exists():
+        # A resolvable pointer means this is a healthy checkout of some other
+        # repo; do not rewrite it, let ``git worktree add`` fail loudly.
+        if dot_git.is_file():
+            try:
+                text = dot_git.read_text(encoding="utf-8").strip()
+            except Exception:
+                text = ""
+            if text.startswith("gitdir:"):
+                pointed = text.split(":", 1)[1].strip()
+                if pointed and (target / pointed).exists():
+                    return False
+                if pointed and Path(pointed).exists():
+                    return False
+    admin = _worktree_admin_dir(repo_common, target)
+    head_ref = f"refs/heads/{branch_name}"
+    has_branch = subprocess.run(
+        ["git", "-C", str(repo_root), "rev-parse", "--verify", "--quiet", head_ref],
+        capture_output=True, text=True, timeout=30, check=False,
+    ).returncode == 0
+    if not has_branch:
+        # Fall back to the anchor's HEAD so the index still matches the tree
+        # the checkout was created from.
+        head = subprocess.run(
+            ["git", "-C", str(repo_root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        if head.returncode != 0:
+            return False
+        head_value = (head.stdout or "").strip()
+        if not head_value:
+            return False
+        head_content = head_value + "\n"
+    else:
+        head_content = f"ref: {head_ref}\n"
+    try:
+        admin.mkdir(parents=True, exist_ok=True)
+        (admin / "gitdir").write_text(str(target / ".git") + "\n", encoding="utf-8")
+        (admin / "commondir").write_text("../..\n", encoding="utf-8")
+        (admin / "HEAD").write_text(head_content, encoding="utf-8")
+        dot_git.parent.mkdir(parents=True, exist_ok=True)
+        dot_git.write_text(f"gitdir: {admin}\n", encoding="utf-8")
+    except Exception:
+        _log.warning("kanban worktree heal: could not rewrite plumbing for %s", target, exc_info=True)
+        return False
+    # Index only; the working tree files stay exactly as the worker left them.
+    rebuilt = subprocess.run(
+        ["git", "-C", str(target), "read-tree", "HEAD"],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    if rebuilt.returncode != 0:
+        _log.warning(
+            "kanban worktree heal: read-tree failed for %s: %s",
+            target, (rebuilt.stderr or rebuilt.stdout or "").strip()[:300],
+        )
+    # Repair authoritative links in both directions where git supports it.
+    subprocess.run(
+        ["git", "-C", str(repo_root), "worktree", "repair", str(target)],
+        capture_output=True, text=True, timeout=60, check=False,
+    )
+    _log.info("kanban worktree heal: re-registered orphaned checkout %s", target)
+    return True
+
+
 def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> None:
     """Materialize ``target`` as a linked git worktree under ``repo_root``."""
     target = target.expanduser()
@@ -5032,6 +5739,10 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
     if target.exists() and repo_common is not None:
         target_common = _git_common_dir(target)
         if target_common == repo_common:
+            _lock_git_worktree(repo_root, target, task_id=target.name)
+            return
+        if _heal_orphaned_worktree(repo_root, repo_common, target, branch_name):
+            _lock_git_worktree(repo_root, target, task_id=target.name)
             return
     target.parent.mkdir(parents=True, exist_ok=True)
     if _git_branch_exists(repo_root, branch_name):
@@ -5053,6 +5764,7 @@ def _ensure_git_worktree(repo_root: Path, target: Path, branch_name: str) -> Non
         raise RuntimeError(
             f"git worktree add failed for {target} on branch {branch_name}: {stderr}"
         )
+    _lock_git_worktree(repo_root, target, task_id=target.name)
 
 
 def _resolve_worktree_workspace(
@@ -5342,12 +6054,28 @@ class DispatchResult:
     subsequent tick when the assignee has capacity. Separate bucket so
     telemetry / dashboards can show "this profile is busy" vs
     "task is genuinely stuck"."""
+    spilled: list[tuple[str, str, str]] = field(default_factory=list)
+    """Tasks moved from a saturated pool member to an idle one this tick
+    (``kanban.pool_spillover``). Each entry is ``(task_id, from, to)``.
+    Distinct from ``spawned`` so telemetry can show *dynamic re-selection*
+    (the work moved to another worker) rather than a plain spawn."""
+    skipped_pool_blocked: list[tuple[str, str, str]] = field(default_factory=list)
+    """Tasks deferred because their assignee belongs to a resource-ledger
+    pool that is not green / is cooling down, and no legal green pool member
+    was available. Entry is ``(task_id, assignee, pool_status_reason)``.
+    Prevents the dispatcher from burning paid/free quota on a lane the
+    operator has already taken out of the candidate set."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
     """Task ids auto-blocked by the spawn-failure circuit breaker."""
     timed_out: list[str] = field(default_factory=list)
     """Task ids whose workers exceeded ``max_runtime_seconds``."""
+    retried: list[tuple[str, str, str]] = field(default_factory=list)
+    """Tasks auto-returned to the queue after a retryable block, as
+    ``(task_id, cause, new_assignee)``. Bounded by ``kanban.retry_cap`` and
+    never reset by elapsed time — a card that keeps failing the same way
+    stops here with ``retry_cap_exhausted`` instead of looping on a timer."""
     stale: list[str] = field(default_factory=list)
     """Task ids reclaimed because no progress (heartbeat) was seen
     within ``dispatch_stale_timeout_seconds``."""
@@ -6379,6 +7107,70 @@ def _clear_failure_counter(conn: sqlite3.Connection, task_id: str) -> None:
 _clear_spawn_failures = _clear_failure_counter
 
 
+# ---------------------------------------------------------------------------
+# Failure attribution (task-level last_failure_error -> originating run)
+# ---------------------------------------------------------------------------
+
+_FAILURE_ATTRIBUTION_STOPWORDS = frozenset({
+    "the", "and", "for", "with", "from", "that", "this", "into", "when",
+    "then", "than", "have", "has", "had", "was", "were", "are", "is", "be",
+    "been", "being", "not", "but", "or", "of", "to", "in", "on", "at",
+    "by", "as", "it", "its", "a", "an", "worker", "pid", "exited",
+})
+
+
+def _failure_error_tokens(text: Optional[str]) -> set[str]:
+    """Return comparable tokens for a failure text.
+
+    The task-level ``last_failure_error`` is a shortened copy of a run's
+    error (the rate-limit path stamps a human summary, not the raw provider
+    message). Token overlap is therefore a better attribution signal than
+    exact string equality.
+    """
+    if not text:
+        return set()
+    tokens: set[str] = set()
+    for raw in re.findall(r"[a-z0-9]+", str(text).lower()):
+        if len(raw) < 3 or raw in _FAILURE_ATTRIBUTION_STOPWORDS:
+            continue
+        tokens.add(raw)
+    return tokens
+
+
+def _failure_error_run_attribution(
+    conn: sqlite3.Connection, task_id: str, error: Optional[str]
+) -> Optional[int]:
+    """Return the run id whose error most likely produced ``error``.
+
+    ``tasks.last_failure_error`` is denormalized across attempts. Without
+    attribution a stale quota/auth string from an old run keeps blocking
+    every newer run forever. We resolve the owning run from the persisted
+    ``task_runs.error`` values; no schema change and no direct DB writes.
+    """
+    target = _failure_error_tokens(error)
+    if not target:
+        return None
+    best_id: Optional[int] = None
+    best_score = 0.0
+    rows = conn.execute(
+        "SELECT id, error FROM task_runs "
+        "WHERE task_id = ? AND error IS NOT NULL "
+        "ORDER BY id DESC",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        candidate = _failure_error_tokens(row["error"])
+        if not candidate:
+            continue
+        score = len(target & candidate) / float(len(target))
+        if score > best_score:
+            best_id = int(row["id"])
+            best_score = score
+    # 0.75 keeps a short stamped summary attributable while rejecting
+    # unrelated crash/auth texts from other attempts.
+    return best_id if best_score >= 0.75 else None
+
+
 def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
@@ -6446,9 +7238,9 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
     #    no longer applies and the normal paths take over.
     rl_cooldown = _resolve_rate_limit_cooldown_seconds()
     latest_run = conn.execute(
-        "SELECT outcome, ended_at FROM task_runs "
+        "SELECT id, outcome, ended_at, error FROM task_runs "
         "WHERE task_id = ? AND ended_at IS NOT NULL "
-        "ORDER BY ended_at DESC LIMIT 1",
+        "ORDER BY ended_at DESC, id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
     if (
@@ -6471,9 +7263,26 @@ def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]
         return None
 
     # 2. Quota / auth blocker: retrying immediately will not help.
+    #
+    #    The task-level error is a denormalized copy. Attribute it to the
+    #    run that produced it before blocking: a newer run that already
+    #    ended (for example ``blocked`` after a protocol slip) must not be
+    #    held forever by an older run's quota/auth text. A blocker recorded
+    #    by the latest run itself is still current and still blocks.
     err = row["last_failure_error"]
     if err and _RESPAWN_BLOCKER_RE.search(err):
-        return "blocker_auth"
+        latest_error = latest_run["error"] if latest_run is not None else None
+        latest_is_current_blocker = bool(
+            latest_error and _RESPAWN_BLOCKER_RE.search(latest_error)
+        )
+        attributed_run_id = _failure_error_run_attribution(conn, task_id, err)
+        stale_history = (
+            attributed_run_id is not None
+            and latest_run is not None
+            and int(latest_run["id"]) > int(attributed_run_id)
+        )
+        if latest_is_current_blocker or not stale_history:
+            return "blocker_auth"
 
     # 3. Completed run within guard window — proof of recent success.
     cutoff = now - _RESPAWN_GUARD_SUCCESS_WINDOW
@@ -6553,6 +7362,399 @@ def has_spawnable_review(conn: sqlite3.Connection) -> bool:
     return False
 
 
+# ---------------------------------------------------------------------------
+# Retry policy for honestly-blocked cards
+# ---------------------------------------------------------------------------
+# A worker that ends its turn without calling the lifecycle tool, or that is
+# reclaimed from a dead claim, leaves a card `blocked` that is retryable in
+# principle. Historically that job belonged to a separate B0.5 dispatcher with
+# a 45-minute repair window, which had a bad failure mode: the window expired,
+# the counter reset, and the same unfixed cause was retried forever — so time
+# passing was mistaken for the problem being solved.
+#
+# The policy here has no clock at all:
+#   * only causes on the whitelist are eligible,
+#   * a card may be auto-retried at most ``kanban.retry_cap`` times in its
+#     whole life (default 2), never replenished by elapsed time,
+#   * two consecutive identical causes with no successful run in between stop
+#     the card immediately (root cause demonstrably not eliminated),
+#   * each retry goes to a different executor when one is available, so a
+#     single model's quirk does not condemn the card.
+DEFAULT_RETRY_CAP = 2
+
+RETRYABLE_BLOCK_PREFIXES: tuple[str, ...] = (
+    "worker ended its turn without kanban_complete/kanban_block",
+    "worker interrupted during API call",
+    "B05_ORPHANED_CLAIM_DEAD_WORKER",
+    "B05_WORKER_EFFECT_UNKNOWN",
+    "B05_VERIFIER_REPAIR_EXHAUSTED",
+    "Iteration budget exhausted",
+    "Contract deliverable missing",
+    "delivery acceptance failed",
+)
+
+# The self-improvement review fork runs with a memory/skill-only thread
+# whitelist. In production the main worker has occasionally observed that
+# denial in its own turn ("review phase of this run denied file-edit tools")
+# and blocked a card whose implementation was already verified. That is a
+# harness-side restriction leak, not a card defect — treat it as retryable so
+# the same card resumes under the normal bounded retry policy.
+RETRYABLE_BLOCK_MARKERS: tuple[str, ...] = (
+    "review phase of this run denied",
+    "background review denied",
+    # 2026-12-12: live workers phrased the same harness-side leak differently.
+    # The worker's own tool calls in that run succeeded; it self-diagnosed
+    # "review layer" revocation and blocked a verified delta. Keep these
+    # retryable so the original card resumes instead of parking forever.
+    "tool access denied by review layer",
+    "terminal/write_file/patch",
+    "tool mode revoked",
+)
+
+# Causes that are explicitly NOT retried: they need a human decision, a
+# contract fix, or a credential change — retrying only burns quota.
+NON_RETRYABLE_MARKERS: tuple[str, ...] = (
+    "PASS cannot be verified",
+    "unauthorized",
+    "401",
+    "403",
+    "invalid api key",
+    "quota exhausted",
+    "B05_ELIGIBILITY",
+)
+
+
+def _retry_cap_from_config() -> int:
+    try:
+        from hermes_cli.config import load_config
+        cfg = load_config() or {}
+        raw = ((cfg.get("kanban") or {}).get("retry_cap"))
+        if raw is None:
+            return DEFAULT_RETRY_CAP
+        return max(0, int(raw))
+    except Exception:
+        return DEFAULT_RETRY_CAP
+
+
+def _latest_block_reason(conn: sqlite3.Connection, task_id: str) -> str:
+    row = conn.execute(
+        "SELECT payload FROM task_events "
+        "WHERE task_id = ? AND kind IN ('blocked', 'auto_blocked') "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if row is None:
+        return ""
+    try:
+        payload = json.loads(row["payload"] or "{}")
+    except Exception:
+        return str(row["payload"] or "")
+    if isinstance(payload, dict):
+        return str(payload.get("reason") or payload.get("error") or "")
+    return str(payload)
+
+
+def _is_retryable(cause: str) -> bool:
+    low = cause.lower()
+    if any(marker.lower() in low for marker in NON_RETRYABLE_MARKERS):
+        return False
+    if any(marker.lower() in low for marker in RETRYABLE_BLOCK_MARKERS):
+        return True
+    return any(cause.startswith(prefix) for prefix in RETRYABLE_BLOCK_PREFIXES)
+
+
+def _blocked_causes(conn: sqlite3.Connection, task_id: str) -> list[str]:
+    rows = conn.execute(
+        "SELECT payload FROM task_events "
+        "WHERE task_id = ? AND kind IN ('blocked', 'auto_blocked') "
+        "ORDER BY created_at DESC, id DESC LIMIT 4",
+        (task_id,),
+    ).fetchall()
+    causes = []
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except Exception:
+            causes.append(str(row["payload"] or ""))
+            continue
+        causes.append(str(payload.get("reason") or payload.get("error") or ""))
+    return causes
+
+
+def _next_executor(current: Optional[str], candidates: Iterable[str]) -> Optional[str]:
+    pool = [c for c in candidates if c and c != current]
+    if not pool:
+        return None
+    try:
+        from hermes_cli.profiles import profile_exists  # local: avoid import cycle
+    except Exception:
+        profile_exists = None  # type: ignore[assignment]
+    for name in pool:
+        if profile_exists is None or profile_exists(name):
+            return name
+    return None
+
+
+def reconcile_retryable_blocks(
+    conn: sqlite3.Connection, *, retry_cap: Optional[int] = None
+) -> list[tuple[str, str, str]]:
+    """Return retryable blocked cards to the queue, without a clock.
+
+    See the policy comment above. Returns ``[(task_id, cause, assignee)]``.
+    """
+    cap = _retry_cap_from_config() if retry_cap is None else max(0, int(retry_cap))
+    if cap == 0:
+        return []
+    try:
+        board = get_current_board()
+        defaults = read_board_metadata(board).get("default_assignees") or []
+    except Exception:
+        defaults = []
+    if not defaults:
+        try:
+            from hermes_cli.config import load_config
+            defaults = ((load_config() or {}).get("kanban") or {}).get("default_assignees") or []
+        except Exception:
+            defaults = []
+
+    retried: list[tuple[str, str, str]] = []
+    rows = conn.execute(
+        "SELECT id, assignee FROM tasks WHERE status = 'blocked' "
+        "ORDER BY priority DESC, created_at ASC"
+    ).fetchall()
+    for row in rows:
+        task_id = row["id"]
+        causes = _blocked_causes(conn, task_id)
+        if not causes:
+            continue
+        cause = causes[0]
+        if not _is_retryable(cause):
+            continue
+        attempts = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'retry_scheduled'",
+            (task_id,),
+        ).fetchone()[0]
+        # Two consecutive identical causes means the retry did not change
+        # anything; stop and say so instead of pretending elapsed time fixed it.
+        if len(causes) >= 2 and causes[0][:160] == causes[1][:160]:
+            if attempts >= 1:
+                # Emit the diagnosis once per card, not once per 60-second
+                # tick. Production showed the same card writing this event
+                # every minute for hours — pure log/DB churn with no new fact.
+                existing = conn.execute(
+                    "SELECT 1 FROM task_events WHERE task_id = ? "
+                    "AND kind = 'retry_cap_exhausted' LIMIT 1",
+                    (task_id,),
+                ).fetchone()
+                if not existing:
+                    with write_txn(conn):
+                        _append_event(
+                            conn, task_id, "retry_cap_exhausted",
+                            {"cause": cause[:400], "attempts": attempts,
+                             "reason": "identical cause repeated with no successful run"},
+                        )
+                continue
+        if attempts >= cap:
+            existing = conn.execute(
+                "SELECT 1 FROM task_events WHERE task_id = ? AND kind = 'retry_cap_exhausted'",
+                (task_id,),
+            ).fetchone()
+            if not existing:
+                with write_txn(conn):
+                    _append_event(
+                        conn, task_id, "retry_cap_exhausted",
+                        {"cause": cause[:400], "attempts": attempts},
+                    )
+            continue
+        new_assignee = _next_executor(row["assignee"], defaults) or row["assignee"]
+        with write_txn(conn):
+            cur = conn.execute(
+                "UPDATE tasks SET status = 'todo', claim_lock = NULL, "
+                "claim_expires = NULL, worker_pid = NULL, assignee = ? "
+                "WHERE id = ? AND status = 'blocked'",
+                (new_assignee, task_id),
+            )
+            if cur.rowcount != 1:
+                continue
+            _append_event(
+                conn, task_id, "retry_scheduled",
+                {
+                    "attempt": attempts + 1,
+                    "cap": cap,
+                    "cause": cause[:400],
+                    "from_assignee": row["assignee"],
+                    "to_assignee": new_assignee,
+                },
+            )
+            if new_assignee != row["assignee"]:
+                _append_event(
+                    conn, task_id, "reassigned",
+                    {"from": row["assignee"], "to": new_assignee,
+                     "source": "kanban.retry_executor_rotation"},
+                )
+        retried.append((task_id, cause[:200], new_assignee or ""))
+    return retried
+
+
+_QUOTA_COOLDOWN_SECONDS = 1800
+
+
+def _ledger_path() -> Path:
+    return kanban_home() / "kanban" / "resource-state.json"
+
+
+def record_provider_quota_wall(
+    profile: str, detail: str = "", *, cooldown_seconds: int = _QUOTA_COOLDOWN_SECONDS,
+) -> bool:
+    """Record a real provider quota/entitlement wall for one profile.
+
+    Writes into the existing resource ledger (no second ledger, no scheduler).
+    The pool's Owner-set ``status`` is preserved; a profile-level cooldown stops
+    new spawns and the 5-minute task-level retry from burning the same wall over
+    and over. A later successful run clears it (see
+    :func:`clear_provider_quota_cooldown`).
+    """
+    profile = (profile or "").strip()
+    if not profile:
+        return False
+    path = _ledger_path()
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lockf:
+            try:
+                import fcntl
+                fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+            try:
+                ledger = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                ledger = {}
+            if not isinstance(ledger, dict):
+                ledger = {}
+            now = time.time()
+            cooldowns = ledger.get("profileQuotaCooldowns")
+            if not isinstance(cooldowns, dict):
+                cooldowns = {}
+            prior = cooldowns.get(profile)
+            failures = 1
+            if isinstance(prior, dict):
+                try:
+                    failures = int(prior.get("failures") or 0) + 1
+                except (TypeError, ValueError):
+                    failures = 1
+            cooldowns[profile] = {
+                "until": now + max(60, int(cooldown_seconds)),
+                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                "failures": failures,
+                "reason": "provider quota/entitlement wall",
+                "detail": " ".join(str(detail or "").split())[:500],
+            }
+            ledger["profileQuotaCooldowns"] = cooldowns
+            tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+    except OSError:
+        return False
+
+
+def clear_provider_quota_cooldown(profile: str) -> bool:
+    """Clear a profile quota cooldown after a real successful run."""
+    profile = (profile or "").strip()
+    if not profile:
+        return False
+    path = _ledger_path()
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    try:
+        with open(lock_path, "a+", encoding="utf-8") as lockf:
+            try:
+                import fcntl
+                fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+            ledger = json.loads(path.read_text(encoding="utf-8"))
+            cooldowns = ledger.get("profileQuotaCooldowns") if isinstance(ledger, dict) else None
+            if not isinstance(cooldowns, dict) or profile not in cooldowns:
+                return False
+            cooldowns.pop(profile, None)
+            if not cooldowns:
+                ledger.pop("profileQuotaCooldowns", None)
+            tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+            return True
+    except (OSError, ValueError, TypeError):
+        return False
+
+
+def _b05_blocked_profile_reasons() -> dict[str, str]:
+    """Read the existing resource ledger and return blocked profile reasons.
+
+    The ledger (``<kanban-home>/kanban/resource-state.json``) is the single
+    source of truth for which model pools may take work. It was previously
+    consulted only to size total concurrency, not to filter a task's explicit
+    assignee — so a RED OpenCode pool still got spawned every time an order
+    named ``b05-iceman-worker``, burning a guaranteed failure. This helper
+    closes that gap without introducing a second ledger or scheduler.
+
+    A profile is blocked when it appears in a pool whose status is not
+    ``green`` or whose ``cooldown_until`` is still in the future. Profiles
+    absent from the ledger are untouched.
+    """
+    try:
+        path = _ledger_path()
+        ledger = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return {}
+    pools = ledger.get("pools") if isinstance(ledger, dict) else None
+    if not isinstance(pools, list):
+        return {}
+    now = time.time()
+    blocked: dict[str, str] = {}
+    quota_cooldowns = ledger.get("profileQuotaCooldowns")
+    if isinstance(quota_cooldowns, dict):
+        for profile, row in quota_cooldowns.items():
+            if not isinstance(profile, str) or not profile.strip():
+                continue
+            if not isinstance(row, dict):
+                continue
+            try:
+                until = float(row.get("until") or 0)
+            except (TypeError, ValueError):
+                until = 0
+            if until > now:
+                blocked[profile.strip()] = (
+                    f"profile quota cooldown until {int(until)} "
+                    f"({row.get('reason') or 'provider wall'})"
+                )
+    for pool in pools:
+        if not isinstance(pool, dict):
+            continue
+        profiles = pool.get("profiles")
+        if not isinstance(profiles, list):
+            continue
+        status = str(pool.get("status") or "").strip().lower()
+        until = pool.get("cooldown_until")
+        cooling = False
+        try:
+            cooling = until is not None and float(until) > now
+        except (TypeError, ValueError):
+            cooling = False
+        if status == "green" and not cooling:
+            continue
+        pool_id = str(pool.get("id") or "unknown")
+        reason = (
+            f"pool {pool_id} status={status or 'UNKNOWN'}"
+            + (" cooldown_active" if cooling else "")
+        )
+        for name in profiles:
+            if isinstance(name, str) and name.strip():
+                blocked[name.strip()] = reason
+    return blocked
+
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -6564,7 +7766,7 @@ def dispatch_once(
     failure_limit: int = DEFAULT_SPAWN_FAILURE_LIMIT,
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
-    default_assignee: Optional[str] = None,
+    default_assignee: Optional[object] = None,
     max_in_progress_per_profile: Optional[int] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
@@ -6630,7 +7832,7 @@ def _dispatch_once_locked(
     failure_limit: int = DEFAULT_SPAWN_FAILURE_LIMIT,
     stale_timeout_seconds: int = 0,
     board: Optional[str] = None,
-    default_assignee: Optional[str] = None,
+    default_assignee: Optional[object] = None,
     max_in_progress_per_profile: Optional[int] = None,
 ) -> DispatchResult:
     """Run one dispatcher tick.
@@ -6688,6 +7890,7 @@ def _dispatch_once_locked(
     if _crash_rate_limited:
         result.rate_limited.extend(_crash_rate_limited)
     result.timed_out = enforce_max_runtime(conn)
+    result.retried = reconcile_retryable_blocks(conn)
     result.promoted = recompute_ready(conn, failure_limit=failure_limit)
 
     # Count tasks already running so max_spawn enforces concurrency rather
@@ -6745,22 +7948,83 @@ def _dispatch_once_locked(
             "GROUP BY assignee"
         ):
             _per_profile_running[prow["assignee"]] = int(prow["n"])
-    # Normalize default_assignee once: empty/whitespace string → None so the
-    # rest of the loop can use ``if default_assignee:`` as a single check.
-    # We also resolve profile_exists once here for the same reason.
-    _default_assignee = (default_assignee or "").strip() or None
-    _default_assignee_resolved = False
-    if _default_assignee:
-        try:
-            from hermes_cli.profiles import profile_exists as _pe
-            _default_assignee_resolved = bool(_pe(_default_assignee))
-        except Exception:
-            # Profiles module not importable (test stubs, exotic envs).
-            # Trust the operator's config and try the assignment; the
-            # downstream profile_exists check on the assigned row will
-            # bucket it as nonspawnable if the profile genuinely isn't
-            # there, with the existing diagnostic.
-            _default_assignee_resolved = True
+    # Normalize default_assignee once: accept a single string or a list/pool.
+    # A pool distributes unassigned ready tasks across eligible profiles with
+    # available per-profile capacity, enabling multi-model native worker slots.
+    if isinstance(default_assignee, (list, tuple)):
+        _default_assignee_pool = [str(x).strip() for x in default_assignee if str(x).strip()]
+    else:
+        _one = (default_assignee or "").strip() if isinstance(default_assignee, str) else ""
+        _default_assignee_pool = [_one] if _one else []
+    try:
+        from hermes_cli.profiles import profile_exists as _pe
+    except Exception:
+        _pe = None  # type: ignore[assignment]
+    _default_assignee_pool = [
+        p for p in _default_assignee_pool
+        if _pe is None or bool(_pe(p))
+    ]
+    _default_assignee = _default_assignee_pool[0] if len(_default_assignee_pool) == 1 else None
+    _default_assignee_resolved = bool(_default_assignee_pool)
+
+    def _pick_default_assignee() -> str | None:
+        if not _default_assignee_pool:
+            return None
+        eligible = []
+        for p in _default_assignee_pool:
+            if p in _blocked_profiles:
+                continue
+            if _per_profile_cap is not None:
+                if _per_profile_running.get(p, 0) >= _per_profile_cap:
+                    continue
+            eligible.append(p)
+        if not eligible:
+            return None
+        return min(eligible, key=lambda p: _per_profile_running.get(p, 0))
+
+    def _pick_pool_spillover(current_assignee: str) -> str | None:
+        """Pick an idle pool member to take over a capped assignee's task.
+
+        Only pool members are interchangeable: a task explicitly assigned
+        to a profile *outside* ``kanban.default_assignees`` keeps its
+        owner and waits (its model/skills are part of the contract).
+        Returns ``None`` when no candidate has spare capacity.
+        """
+        if len(_default_assignee_pool) < 2:
+            return None
+        if current_assignee not in _default_assignee_pool:
+            return None
+        eligible = [
+            p for p in _default_assignee_pool
+            if p != current_assignee
+            and p not in _blocked_profiles
+            and (
+                _per_profile_cap is None
+                or _per_profile_running.get(p, 0) < _per_profile_cap
+            )
+        ]
+        if not eligible:
+            return None
+        return min(eligible, key=lambda p: _per_profile_running.get(p, 0))
+
+    # Resource-ledger guard: a task's explicit assignee may name a pool the
+    # operator has already marked RED (quota exhausted, entitlement withdrawn)
+    # or put on cooldown. Spawning it is a guaranteed wasted attempt. Move the
+    # original card (same id, same workspace) to a legal green default pool
+    # member when one has capacity; otherwise leave it ready and report why.
+    _blocked_profiles = _b05_blocked_profile_reasons()
+
+    def _green_pool_target() -> str | None:
+        eligible = [
+            p for p in _default_assignee_pool
+            if p not in _blocked_profiles
+            and (_per_profile_cap is None
+                 or _per_profile_running.get(p, 0) < _per_profile_cap)
+        ]
+        if not eligible:
+            return None
+        return min(eligible, key=lambda p: _per_profile_running.get(p, 0))
+
     for row in ready_rows:
         if max_spawn is not None and running_count + spawned >= max_spawn:
             break
@@ -6774,9 +8038,10 @@ def _dispatch_once_locked(
             # ("default") was perfectly clear (#27145). Mutating the row
             # (not just the in-memory view) keeps diagnostics and the
             # board state consistent: the task is now legitimately owned
-            # by ``kanban.default_assignee``, not "unassigned but secretly
-            # routed".
-            if _default_assignee and _default_assignee_resolved:
+            # by the selected default assignee, not "unassigned but secretly
+            # routed". A pool picks the least-loaded eligible profile.
+            _picked = _pick_default_assignee()
+            if _picked and _default_assignee_resolved:
                 # Dry-run: show what WOULD happen (auto-assign + spawn) without
                 # mutating the DB. Real run: mutate the row + emit the
                 # 'assigned' event so the board state matches what just happened.
@@ -6786,12 +8051,12 @@ def _dispatch_once_locked(
                             conn.execute(
                                 "UPDATE tasks SET assignee = ? WHERE id = ? "
                                 "AND (assignee IS NULL OR assignee = '')",
-                                (_default_assignee, row["id"]),
+                                (_picked, row["id"]),
                             )
                             _append_event(
                                 conn, row["id"], "assigned",
                                 {
-                                    "assignee": _default_assignee,
+                                    "assignee": _picked,
                                     "source": "kanban.default_assignee",
                                 },
                             )
@@ -6799,11 +8064,11 @@ def _dispatch_once_locked(
                         _log.debug(
                             "kanban dispatch: failed to apply default_assignee=%r "
                             "to task %s",
-                            _default_assignee, row["id"], exc_info=True,
+                            _picked, row["id"], exc_info=True,
                         )
                         result.skipped_unassigned.append(row["id"])
                         continue
-                row_assignee = _default_assignee
+                row_assignee = _picked
                 result.auto_assigned_default.append(row["id"])
             else:
                 result.skipped_unassigned.append(row["id"])
@@ -6831,6 +8096,47 @@ def _dispatch_once_locked(
             # of human-pulled work.
             result.skipped_nonspawnable.append(row["id"])
             continue
+        # Resource-ledger guard (see _b05_blocked_profile_reasons). A RED or
+        # cooling pool must not be spawned even when the card names it
+        # explicitly. Move the SAME card to a legal green pool member; the
+        # original id, workspace and contract are preserved.
+        _blocked_reason = _blocked_profiles.get(row_assignee)
+        if _blocked_reason:
+            _green_target = _green_pool_target()
+            if _green_target is None:
+                result.skipped_pool_blocked.append(
+                    (row["id"], row_assignee, _blocked_reason)
+                )
+                continue
+            if not dry_run:
+                try:
+                    with write_txn(conn):
+                        cur = conn.execute(
+                            "UPDATE tasks SET assignee = ? WHERE id = ? "
+                            "AND assignee = ?",
+                            (_green_target, row["id"], row_assignee),
+                        )
+                        if cur.rowcount:
+                            _append_event(
+                                conn, row["id"], "reassigned",
+                                {
+                                    "from": row_assignee,
+                                    "to": _green_target,
+                                    "source": "kanban.resource_pool_guard",
+                                    "reason": _blocked_reason,
+                                },
+                            )
+                except Exception:
+                    _log.debug(
+                        "kanban dispatch: resource-pool reassign failed for %s",
+                        row["id"], exc_info=True,
+                    )
+                    result.skipped_pool_blocked.append(
+                        (row["id"], row_assignee, _blocked_reason)
+                    )
+                    continue
+            result.spilled.append((row["id"], row_assignee, _green_target))
+            row_assignee = _green_target
         # Per-profile concurrency cap (#21582): even if there's global
         # headroom, refuse to spawn for an assignee that's already at
         # its in-flight cap. Prevents one profile's local model / API
@@ -6840,10 +8146,55 @@ def _dispatch_once_locked(
         if _per_profile_cap is not None:
             current = _per_profile_running.get(row_assignee, 0)
             if current >= _per_profile_cap:
-                result.skipped_per_profile_capped.append(
-                    (row["id"], row_assignee, current)
+                # Pool spillover: when the assignee names a member of the
+                # operator's shared default pool, and that profile is at
+                # its in-flight cap, the task is *interchangeable work*
+                # — move it to the least-loaded idle pool member instead
+                # of parking it in ready forever. Without this, a pool
+                # with N profiles and a per-profile cap of 1 stalls as
+                # soon as the first N ready tasks happen to be assigned
+                # to the same N (or fewer) profiles: the dispatcher then
+                # reports "ready queue non-empty for N consecutive ticks
+                # but 0 workers spawned" while idle capacity sits unused
+                # (observed 2026-12-04: 4 ready, 2 running, 3 idle
+                # profiles, 0 spawns for 11 consecutive ticks).
+                _spill_target = _pick_pool_spillover(row_assignee)
+                if _spill_target is None:
+                    result.skipped_per_profile_capped.append(
+                        (row["id"], row_assignee, current)
+                    )
+                    continue
+                if not dry_run:
+                    try:
+                        with write_txn(conn):
+                            cur = conn.execute(
+                                "UPDATE tasks SET assignee = ? WHERE id = ? "
+                                "AND assignee = ?",
+                                (_spill_target, row["id"], row_assignee),
+                            )
+                            if cur.rowcount:
+                                _append_event(
+                                    conn, row["id"], "reassigned",
+                                    {
+                                        "from": row_assignee,
+                                        "to": _spill_target,
+                                        "source": "kanban.pool_spillover",
+                                        "reason": "per_profile_cap",
+                                    },
+                                )
+                    except Exception:
+                        _log.debug(
+                            "kanban dispatch: pool spillover failed for task %s",
+                            row["id"], exc_info=True,
+                        )
+                        result.skipped_per_profile_capped.append(
+                            (row["id"], row_assignee, current)
+                        )
+                        continue
+                result.spilled.append(
+                    (row["id"], row_assignee, _spill_target)
                 )
-                continue
+                row_assignee = _spill_target
         # Respawn guard: refuse to re-spawn when useful work is already
         # in-flight/recent, or when the last failure is a deterministic
         # blocker (quota / auth). The guard defers the spawn this tick so
@@ -6964,6 +8315,19 @@ def _dispatch_once_locked(
             profile_exists = None  # type: ignore[assignment]
         if profile_exists is not None and not profile_exists(row["assignee"]):
             result.skipped_nonspawnable.append(row["id"])
+            continue
+        # Resource-ledger guard (same fail-closed rule as the ready column):
+        # a RED or cooling pool must not take review work either. Do NOT
+        # reassign a review card — a reviewer may have to differ from the
+        # contributor, so only the green-pool selection rule is safe for
+        # ready work. Leave the card in 'review' and let the next tick retry
+        # once the pool is green again, instead of burning a guaranteed
+        # failed spawn on an unqualified resource.
+        _review_blocked = _blocked_profiles.get(row["assignee"])
+        if _review_blocked:
+            result.skipped_pool_blocked.append(
+                (row["id"], row["assignee"], _review_blocked)
+            )
             continue
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))
@@ -7334,6 +8698,11 @@ def _default_spawn(
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
     env["HERMES_KANBAN_WORKSPACE"] = workspace
+    # Mark the subprocess as a worker for the gateway guard
+    # (hermes_cli.worker_guard): a worker may not start or replace the
+    # production gateway. The marker is inherited by every tool call the
+    # worker makes, which is exactly the blast radius we need to close.
+    env["HERMES_WORKER_SANDBOX"] = "1"
     # Pin TERMINAL_CWD to the task's workspace so the worker's file tools and
     # context-file loader anchor on the workspace, not whatever cwd the
     # dispatching gateway happened to export. The worker subprocess is already

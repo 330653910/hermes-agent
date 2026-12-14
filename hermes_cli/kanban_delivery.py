@@ -1,0 +1,1478 @@
+"""Native delivery acceptance for kanban completion.
+
+A worker writes ``kanban_complete`` itself. Nothing in the native chain
+independently checks that the card's own PASS clause was really satisfied,
+so a card could close on prose alone. This module closes that gap with the
+thinnest mechanism available: the contract text *is* the acceptance test.
+
+If the card body declares a runnable test (its PASS line names a test
+file, or its allowed paths are test files), completion verifies that exact
+declared command inside the task workspace and refuses to close the card
+unless the runner reports executed, passing tests. A recent PASS may be
+reused only for the same contract, exact HEAD, tracked/untracked workspace
+delta, command, runtime and installed dependency fingerprint. Dynamic
+integration/live/e2e/smoke tests are never cached. Evidence is process-local
+and expires; no database or sidecar state is written. The refusal is returned
+to the worker as a tool error while the card is still in flight, so the
+worker repairs the real cause in the same run instead of burning a retry
+window.
+
+Design constraints (deliberate):
+
+* No new process, service, scheduler or state file. This runs inside the
+  completing worker's own call, against its own workspace.
+* No arbitrary command execution: the argv is assembled from validated
+  tokens (``node --test <safe test paths>`` / a test file for python), not
+  from a model-supplied string.
+* Reuse only a short-lived in-process PASS with an exact contract,
+  HEAD, worktree, command and runtime/dependency fingerprint. Dynamic test
+  scopes are always rerun. No SQLite, sidecar or other persistent cache.
+* No time-based retry accounting. A card that cannot pass its own PASS clause
+  is not "retried after N minutes"; the worker must fix it now, and
+  the native consecutive-failure counter is what bounds repeated attempts.
+* Fail *open* on infrastructure gaps (no workspace, no runnable runtime,
+  no declared test) and record that decision in an audit event. Fail
+  *closed* only on a test that actually ran and failed.
+
+Deployment-type dir tasks (an install/deployment-only order whose
+workspace is an empty directory) resolve their declared test against a
+trusted source checkout instead of the empty workspace: the source root
+and its git HEAD are recorded so the acceptance evidence is verifiable.
+Normal source-code orders keep their original cwd unchanged.
+"""
+
+from __future__ import annotations
+
+import os
+import re
+import shutil
+import subprocess
+import sys
+import tempfile
+from collections import OrderedDict
+import time
+import json
+import hashlib
+from pathlib import Path
+from typing import Iterable, Optional, Sequence
+
+# --- contract parsing ------------------------------------------------------
+
+# A contract line is ``KEY: value`` or ``key=value``. B0 orders use both.
+_KEY_LINE = re.compile(r"^([A-Za-z][A-Za-z0-9_]{0,40})\s*[:=]\s?(.*)$")
+
+_SAFE_REL = re.compile(r"^[A-Za-z0-9_-][A-Za-z0-9._/-]*$")
+
+
+def _safe_rel(path: str) -> bool:
+    if not _SAFE_REL.match(path or ""):
+        return False
+    parts = [p for p in path.split("/") if p]
+    return bool(parts) and all(p not in (".", "..") for p in parts)
+
+
+_NODE_TEST = re.compile(
+    r"(?:^|[./_-])(?:test[._-][^/]+|[^/]+[._-](?:test|spec))\.(?:mjs|cjs|js|mts|cts|ts)$"
+)
+_PY_TEST = re.compile(r"(?:^|/)(?:test_[^/]+|[^/]+\.test)\.py$")
+_VITEST_TEST = re.compile(r"(?:^|/)[^/]+\.(?:test|spec)\.(?:[cm]?[jt]sx?)$")
+
+_VITEST_FLAGS = frozenset({
+    "--run",
+    "--isolate",
+    "--no-isolate",
+    "--no-file-parallelism",
+    "--file-parallelism",
+    "--silent",
+    "--disable-console-intercept",
+    "--no-color",
+    "--watch=false",
+})
+
+_SHELL_UNSAFE = re.compile(r"[`$&|<>]|&&|\|\||\$\(")
+
+_UNSUPPORTED_VERIFIER_PATTERNS = (
+    (re.compile(r"(?i)(?<![\w-])(?:pytest|jest|mocha|ava|tap|cypress|playwright)(?:\s+\S+)?\b"),
+     "unsupported test verifier"),
+    (re.compile(r"(?i)(?<![\w-])(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b"),
+     "package-manager test scripts are not an explicit verifier"),
+    (re.compile(r"(?i)(?<![\w-])(?:npx|pnpm\s+exec|yarn\s+exec)\s+vitest\b"),
+     "vitest must resolve from the workspace, not npx/package managers"),
+    (re.compile(r"(?i)(?<![\w-])vitest(?!\s+run\b)"),
+     "vitest must be declared explicitly as `vitest run <test files>`"),
+    (re.compile(r"(?i)(?<![\w-])(?:go|cargo)\s+test\b"),
+     "unsupported test verifier"),
+    (re.compile(r"(?<![\w-])node\s+[A-Za-z0-9._/-]+\.(?:[cm]?[jt]sx?)\b"),
+     "node test declarations must use `node --test <test files>`"),
+)
+
+_TEST_INTENT = re.compile(
+    r"(?i)(?<![\w-])(?:vitest|pytest|jest|mocha|unittest|node\s+--test)\b"
+    r"|测试|\btests?\b"
+)
+
+_ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
+
+
+def _is_node_test(path: str) -> bool:
+    return _safe_rel(path) and bool(_NODE_TEST.search(path))
+
+
+def _is_python_test(path: str) -> bool:
+    return _safe_rel(path) and bool(_PY_TEST.search(path))
+
+
+def _is_vitest_test(path: str) -> bool:
+    return _safe_rel(path) and bool(_VITEST_TEST.search(path))
+
+
+def _looks_like_test_path(path: str) -> bool:
+    return (
+        _is_node_test(path)
+        or _is_python_test(path)
+        or _is_vitest_test(path)
+    )
+
+
+def contract_field(body: str, key: str) -> str:
+    """Return the value of ``key`` in a B0-style contract body.
+
+    Mirrors the historical order-intake rule: the separator is the first
+    ``:`` or ``=`` that appears *after* the key, because contract prose often
+    contains ``=`` later (``authority=false``). Searching for the first ``=``
+    anywhere truncated GOAL/PASS and made valid orders look testless.
+    """
+    for line in (body or "").splitlines():
+        if line.startswith(key + ":") or line.startswith(key + "="):
+            rest = line[len(key) + 1 :]
+            return rest.strip()
+    return ""
+
+
+def allowed_paths(body: str) -> list[str]:
+    raw = contract_field(body, "allowed_paths")
+    return [p.strip() for p in raw.split(",") if p.strip()]
+
+
+def _arg_tokens(text: str) -> list[str]:
+    """Tokenize the argument span after one declared command.
+
+    Command arguments are validated token-by-token; this never feeds a
+    shell. Full-width punctuation and non-ASCII prose terminate an argument
+    span so prose after a declaration does not become part of argv.
+    """
+    tokens: list[str] = []
+    for raw in (text or "").split():
+        token = raw.strip("()[]{},.;:，。；;、")
+        if not token:
+            continue
+        if token.casefold() in ("and", "then", "与", "和", "以及"):
+            continue
+        if ord(token[0]) > 127:
+            break
+        match = re.match(r"[A-Za-z0-9._/+=@:-]+", token)
+        if not match:
+            tokens.append(token)
+            break
+        prefix = match.group(0)
+        rest = token[match.end():]
+        tokens.append(prefix)
+        if not rest:
+            continue
+        if ord(rest[0]) > 127 or rest[0] in "，。；、":
+            break
+        # Anything else glued to a token (quotes, globs, shell separators)
+        # is rejected by the validators below rather than silently ignored.
+        tokens.append(rest)
+        break
+    return tokens
+
+
+def parse_declared_tests(body: str) -> dict:
+    """Parse the card's own PASS-declared test commands.
+
+    Returns an audit dict with ``commands`` (each a canonical validated
+    argv), ``error`` (a stable blocking code) and ``reason``. Supported
+    verifiers are explicit ``vitest run <files>``, ``node --test <files>``
+    and ``python3 <test.py>`` declarations. Mixing them is allowed; every
+    command is validated and later executed separately. No runner is ever
+    inferred from a file extension such as ``.ts`` or ``.mjs``.
+    """
+    pass_text = contract_field(body, "PASS")
+    allowed = allowed_paths(body)
+    if not pass_text and not allowed:
+        return {"commands": [], "error": None, "reason": ""}
+
+    if _SHELL_UNSAFE.search(pass_text or ""):
+        return {
+            "commands": [],
+            "error": "unsafe_command",
+            "reason": "declared test command contains shell metacharacters; refuse to execute",
+        }
+
+    for pattern, reason in _UNSUPPORTED_VERIFIER_PATTERNS:
+        found = pattern.search(pass_text or "")
+        if found:
+            return {
+                "commands": [],
+                "error": "unsupported_verifier",
+                "reason": f"{reason}: {found.group(0).strip()}",
+            }
+
+    matchers = (
+        ("vitest", re.compile(r"(?<![A-Za-z0-9_./-])vitest\s+run(?=\s|$|[；;，,。])")),
+        ("node", re.compile(r"(?<![A-Za-z0-9_./-])node(?=\s+--)")),
+        ("python", re.compile(r"(?<![A-Za-z0-9_./-])python3?(?=\s|$|[；;，,。])")),
+    )
+    matches = []
+    for kind, pattern in matchers:
+        for match in pattern.finditer(pass_text or ""):
+            matches.append((match.start(), match.end(), kind, match))
+    matches.sort(key=lambda item: item[0])
+
+    commands: list[list[str]] = []
+    for index, (_, head_end, kind, _) in enumerate(matches):
+        arg_end = matches[index + 1][0] if index + 1 < len(matches) else len(pass_text or "")
+        tokens = _arg_tokens(pass_text[head_end:arg_end])
+        if kind == "vitest":
+            flags: list[str] = []
+            paths: list[str] = []
+            for token in tokens:
+                if token.startswith("-"):
+                    if token not in _VITEST_FLAGS:
+                        return {
+                            "commands": [],
+                            "error": "invalid_test_arguments",
+                            "reason": f"unsupported vitest argument: {token}",
+                        }
+                    flags.append(token)
+                elif _is_vitest_test(token):
+                    paths.append(token)
+                else:
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": f"vitest test path is not a safe declared test file: {token}",
+                    }
+            if not paths:
+                return {
+                    "commands": [],
+                    "error": "missing_test_files",
+                    "reason": "vitest run declaration names no explicit test files",
+                }
+            commands.append([
+                "vitest", "run",
+                *dict.fromkeys(flags),
+                *dict.fromkeys(paths),
+            ])
+            continue
+
+        if kind == "node":
+            has_test = False
+            flags: list[str] = []
+            paths: list[str] = []
+            for token in tokens:
+                if token == "--test":
+                    has_test = True
+                    flags.append(token)
+                elif token == "--experimental-strip-types":
+                    flags.append(token)
+                elif token.startswith("-"):
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": f"unsupported node argument: {token}",
+                    }
+                elif _is_node_test(token):
+                    paths.append(token)
+                else:
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": f"node test path is not a safe declared test file: {token}",
+                    }
+            if not has_test:
+                return {
+                    "commands": [],
+                    "error": "invalid_test_arguments",
+                    "reason": "node test declaration must include --test",
+                }
+            if not paths:
+                return {
+                    "commands": [],
+                    "error": "missing_test_files",
+                    "reason": "node --test declaration names no explicit test files",
+                }
+            commands.append([
+                "node", "--experimental-strip-types", "--test",
+                *dict.fromkeys(paths),
+            ])
+            continue
+
+        paths = []
+        for token in tokens:
+            if token.startswith("-"):
+                return {
+                    "commands": [],
+                    "error": "invalid_test_arguments",
+                    "reason": f"unsupported python argument: {token}",
+                }
+            if _is_python_test(token):
+                paths.append(token)
+            else:
+                return {
+                    "commands": [],
+                    "error": "invalid_test_arguments",
+                    "reason": f"python test path is not a safe declared test file: {token}",
+                }
+        if not paths:
+            return {
+                "commands": [],
+                "error": "missing_test_files",
+                "reason": "python3 declaration names no explicit test files",
+            }
+        commands.append(["python3", *dict.fromkeys(paths)])
+
+    if not commands:
+        # Legacy declarations that name only a bare python test file (no
+        # explicit runner word) keep their existing meaning. Node/Vitest
+        # files are never inferred from extensions.
+        py_tokens = [
+            m.group(1)
+            for m in re.finditer(
+                r"(?<![A-Za-z0-9._/\\-])([A-Za-z0-9._/\\-]+\.py)(?![A-Za-z0-9._/\\-])",
+                pass_text or "",
+            )
+        ]
+        if py_tokens:
+            if not all(_is_python_test(token) for token in py_tokens):
+                return {
+                    "commands": [],
+                    "error": "invalid_test_arguments",
+                    "reason": "declared python test path is unsafe or not a test file",
+                }
+            resolved: list[str] = []
+            for token in py_tokens:
+                if "/" in token:
+                    resolved.append(token)
+                    continue
+                matches_allowed = [
+                    p for p in allowed
+                    if _is_python_test(p) and p.split("/")[-1] == token
+                ]
+                if len(matches_allowed) != 1:
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": f"bare python test file is ambiguous: {token}",
+                    }
+                resolved.append(matches_allowed[0])
+            commands.append(["python3", *dict.fromkeys(resolved)])
+
+    if not commands:
+        has_test_paths = any(_looks_like_test_path(p) for p in allowed)
+        if has_test_paths or _TEST_INTENT.search(pass_text or ""):
+            return {
+                "commands": [],
+                "error": "missing_test_verifier",
+                "reason": (
+                    "contract requires tests but declares no explicit supported "
+                    "verifier command; extension-based runner inference is disabled"
+                ),
+            }
+        return {"commands": [], "error": None, "reason": ""}
+
+    if len({tuple(command) for command in commands}) != len(commands):
+        deduped = []
+        seen = set()
+        for command in commands:
+            key = tuple(command)
+            if key not in seen:
+                seen.add(key)
+                deduped.append(command)
+        commands = deduped
+    return {"commands": commands, "error": None, "reason": ""}
+
+
+def declared_test_commands(body: str) -> Optional[list[list[str]]]:
+    """All validated declared test commands, in contract order."""
+    parsed = parse_declared_tests(body)
+    if parsed["error"]:
+        return None
+    return list(parsed["commands"])
+
+
+def declared_test_argv(body: str) -> Optional[list[str]]:
+    """Return the single whitelisted argv for the card's own PASS-declared test.
+
+    Returns ``None`` when the contract does not declare exactly one runnable
+    supported test, which is the honest "no single acceptance command" answer.
+    """
+    commands = declared_test_commands(body)
+    if commands is None or len(commands) != 1:
+        return None
+    return commands[0]
+
+
+# --- execution -------------------------------------------------------------
+
+_PY_RAN = re.compile(r"Ran (\d+) tests? in ")
+_PY_OK = re.compile(r"(?:^|\n)OK\b")
+_PY_PASSED = re.compile(r"(\d+) (?:tests? )?passed", re.I)
+_PY_FAILED = re.compile(r"FAILURES?:|FAILED \(|(?<![A-Za-z0-9])\d+ failed\b", re.I)
+_NODE_PASS = re.compile(r"(?:#|\u2139)\s*pass (\d+)")
+_NODE_FAIL = re.compile(r"(?:#|\u2139)\s*fail (\d+)")
+_NODE_TOTAL = re.compile(r"(?:#|\u2139)\s*tests (\d+)")
+_NODE_CANCELLED = re.compile(r"(?:#|\u2139)\s*cancelled (\d+)")
+_NODE_SKIPPED = re.compile(r"(?:#|\u2139)\s*skipped (\d+)")
+_NODE_TODO = re.compile(r"(?:#|\u2139)\s*todo (\d+)")
+
+
+def _node_tally(pattern, text: str) -> tuple[bool, Optional[int]]:
+    """One Node summary line: (present, value); value None when contradictory."""
+    values = {int(match.group(1)) for match in pattern.finditer(text)}
+    if not values:
+        return False, 0
+    if len(values) > 1:
+        return True, None
+    return True, values.pop()
+
+
+def _observed_vitest_pass(text: str) -> bool:
+    clean = _ANSI_ESCAPE.sub("", text or "")
+    summaries = [
+        line for line in clean.splitlines()
+        if re.match(r"^\s*Tests\s+", line)
+    ]
+    if not summaries:
+        return False
+    for line in summaries:
+        body = re.sub(r"^\s*Tests\s+", "", line).strip()
+        if re.search(r"\bno tests\b", body, re.I):
+            return False
+        total_match = re.search(r"\((\d+)\)\s*$", body)
+        if not total_match:
+            return False
+        total = int(total_match.group(1))
+        counts: dict[str, int] = {}
+        for match in re.finditer(
+            r"(\d+)\s+(passed|failed|skipped|todo|disabled|pending)\b",
+            body,
+            re.I,
+        ):
+            key = match.group(2).lower()
+            counts[key] = counts.get(key, 0) + int(match.group(1))
+        if (
+            total < 1
+            or counts.get("passed", 0) != total
+            or counts.get("failed", 0) != 0
+            or counts.get("skipped", 0) != 0
+            or counts.get("todo", 0) != 0
+            or counts.get("disabled", 0) != 0
+            or counts.get("pending", 0) != 0
+            or sum(counts.values()) != total
+        ):
+            return False
+    return True
+
+
+def observed_passing_run(argv: Sequence[str], output: str) -> bool:
+    """True only when the runner itself reports executed, passing tests."""
+    text = output or ""
+    runner = Path(argv[0]).name if argv else ""
+    if runner in ("vitest", "vitest.mjs"):
+        return _observed_vitest_pass(text)
+    if runner == "node":
+        total_present, total = _node_tally(_NODE_TOTAL, text)
+        pass_present, passed = _node_tally(_NODE_PASS, text)
+        fail_present, failed = _node_tally(_NODE_FAIL, text)
+        # A missing or contradictory denominator is not complete evidence.
+        if not (total_present and pass_present and fail_present):
+            return False
+        if total is None or passed is None or failed is None:
+            return False
+        if total < 1 or passed != total or failed != 0:
+            return False
+        # Skipped/todo/cancelled tests are never evidence that the mandatory
+        # tally completed (optional tests must be declared separately).
+        for pattern in (_NODE_CANCELLED, _NODE_SKIPPED, _NODE_TODO):
+            present, value = _node_tally(pattern, text)
+            if value is None or (present and value != 0):
+                return False
+        return True
+    if runner != "python3":
+        return False
+    ran = _PY_RAN.search(text)
+    if ran:
+        return int(ran.group(1)) >= 1 and bool(_PY_OK.search(text))
+    passed = _PY_PASSED.search(text)
+    return bool(passed and int(passed.group(1)) >= 1) and not _PY_FAILED.search(text)
+
+
+def _python_executable() -> Optional[str]:
+    candidates = [
+        str(Path.home() / ".hermes/hermes-agent/venv/bin/python"),
+        sys.executable,
+        shutil.which("python3"),
+    ]
+    for candidate in candidates:
+        if candidate and Path(candidate).exists():
+            return candidate
+    return None
+
+
+def _python_site_packages(python: str) -> Optional[str]:
+    """site-packages of a real venv, or None (never a system prefix)."""
+    root = Path(python).resolve().parent.parent
+    if str(root) in ("/", "/usr", "/usr/local", "/opt", "/opt/homebrew"):
+        return None
+    if not (root / "pyvenv.cfg").exists():
+        return None
+    lib = root / "lib"
+    if not lib.is_dir():
+        return None
+    for entry in sorted(lib.iterdir()):
+        if re.fullmatch(r"python\d+\.\d+", entry.name):
+            site = entry / "site-packages"
+            if site.is_dir():
+                return str(site)
+    return None
+
+
+def _resolve_local_vitest(workspace: Path) -> Optional[str]:
+    """Resolve the workspace-local Vitest executable, never a global one."""
+    candidate = Path(workspace) / "node_modules" / ".bin" / "vitest"
+    try:
+        if candidate.is_file() and os.access(candidate, os.X_OK):
+            return str(candidate)
+    except OSError:
+        return None
+    return None
+
+
+def _runtime_argv(argv: Sequence[str], workspace: Optional[Path] = None) -> Optional[list[str]]:
+    if not argv:
+        return None
+    if argv[0] == "vitest":
+        if workspace is None:
+            return None
+        vitest = _resolve_local_vitest(workspace)
+        return [vitest, *argv[1:]] if vitest else None
+    if argv[0] == "node":
+        node = shutil.which("node") or (
+            "/opt/homebrew/bin/node" if Path("/opt/homebrew/bin/node").exists() else None
+        )
+        return [node, *argv[1:]] if node else None
+    if argv[0] == "python3":
+        python = _python_executable()
+        return [python, *argv[1:]] if python else None
+    return None
+
+
+def _python_invocations(python: str, path: str) -> list[list[str]]:
+    """Candidate invocations for one declared python test path.
+
+    Contract authors write ``python3 path/to/test_x.py`` regardless of the
+    runner the file actually uses. Try the file's own runner shapes in order
+    of specificity — unittest discovery for ``test_*.py``, then pytest, then
+    a bare run — and accept the first one that reports executed tests.
+    """
+    name = path.split("/")[-1]
+    directory = os.path.dirname(path) or "."
+    candidates: list[list[str]] = []
+    if name.startswith("test_"):
+        candidates.append(
+            [python, "-m", "unittest", "discover", "-s", directory, "-p", name]
+        )
+    candidates.append([python, "-m", "pytest", "--import-mode=importlib", "-q", path])
+    candidates.append([python, path])
+    return candidates
+
+
+def _aggregate_python(
+    python: str, paths: Sequence[str], *, cwd: Path, env: dict, timeout: int
+) -> tuple[bool, str, str]:
+    outputs: list[str] = []
+    for path in paths:
+        last_out = ""
+        last_code = "tests_not_executed"
+        for invocation in _python_invocations(python, path):
+            ok, code, out = _run_once(invocation, cwd=cwd, env=env, timeout=timeout)
+            last_out, last_code = out, code
+            outputs.append(out)
+            if ok:
+                break
+            # A runner that could not start (module missing) is not a verdict
+            # on the test; try the next shape.
+            if code == "tests_failed":
+                # Collection errors (module not found, import errors) are
+                # not a test verdict; fall through to next invocation.
+                if "ModuleNotFoundError" in out or "ImportError" in out or "error: " in out:
+                    continue
+                # Real test failures are a verdict.
+                return False, code, "\n".join(outputs)
+            if code in ("timeout", "runtime_unavailable"):
+                return False, code, "\n".join(outputs)
+        else:
+            return False, last_code, "\n".join(outputs)
+    return True, "passed", "\n".join(outputs)
+
+
+# --- deployment-source binding for deployment-type dir tasks --------------
+
+
+def _trusted_source_roots() -> list[Path]:
+    """Known trusted git checkouts where deployment-type tests may live."""
+    roots: list[Path] = []
+    home = Path.home()
+    mirror = home / ".hermes/arova-owner-board/source-main-stable"
+    if mirror.is_dir() and (mirror / ".git").exists():
+        roots.append(mirror)
+    return roots
+
+
+def _is_deployment_dir_task(body: str, workspace_path: Optional[str]) -> bool:
+    """True when the task is a deployment/acceptance-type dir workspace.
+
+    A deployment-type task has workspace_kind 'dir' with no .git, and
+    allowed_paths pointing to files that are NOT in the workspace.
+    Normal source-code orders keep their original cwd unchanged.
+    """
+    if not workspace_path:
+        return False
+    workspace = Path(workspace_path)
+    if not workspace.is_dir():
+        return False
+    if (workspace / ".git").exists():
+        return False
+    allowed = allowed_paths(body)
+    if not allowed:
+        return False
+    if any((workspace / p).exists() for p in allowed if "/" in p):
+        return False
+    return True
+
+
+def deployment_source_root(
+    body: str, workspace_path: Optional[str]
+) -> Optional[Path]:
+    """Return a trusted source root for a deployment-type dir task.
+
+    The root must contain all declared test files and be a git repo.
+    Returns None for normal source-code tasks or untrusted roots.
+    Source and version must be verifiable; no arbitrary cwd or
+    mutable main is accepted.
+    """
+    if not _is_deployment_dir_task(body, workspace_path):
+        return None
+    commands = declared_test_commands(body)
+    if not commands:
+        return None
+    test_paths: list[str] = []
+    for test_argv in commands:
+        if test_argv[0] == "python3":
+            test_paths.extend(p for p in test_argv[1:] if p.endswith(".py"))
+        elif test_argv[0] in ("node", "vitest"):
+            test_paths.extend(p for p in test_argv[1:] if not p.startswith("--"))
+    if not test_paths:
+        return None
+    for root in _trusted_source_roots():
+        if all((root / p).exists() for p in test_paths):
+            return root
+    return None
+
+
+def _run_once(
+    argv: Sequence[str], *, cwd: Path, env: dict, timeout: int
+) -> tuple[bool, str, str]:
+    try:
+        with tempfile.TemporaryFile() as out:
+            proc = subprocess.run(
+                list(argv),
+                cwd=str(cwd),
+                env=env,
+                stdout=out,
+                stderr=subprocess.STDOUT,
+                timeout=max(30, int(timeout)),
+                check=False,
+            )
+            out.seek(0)
+            text = out.read().decode("utf-8", "replace")
+        tail = text[-8000:]
+        runner = Path(argv[0]).name if argv else ""
+        if runner in ("vitest", "vitest.mjs"):
+            probe = ["vitest", *argv[1:]]
+        elif "python" in runner:
+            probe = ["python3", *argv[1:]]
+        elif runner.startswith("node"):
+            probe = ["node", *argv[1:]]
+        else:
+            probe = list(argv)
+        if proc.returncode != 0:
+            return False, "tests_failed", tail
+        if not observed_passing_run(probe, text):
+            return False, "tests_not_executed", tail
+        return True, "passed", tail
+    except subprocess.TimeoutExpired as exc:
+        blob = (
+            exc.output.decode("utf-8", "replace")
+            if isinstance(exc.output, bytes)
+            else str(exc.output or "")
+        )
+        return False, "timeout", blob[-8000:]
+    except Exception as exc:  # infra, not a verdict
+        return False, "runtime_unavailable", f"{type(exc).__name__}: {exc}"
+
+
+def _runtime_test_paths(argv: Sequence[str]) -> list[str]:
+    if not argv:
+        return []
+    if argv[0] == "vitest":
+        return [item for item in argv[2:] if not item.startswith("-")]
+    if argv[0] == "node":
+        return [item for item in argv[1:] if not item.startswith("-")]
+    if argv[0] == "python3":
+        return [item for item in argv[1:] if not item.startswith("-")]
+    return []
+
+
+def _validate_workspace_test_paths(
+    root: Path, argv: Sequence[str]
+) -> tuple[bool, str]:
+    root_resolved = root.resolve()
+    for relative in _runtime_test_paths(argv):
+        if not _safe_rel(relative):
+            return False, f"unsafe test path refused: {relative}"
+        candidate = root / relative
+        try:
+            if not candidate.is_file():
+                return False, f"declared test file does not exist: {relative}"
+            resolved = candidate.resolve()
+            if os.path.commonpath((str(root_resolved), str(resolved))) != str(root_resolved):
+                return False, f"declared test path escapes workspace: {relative}"
+        except (OSError, ValueError):
+            return False, f"declared test path cannot be resolved safely: {relative}"
+    return True, ""
+
+
+def run_declared_tests(
+    workspace: Path,
+    argv: Sequence[str],
+    *,
+    timeout_seconds: int = 300,
+) -> tuple[bool, str, str]:
+    """Run the declared test in ``workspace``.
+
+    Returns ``(ok, code, output)`` where ``code`` is one of
+    ``passed`` / ``tests_failed`` / ``tests_not_executed`` /
+    ``runtime_unavailable`` / ``tests_not_executable``.
+    """
+    root = Path(workspace)
+    if not root.is_dir():
+        return False, "runtime_unavailable", f"workspace {root} is not a directory"
+    valid_paths, path_error = _validate_workspace_test_paths(root, argv)
+    if not valid_paths:
+        return False, "tests_not_executable", path_error
+    runtime = _runtime_argv(argv, root)
+    if runtime is None:
+        if argv and argv[0] == "vitest":
+            return (
+                False,
+                "runtime_unavailable",
+                f"local vitest executable not found under {root / 'node_modules/.bin/vitest'}",
+            )
+        return False, "runtime_unavailable", f"no runtime for {argv[0] if argv else ''}"
+
+    python = bool(argv) and argv[0] == "python3"
+    is_vitest = bool(argv) and argv[0] == "vitest"
+    env = {
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
+        "LANG": "en_US.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if is_vitest:
+        env.update({"CI": "1", "NO_COLOR": "1", "FORCE_COLOR": "0"})
+    if python:
+        site = _python_site_packages(_python_executable() or sys.executable)
+        if site:
+            env["PYTHONPATH"] = site
+
+    scratch = tempfile.mkdtemp(prefix="hermes-accept-")
+    env["TMPDIR"] = scratch
+    env["HOME"] = scratch
+    try:
+        if python:
+            return _aggregate_python(
+                runtime[0], list(runtime[1:]),
+                cwd=root, env=env, timeout=timeout_seconds,
+            )
+        return _run_once(runtime, cwd=root, env=env, timeout=timeout_seconds)
+    finally:
+        shutil.rmtree(scratch, ignore_errors=True)
+
+
+# --- gate ------------------------------------------------------------------
+
+
+class DeliveryEvidenceError(ValueError):
+    """Raised when the card's own PASS clause did not actually pass."""
+
+    def __init__(self, code: str, command: Sequence[str], output: str):
+        self.code = code
+        self.command = list(command)
+        self.output = output
+        super().__init__(f"delivery acceptance failed ({code}): {' '.join(command)}")
+
+
+def acceptance_enabled() -> bool:
+    return os.environ.get("HERMES_KANBAN_ACCEPTANCE", "").strip().lower() not in (
+        "0",
+        "off",
+        "false",
+        "disabled",
+    )
+
+
+def _git(workspace: Path, *args: str, timeout: int = 30) -> subprocess.CompletedProcess:
+    return subprocess.run(
+        ["git", "-C", str(workspace), *args],
+        capture_output=True, text=True, timeout=timeout, check=False,
+    )
+
+
+# Process-local only: no worker-writable sidecar, SQLite or persistent cache.
+_EVIDENCE_CACHE: "OrderedDict[str, float]" = OrderedDict()
+_EVIDENCE_CACHE_TTL_SECONDS = 10 * 60
+_EVIDENCE_CACHE_MAX_ENTRIES = 128
+_EVIDENCE_CACHE_MAX_DIFF_BYTES = 8 * 1024 * 1024
+_EVIDENCE_CACHE_MAX_UNTRACKED_BYTES = 16 * 1024 * 1024
+_CACHE_UNSAFE_SCOPE_SEGMENTS = frozenset({
+    "integration", "integrations", "e2e", "live", "smoke", "canary",
+    "acceptance", "network", "real",
+})
+
+
+def _sha256(value: bytes) -> str:
+    return hashlib.sha256(value).hexdigest()
+
+
+def _cacheable_test_scope(argv: Sequence[str]) -> bool:
+    """Only cache deterministic-looking unit/regression scopes."""
+    if not argv or argv[0] not in ("python3", "node", "vitest"):
+        return False
+    for item in argv[1:]:
+        normalized = str(item).replace("\\", "/").lower()
+        segments = [part for part in normalized.split("/") if part]
+        if any(part in _CACHE_UNSAFE_SCOPE_SEGMENTS for part in segments):
+            return False
+        basename = segments[-1] if segments else normalized
+        if any(marker in basename for marker in (
+            "test_live", "live_test", "test_smoke", "smoke_test",
+            "test_e2e", "e2e_test", "test_canary", "canary_test",
+            "test_integration", "integration_test", "test_acceptance",
+            "acceptance_test",
+        )):
+            return False
+    return True
+
+
+
+def _cache_sensitive_path(relative: str) -> bool:
+    name = Path(relative).name.lower()
+    suffix = Path(name).suffix.lower()
+    if name.startswith((".env", "credentials", "secret", "token", "id_rsa", "id_ed25519")):
+        return True
+    return suffix in {".pem", ".key", ".p12", ".pfx", ".sqlite", ".sqlite3", ".db"}
+
+
+def _workspace_cache_state(root: Path) -> Optional[dict]:
+    'Fingerprint exact HEAD and every non-ignored working-tree delta.'
+    # Never inspect or hash a local env file: it may contain credentials.
+    if any((root / name).exists() for name in (".env", ".env.local", ".env.test")):
+        return None
+    if any(path.name != ".env.example" for path in root.glob(".env.*")):
+        return None
+
+    head = _git(root, "rev-parse", "--verify", "HEAD", timeout=10)
+    changed = _git(root, "diff", "--name-only", "-z", "HEAD", timeout=20)
+    untracked = _git(root, "ls-files", "--others", "--exclude-standard", "-z", timeout=20)
+    if any(result.returncode != 0 for result in (head, changed, untracked)):
+        return None
+
+    changed_paths = [p for p in (changed.stdout or "").split("\0") if p]
+    untracked_paths = [p for p in (untracked.stdout or "").split("\0") if p]
+    if any(_cache_sensitive_path(p) for p in changed_paths + untracked_paths):
+        return None
+
+    diff = _git(root, "diff", "--binary", "HEAD", "--", timeout=30)
+    if diff.returncode != 0:
+        return None
+    diff_bytes = (diff.stdout or "").encode("utf-8", "surrogatepass")
+    if len(diff_bytes) > _EVIDENCE_CACHE_MAX_DIFF_BYTES:
+        return None
+
+    untracked_hashes = []
+    total_untracked = 0
+    root_resolved = root.resolve()
+    for relative in untracked_paths:
+        rel_path = Path(relative)
+        if rel_path.is_absolute() or ".." in rel_path.parts:
+            return None
+        candidate = root / rel_path
+        try:
+            if candidate.is_symlink():
+                # An untracked symlink can expose mutable content outside the
+                # workspace; without following it, freshness cannot be proved.
+                return None
+            if not candidate.is_file():
+                return None
+            resolved = candidate.resolve()
+            if os.path.commonpath((str(root_resolved), str(resolved))) != str(root_resolved):
+                return None
+            stat = candidate.stat()
+            total_untracked += stat.st_size
+            if total_untracked > _EVIDENCE_CACHE_MAX_UNTRACKED_BYTES:
+                return None
+            untracked_hashes.append({
+                "path": relative,
+                "mode": stat.st_mode & 0o777,
+                "sha256": _sha256(candidate.read_bytes()),
+            })
+        except OSError:
+            return None
+
+    return {
+        "head": (head.stdout or "").strip(),
+        "diff_sha256": _sha256(diff_bytes),
+        "untracked": untracked_hashes,
+    }
+
+
+def _runtime_cache_state(argv: Sequence[str], root: Path) -> Optional[dict]:
+    'Fingerprint executable, installed package versions and editable sources.'
+    probe_env = {
+        "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
+        "LANG": "en_US.UTF-8",
+        "PYTHONDONTWRITEBYTECODE": "1",
+    }
+    if argv and argv[0] == "python3":
+        python = _python_executable()
+        if not python:
+            return None
+        site = _python_site_packages(python)
+        if site:
+            probe_env["PYTHONPATH"] = site
+        probe_script = r'''
+import importlib.metadata as md
+import json
+import platform
+import sys
+from pathlib import Path
+from urllib.parse import unquote, urlparse
+
+distributions = []
+for dist in md.distributions():
+    name = (dist.metadata.get("Name") or "").lower()
+    version = dist.version
+    raw = dist.read_text("direct_url.json")
+    editable = False
+    local_path = None
+    if raw:
+        try:
+            direct = json.loads(raw)
+            editable = bool(direct.get("dir_info", {}).get("editable"))
+            parsed = urlparse(direct.get("url", ""))
+            if editable and parsed.scheme == "file":
+                local_path = unquote(parsed.path)
+        except Exception:
+            pass
+    distributions.append({
+        "name": name,
+        "version": version,
+        "editable": editable,
+        "local_path": local_path,
+    })
+
+module_file = None
+try:
+    import hermes_cli.kanban_delivery as module
+    module_file = str(Path(module.__file__).resolve())
+except Exception:
+    pass
+
+print(json.dumps({
+    "version": sys.version,
+    "prefix": sys.prefix,
+    "base_prefix": sys.base_prefix,
+    "sys_path": list(sys.path),
+    "platform": platform.platform(),
+    "distributions": sorted(
+        distributions, key=lambda item: (item["name"], item["version"], str(item["local_path"]))
+    ),
+    "module_file": module_file,
+}, sort_keys=True))
+'''
+        try:
+            probe = subprocess.run(
+                [python, "-c", probe_script],
+                cwd=str(root),
+                capture_output=True,
+                text=True,
+                timeout=20,
+                check=False,
+                env=probe_env,
+            )
+        except Exception:
+            return None
+        if probe.returncode != 0:
+            return None
+        try:
+            runtime = json.loads(probe.stdout)
+        except (TypeError, ValueError):
+            return None
+
+        editable_sources = []
+        root_resolved = root.resolve()
+        for distribution in runtime.get("distributions", []):
+            if not distribution.get("editable"):
+                continue
+            local_path = distribution.get("local_path")
+            if not local_path:
+                return None
+            source_root = Path(local_path).resolve()
+            if not source_root.is_dir():
+                return None
+            try:
+                source_root.relative_to(root_resolved)
+                continue  # Already covered by the task workspace fingerprint.
+            except ValueError:
+                pass
+            source_state = _workspace_cache_state(source_root)
+            if source_state is None:
+                return None
+            editable_sources.append({
+                "path": str(source_root),
+                "state": source_state,
+            })
+
+        module_file = runtime.get("module_file")
+        if module_file:
+            module_path = Path(module_file).resolve()
+            try:
+                module_path.relative_to(root_resolved)
+            except ValueError:
+                package_root = module_path.parent.parent
+                if not any(item["path"] == str(package_root) for item in editable_sources):
+                    package_state = _workspace_cache_state(package_root)
+                    if package_state is None:
+                        return None
+                    editable_sources.append({
+                        "path": str(package_root),
+                        "state": package_state,
+                    })
+
+        return {
+            "kind": "python",
+            "executable": str(Path(python).resolve()),
+            "site_packages": site,
+            "runtime": runtime,
+            "editable_sources": editable_sources,
+        }
+
+    if argv and argv[0] == "node":
+        node = shutil.which("node") or (
+            "/opt/homebrew/bin/node" if Path("/opt/homebrew/bin/node").exists() else None
+        )
+        if not node:
+            return None
+        try:
+            version = subprocess.run(
+                [node, "--version"], capture_output=True, text=True,
+                timeout=10, check=False, env=probe_env,
+            )
+        except Exception:
+            return None
+        if version.returncode != 0:
+            return None
+        manifests = (
+            "package.json", "package-lock.json", "npm-shrinkwrap.json",
+            "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+            "node_modules/.package-lock.json", "node_modules/.modules.yaml",
+            "node_modules/.pnpm/lock.yaml", "node_modules/.yarn-state.yml",
+        )
+        dependency_state = []
+        for relative in manifests:
+            dependency = root / relative
+            try:
+                if dependency.is_file():
+                    if dependency.stat().st_size > _EVIDENCE_CACHE_MAX_DIFF_BYTES:
+                        return None
+                    dependency_state.append((relative, _sha256(dependency.read_bytes())))
+            except OSError:
+                return None
+        node_modules = root / "node_modules"
+        has_install_metadata = any(
+            (root / relative).is_file()
+            for relative in (
+                "node_modules/.package-lock.json",
+                "node_modules/.modules.yaml",
+                "node_modules/.pnpm/lock.yaml",
+                "node_modules/.yarn-state.yml",
+            )
+        )
+        if node_modules.exists() and not has_install_metadata:
+            return None
+        return {
+            "kind": "node",
+            "executable": str(Path(node).resolve()),
+            "version": (version.stdout or version.stderr or "").strip(),
+            "dependencies": dependency_state,
+            "platform": sys.platform,
+        }
+
+    if argv and argv[0] == "vitest":
+        vitest = _resolve_local_vitest(root)
+        node = shutil.which("node") or (
+            "/opt/homebrew/bin/node" if Path("/opt/homebrew/bin/node").exists() else None
+        )
+        if not vitest or not node:
+            return None
+        try:
+            version = subprocess.run(
+                [node, "--version"], capture_output=True, text=True,
+                timeout=10, check=False, env=probe_env,
+            )
+        except Exception:
+            return None
+        if version.returncode != 0:
+            return None
+        manifests = (
+            "package.json", "package-lock.json", "npm-shrinkwrap.json",
+            "pnpm-lock.yaml", "yarn.lock", "bun.lock", "bun.lockb",
+        )
+        dependency_state = []
+        for relative in manifests:
+            dependency = root / relative
+            try:
+                if dependency.is_file():
+                    if dependency.stat().st_size > _EVIDENCE_CACHE_MAX_DIFF_BYTES:
+                        return None
+                    dependency_state.append((relative, _sha256(dependency.read_bytes())))
+            except OSError:
+                return None
+        for relative in ("node_modules/vitest/package.json",):
+            dependency = root / relative
+            try:
+                if not dependency.is_file():
+                    return None
+                if dependency.stat().st_size > _EVIDENCE_CACHE_MAX_DIFF_BYTES:
+                    return None
+                dependency_state.append((relative, _sha256(dependency.read_bytes())))
+            except OSError:
+                return None
+        try:
+            bin_digest = _sha256((root / "node_modules" / ".bin" / "vitest").read_bytes())
+        except OSError:
+            return None
+        return {
+            "kind": "vitest",
+            "executable": str(Path(vitest).resolve()),
+            "version": (version.stdout or version.stderr or "").strip(),
+            "bin_sha256": bin_digest,
+            "dependencies": dependency_state,
+            "platform": sys.platform,
+        }
+    return None
+
+
+def _passing_evidence_key(
+    body: str,
+    workspace: Optional[str],
+    argv: Sequence[str],
+    timeout_seconds: int,
+) -> Optional[str]:
+    if not workspace or not _cacheable_test_scope(argv):
+        return None
+    try:
+        root = Path(workspace).resolve()
+        if not root.is_dir():
+            return None
+        workspace_state = _workspace_cache_state(root)
+        runtime_state = _runtime_cache_state(argv, root)
+        if workspace_state is None or runtime_state is None:
+            return None
+        payload = {
+            "schema": "hermes-passing-evidence-v1",
+            "workspace": str(root),
+            "contract_sha256": _sha256((body or "").encode("utf-8", "surrogatepass")),
+            "command": list(argv),
+            "timeout_seconds": int(timeout_seconds),
+            "execution_environment": {
+                "PATH": "/usr/bin:/bin:/usr/sbin:/sbin:/opt/homebrew/bin",
+                "LANG": "en_US.UTF-8",
+                "PYTHONDONTWRITEBYTECODE": "1",
+                "HOME": "isolated-empty-scratch",
+                "TMPDIR": "isolated-scratch",
+            },
+            "workspace_state": workspace_state,
+            "runtime_state": runtime_state,
+        }
+        encoded = json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), ensure_ascii=True
+        ).encode("utf-8")
+        return _sha256(encoded)
+    except Exception:
+        # Fingerprinting is only an optimization. Uncertainty means rerun.
+        return None
+
+
+def _passing_evidence_key_for_commands(
+    body: str,
+    workspace: Optional[str],
+    commands: Sequence[Sequence[str]],
+    timeout_seconds: int,
+) -> Optional[str]:
+    if len(commands) == 1:
+        return _passing_evidence_key(body, workspace, commands[0], timeout_seconds)
+    keys = []
+    for command in commands:
+        key = _passing_evidence_key(body, workspace, command, timeout_seconds)
+        if key is None:
+            return None
+        keys.append(key)
+    return _sha256("\n".join(keys).encode("utf-8"))
+
+
+def _cached_passing_evidence_age(key: str) -> Optional[float]:
+    recorded = _EVIDENCE_CACHE.get(key)
+    if recorded is None:
+        return None
+    age = time.monotonic() - recorded
+    if age < 0 or age > _EVIDENCE_CACHE_TTL_SECONDS:
+        _EVIDENCE_CACHE.pop(key, None)
+        return None
+    _EVIDENCE_CACHE.move_to_end(key)
+    return age
+
+
+def _remember_passing_evidence(key: str) -> None:
+    _EVIDENCE_CACHE[key] = time.monotonic()
+    _EVIDENCE_CACHE.move_to_end(key)
+    while len(_EVIDENCE_CACHE) > _EVIDENCE_CACHE_MAX_ENTRIES:
+        _EVIDENCE_CACHE.popitem(last=False)
+
+
+def publish_requirement(body: str) -> Optional[str]:
+    """``MAIN`` / ``PR`` when the contract requires publishing, else None."""
+    raw = contract_field(body, "publish").strip().upper()
+    if raw in ("MAIN", "PR"):
+        return raw
+    # Contracts also carry it inline inside a section line
+    # ("BOUNDARY: ... publish=MAIN ..."), so fall back to a token scan.
+    match = re.search(r"\bpublish\s*[:=]\s*(MAIN|PR)\b", body or "", re.I)
+    return match.group(1).upper() if match else None
+
+
+def check_publish(workspace: Optional[str], requirement: str) -> dict:
+    """Offline check that the delivered commit actually left the workspace.
+
+    Uses only local remote-tracking refs, so it never blocks on the network.
+    A missing ``origin/*`` ref means "cannot tell", which is recorded instead
+    of guessed.
+    """
+    if not workspace or not Path(workspace).is_dir():
+        return {"publish": requirement, "status": "skipped_no_workspace"}
+    root = Path(workspace)
+    head = _git(root, "rev-parse", "HEAD")
+    if head.returncode != 0:
+        return {"publish": requirement, "status": "skipped_not_a_repo"}
+    sha = (head.stdout or "").strip()
+    if requirement == "MAIN":
+        main = _git(root, "rev-parse", "--verify", "--quiet", "origin/main")
+        if main.returncode != 0:
+            return {"publish": requirement, "status": "skipped_no_origin_main"}
+        contained = _git(root, "merge-base", "--is-ancestor", sha, "origin/main")
+        if contained.returncode == 0:
+            return {"publish": requirement, "status": "published", "sha": sha}
+        return {"publish": requirement, "status": "unpublished", "sha": sha,
+                "detail": "HEAD is not contained in origin/main"}
+    pushed = _git(root, "for-each-ref", "--contains", sha, "refs/remotes/origin")
+    if pushed.returncode != 0 or not (pushed.stdout or "").strip():
+        return {"publish": requirement, "status": "unpublished", "sha": sha,
+                "detail": "HEAD is not on any origin branch"}
+    return {"publish": requirement, "status": "published", "sha": sha}
+
+
+def _receipt_workspace_commit(workspace: str, publish: dict) -> Optional[tuple[str, str]]:
+    sha = publish.get("sha")
+    if publish.get("status") != "published" or not isinstance(sha, str):
+        return None
+    if re.fullmatch(r"[0-9a-f]{40}", sha) is None:
+        return None
+    try:
+        root = Path(workspace)
+        head = _git(root, "rev-parse", "HEAD")
+        state = _git(root, "status", "--porcelain", "--untracked-files=normal")
+        on_main = _git(root, "merge-base", "--is-ancestor", sha, "origin/main")
+        message = _git(root, "show", "-s", "--format=%B", sha)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if head.returncode != 0 or head.stdout.strip() != sha:
+        return None
+    if state.returncode != 0 or state.stdout.strip() or on_main.returncode != 0:
+        return None
+    if message.returncode != 0:
+        return None
+    subject, _, body = message.stdout.partition("\n")
+    task_ids = set(re.findall(r"(?m)^(?:Native order|B05-Task): (t_[a-z0-9]{4,40})[ \t]*$", body))
+    task_ids.update(re.findall(r"\[(?:B05 )?(t_[a-z0-9]{4,40})\]", subject))
+    if len(task_ids) != 1:
+        return None
+    return sha, task_ids.pop()
+
+
+def evaluate_completion(
+    body: str,
+    workspace: Optional[str],
+    *,
+    timeout_seconds: int = 300,
+) -> dict:
+    """Decide whether completion may proceed.
+
+    Order: publishing (offline, contract-declared) then the card's own tests.
+    Returns a small audit dict (never raises for "nothing declared"), or
+    raises DeliveryEvidenceError when the contract was not met.
+    """
+    requirement = publish_requirement(body)
+    parsed = parse_declared_tests(body)
+    if parsed["error"]:
+        raise DeliveryEvidenceError(
+            parsed["error"], [], parsed.get("reason") or parsed["error"]
+        )
+    commands = list(parsed["commands"])
+
+    publish = {}
+    if requirement:
+        publish = check_publish(workspace, requirement)
+        if publish["status"] != "published":
+            detail = publish.get("detail") or publish["status"]
+            raise DeliveryEvidenceError(
+                "not_published",
+                ["git", "push", "origin", "HEAD"],
+                (
+                    f"the contract requires publish={requirement} but "
+                    f"publication is not verified ({detail}). Push the delivered "
+                    "commit (the workspace proxy may need git -c "
+                    "http.version=HTTP/1.1), then call kanban_complete again. "
+                    "If egress is blocked, kanban_block with the real error "
+                    "instead of closing the card."
+                ),
+            )
+    if not commands:
+        if requirement:
+            return {
+                "gate": "publish_only",
+                "publish": requirement,
+                "publish_evidence": publish,
+            }
+        return {"gate": "no_declared_test"}
+
+    # Deployment-type dir tasks: resolve tests against the trusted source
+    # checkout, not the empty delivery directory. Normal source tasks retain
+    # their own workspace and all deployment provenance remains in the audit.
+    execution_workspace = workspace
+    deployment_info: dict = {}
+    deployment_root = deployment_source_root(body, workspace)
+    if deployment_root is not None:
+        execution_workspace = str(deployment_root)
+        source_sha = ""
+        git_result = subprocess.run(
+            ["git", "-C", str(deployment_root), "rev-parse", "HEAD"],
+            capture_output=True, text=True, timeout=30, check=False,
+        )
+        if git_result.returncode == 0:
+            source_sha = (git_result.stdout or "").strip()
+        deployment_info = {
+            "deployment_source": str(deployment_root),
+            "source_sha": source_sha,
+        }
+
+    if not execution_workspace or not Path(execution_workspace).is_dir():
+        raise DeliveryEvidenceError(
+            "runtime_unavailable",
+            commands[0],
+            f"declared test requires a workspace, but {execution_workspace!r} is not a directory",
+        )
+
+    evidence_key = _passing_evidence_key_for_commands(
+        body, execution_workspace, commands, timeout_seconds
+    )
+    if evidence_key is not None:
+        evidence_age = _cached_passing_evidence_age(evidence_key)
+        if evidence_age is not None:
+            result = {
+                "gate": "passed",
+                "command": commands[0],
+                "commands": commands,
+                "tests": {"status": "passed", "commands": commands},
+                "evidence_reused": True,
+                "evidence_age_seconds": round(evidence_age, 3),
+            }
+            if requirement:
+                result["publish"] = publish
+            if deployment_info:
+                result.update(deployment_info)
+            return result
+
+    receipt_version = (
+        _receipt_workspace_commit(execution_workspace, publish)
+        if requirement == "MAIN" and deployment_root is None and evidence_key is not None
+        else None
+    )
+    transcript: list[str] = []
+    failure: Optional[tuple[list[str], str, str]] = None
+    for argv in commands:
+        ok, code, output = run_declared_tests(
+            Path(execution_workspace), argv, timeout_seconds=timeout_seconds
+        )
+        transcript.append(f"$ {' '.join(argv)}\n{output}")
+        if not ok and failure is None:
+            failure = (argv, code, output)
+    if failure is not None:
+        failed_argv, code, _output = failure
+        raise DeliveryEvidenceError(code, failed_argv, "\n".join(transcript)[-8000:])
+
+    # Do not cache if the tests changed source/worktree state while running.
+    current_key = _passing_evidence_key_for_commands(
+        body, execution_workspace, commands, timeout_seconds
+    )
+    if evidence_key is not None and current_key == evidence_key:
+        _remember_passing_evidence(evidence_key)
+    result = {
+        "gate": "passed",
+        "command": commands[0],
+        "commands": commands,
+        "tests": {"status": "passed", "commands": commands},
+        "evidence_reused": False,
+    }
+    if requirement:
+        result["publish"] = publish
+    if deployment_info:
+        result.update(deployment_info)
+    if (
+        receipt_version
+        and current_key == evidence_key
+        and _receipt_workspace_commit(execution_workspace, publish) == receipt_version
+    ):
+        result["tested_main_commit"], result["tested_native_task"] = receipt_version
+    return result
+
+
+def summarize_failure(err: DeliveryEvidenceError, limit: int = 1200) -> str:
+    tail = (err.output or "").strip()
+    if len(tail) > limit:
+        tail = "..." + tail[-limit:]
+    return (
+        f"delivery acceptance failed ({err.code}) for: {' '.join(err.command)}\n"
+        f"{tail}"
+    )
