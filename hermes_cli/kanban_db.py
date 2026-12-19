@@ -3290,6 +3290,8 @@ def amend_task_pass(
             raise ContractAmendError("new PASS is identical to the current PASS; nothing to amend")
 
         after_body = _replace_pass_line(body, clean_pass)
+        if parse_contract_body(after_body) != after_fields:
+            raise ContractAmendError("amended body does not round-trip; refusing")
         cursor = conn.execute(
             "UPDATE tasks SET body = ? "
             " WHERE id = ? AND body IS ? AND claim_lock IS NULL AND current_run_id IS NULL",
