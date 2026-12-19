@@ -346,7 +346,7 @@ def test_contract_amended_snapshot_is_durable_and_append_only(kanban_home):
             expected_contract_hash=_hash(_contract_body()), actor="a",
         )
     with kbc.connect_closing() as conn:  # reopen: the snapshot survives on disk
-        first = [e for e in kb.list_events(conn, tid) if e.kind == "contract_amended"][0]
+        first = next(e for e in kb.list_events(conn, tid) if e.kind == "contract_amended")
         snapshot = json.dumps(first.payload, sort_keys=True)
         current = kb.contract_fingerprint(kb.parse_contract_body(kb.get_task(conn, tid).body))
         kb.amend_task_pass(
