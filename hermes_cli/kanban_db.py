@@ -3210,8 +3210,11 @@ def _replace_pass_line(body: str, new_pass: str) -> str:
     index = hits[0]
     content, ending = _body_content(lines[index])
     raw = content[len("PASS") + 1:]
-    lead = raw[: len(raw) - len(raw.lstrip())]
-    trail = raw[len(raw.rstrip()):]
+    # Preserve only characters that ECMAScript trim would remove. Python's
+    # default lstrip/rstrip also remove U+001C..U+001F and U+0085, which are
+    # contract data under AROVA's JavaScript fingerprint semantics.
+    lead = raw[: len(raw) - len(raw.lstrip(_JS_WHITESPACE))]
+    trail = raw[len(raw.rstrip(_JS_WHITESPACE)):]
     lines[index] = content[: len("PASS") + 1] + lead + new_pass + trail + ending
     return "\n".join(lines)
 
