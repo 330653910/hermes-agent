@@ -207,7 +207,7 @@ def _profile_author() -> str:
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
-    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
+    "claim", "comment", "attach", "attach-rm", "complete", "edit", "amend-pass", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
@@ -970,6 +970,34 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_amend_pass(args: argparse.Namespace) -> int:
+    pass_file = args.pass_file
+    try:
+        new_pass = (sys.stdin.read() if pass_file == "-"
+                    else Path(pass_file).read_text(encoding="utf-8-sig"))
+    except OSError as exc:
+        return _err(f"kanban amend-pass: --pass-file: {exc}", 2)
+    with kbc.connect_closing() as conn:
+        try:
+            facts = kb.amend_task_pass(
+                conn, args.task_id,
+                new_pass=new_pass,
+                expected_contract_hash=args.expected_contract_hash,
+                actor=getattr(args, "actor", None) or _profile_author(),
+            )
+        except kb.ContractAmendError as exc:
+            return _err(f"kanban amend-pass: {exc}")
+    if getattr(args, "json", False):
+        _print_json(facts)
+    else:
+        print(
+            f"Amended PASS on {facts['task_id']} "
+            f"({facts['pre_contract_hash'][:12]} -> {facts['post_contract_hash'][:12]}, "
+            f"event {facts['event_id']})"
+        )
+    return 0
+
+
 def _commented(conn, reason: Optional[str], author, prefix: str, op):
     """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
     def run(tid):
@@ -1355,7 +1383,8 @@ _HANDLERS = {
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
-    "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
+    "complete": _cmd_complete, "edit": _cmd_edit, "amend-pass": _cmd_amend_pass,
+    "block": _cmd_block,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,

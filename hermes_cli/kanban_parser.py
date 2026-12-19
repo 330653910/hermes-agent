@@ -310,6 +310,16 @@ _SPECS = [
         _arg("--result", help="Backfilled task result text for a done task"),
         *_STEP_HANDOFF,
     ], help="Edit task fields or recovery fields on an already-completed task"),
+    _cmd("amend-pass", [
+        _TASK_ID,
+        _arg("--pass-file", metavar="PATH", required=True,
+             help="File holding the replacement PASS text ('-' = stdin)"),
+        _arg("--expected-contract-hash", required=True,
+             help="Current AROVA contract fingerprint (CAS): the amendment is "
+                  "refused unless it matches the card body"),
+        _arg("--actor", help="Who authorizes the amendment (default: the active profile)"),
+        _json_flag(help="Emit the amendment facts as JSON"),
+    ], help="Amend ONLY the PASS field of an AROVA contract card (atomic, CAS-guarded)"),
     _cmd("block", [
         _TASK_ID,
         _arg("reason", nargs="*", help="Reason (also appended as a comment)"),

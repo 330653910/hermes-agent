@@ -15,6 +15,7 @@ locks). Schema: tasks, task_links, task_comments, task_events, task_runs, attach
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import json
 import os
 import re
@@ -3069,6 +3070,245 @@ def edit_task(
             )
     notify_task_updated(conn, task_id, changed_fields, board=board)
     return True
+
+
+# --- AROVA native contract amendment (PASS-only) ---
+
+# Text fields AROVA's direct-native intake reads back from a card body
+# (``scripts/arova-native-direct-intake-v0.mjs``: ``taskBodyField`` /
+# ``parseTaskContractFromBody``). Order is the fingerprint's JSON key order.
+_CONTRACT_TEXT_FIELDS = (
+    "task_key", "GOAL", "PASS", "allowed_paths", "billing_policy", "data_scope",
+    "authorization_ref", "WHO", "BOUNDARY", "RETURN", "outcome_ref", "gap_key",
+    "milestone_id", "publish", "priority", "difficulty", "worker_max_turns",
+    "worker_timeout_ms",
+)
+# Optional fields AROVA renders through ``Number()``. Only plain integers keep
+# JS and Python JSON byte-identical, so anything else is refused.
+_CONTRACT_NUMERIC_FIELDS = ("priority", "worker_max_turns", "worker_timeout_ms")
+_CONTRACT_REQUIRED_FIELDS = ("task_key", "GOAL", "PASS", "allowed_paths")
+_CONTRACT_TERMINAL_STATUSES = frozenset({"done", "archived"})
+_JS_SAFE_INT = 2 ** 53 - 1
+
+
+class ContractAmendError(ValueError):
+    """A PASS-only contract amendment was refused; nothing was written."""
+
+
+def _js_trim(value: Any) -> str:
+    """JS ``trimString``: only strings are trimmed; every other type reads as ''."""
+    return value.strip() if isinstance(value, str) else ""
+
+
+def _body_content(line: str) -> tuple[str, str]:
+    """``(line without its ending, ending)`` for one line of a body."""
+    for ending in ("\r\n", "\n", "\r"):
+        if line.endswith(ending):
+            return line[:-len(ending)], ending
+    return line, ""
+
+
+def _field_matches(content: str, key: str) -> bool:
+    """AROVA accepts both ``key=value`` and ``key:value`` on any line."""
+    return content.startswith(key + "=") or content.startswith(key + ":")
+
+
+def parse_contract_body(body: Optional[str]) -> dict[str, str]:
+    """Rebuild AROVA's contract text fields from a task body.
+
+    Mirrors ``taskBodyField`` (first matching line wins, value trimmed) but
+    refuses an ambiguous body: a field repeated on several lines has no
+    lossless reading, so the amendment stops instead of guessing.
+    """
+    lines = [_body_content(line)[0] for line in (body or "").split("\n")]
+
+    def one(key: str) -> str:
+        hits = [line for line in lines if _field_matches(line, key)]
+        if len(hits) > 1:
+            raise ContractAmendError(
+                f"contract body repeats {key!r} on {len(hits)} lines; refusing an ambiguous amendment"
+            )
+        return hits[0][len(key) + 1:].strip() if hits else ""
+
+    fields = {key: one(key) for key in _CONTRACT_TEXT_FIELDS}
+    if not fields["task_key"]:
+        fields["task_key"] = one("task_id/work_key")
+    for key in _CONTRACT_NUMERIC_FIELDS:
+        raw = fields[key]
+        if raw and (not re.fullmatch(r"-?[0-9]+", raw) or abs(int(raw)) > _JS_SAFE_INT):
+            raise ContractAmendError(
+                f"contract field {key}={raw!r} is not a JS-safe integer; "
+                "a byte-compatible fingerprint is impossible"
+            )
+    missing = [key for key in _CONTRACT_REQUIRED_FIELDS if not fields[key]]
+    if missing:
+        raise ContractAmendError(
+            f"body is not a complete AROVA contract (missing {', '.join(missing)})"
+        )
+    return fields
+
+
+def _js_sort_key(value: str) -> bytes:
+    """JS ``Array.sort`` compares UTF-16 code units; compare the same units."""
+    return value.encode("utf-16-be", "surrogatepass")
+
+
+def normalize_contract(fields: Mapping[str, str]) -> dict[str, Any]:
+    """The exact object AROVA's ``contractFingerprint`` hashes, in insertion order."""
+    raw_paths = fields.get("allowed_paths") or ""
+    values = raw_paths if isinstance(raw_paths, (list, tuple)) else str(raw_paths).split(",")
+    allowed_paths = sorted({_js_trim(p) for p in values if _js_trim(p)}, key=_js_sort_key)
+    norm: dict[str, Any] = {
+        "task_key": _js_trim(fields.get("task_key")),
+        "GOAL": _js_trim(fields.get("GOAL")),
+        "PASS": _js_trim(fields.get("PASS")),
+        "allowed_paths": allowed_paths,
+        "billing_policy": _js_trim(fields.get("billing_policy")) or "AUTHORIZED_SPEND",
+        "data_scope": _js_trim(fields.get("data_scope")) or "ORDINARY_NON_SENSITIVE",
+        "authorization_ref": _js_trim(fields.get("authorization_ref")),
+        "WHO": _js_trim(fields.get("WHO")),
+        "BOUNDARY": _js_trim(fields.get("BOUNDARY")),
+        "RETURN": _js_trim(fields.get("RETURN")),
+    }
+    for key in ("outcome_ref", "gap_key", "milestone_id", "publish"):
+        value = _js_trim(fields.get(key))
+        if value:
+            norm[key] = value
+    for key in ("priority", "difficulty", "worker_max_turns", "worker_timeout_ms"):
+        value = _js_trim(fields.get(key))
+        if value:
+            norm[key] = value if key == "difficulty" else int(value)
+    return norm
+
+
+def _js_json(value: Any) -> str:
+    """``JSON.stringify`` for the fingerprint object: compact, raw unicode, insertion order."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def contract_fingerprint(fields: Mapping[str, str]) -> str:
+    """AROVA ``contractFingerprint`` sha256, byte-compatible with the intake script."""
+    return hashlib.sha256(_js_json(normalize_contract(fields)).encode("utf-8")).hexdigest()
+
+
+def _replace_pass_line(body: str, new_pass: str) -> str:
+    """Rewrite ONLY the PASS line's value; every other byte of the body is preserved."""
+    lines = body.split("\n")
+    hits = [i for i, line in enumerate(lines) if _field_matches(_body_content(line)[0], "PASS")]
+    if len(hits) != 1:
+        raise ContractAmendError(f"body has {len(hits)} PASS lines; exactly one is required")
+    index = hits[0]
+    content, ending = _body_content(lines[index])
+    raw = content[len("PASS") + 1:]
+    lead = raw[: len(raw) - len(raw.lstrip())]
+    trail = raw[len(raw.rstrip()):]
+    lines[index] = content[: len("PASS") + 1] + lead + new_pass + trail + ending
+    return "\n".join(lines)
+
+
+def _clean_new_pass(value: Any) -> str:
+    text = value.strip() if isinstance(value, str) else ""
+    if not text:
+        raise ContractAmendError("new PASS is empty")
+    if "\n" in text or "\r" in text:
+        raise ContractAmendError("new PASS must be a single line (the body format is line-oriented)")
+    return text
+
+
+def amend_task_pass(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    new_pass: str,
+    expected_contract_hash: str,
+    actor: str,
+) -> dict[str, Any]:
+    """Amend exactly the PASS field of an AROVA contract card, atomically.
+
+    The CAS key is ``(task_id, expected_contract_hash)`` where the hash is
+    AROVA's ``contractFingerprint`` rebuilt from the card body. The amended
+    body, an immutable before/after contract snapshot and a
+    ``contract_amended`` event are written in one ``BEGIN IMMEDIATE``
+    transaction. Refused (``ContractAmendError``, nothing written): hash
+    mismatch, active claim/run, terminal card, ambiguous or incomplete body.
+    """
+    clean_pass = _clean_new_pass(new_pass)
+    expected = _js_trim(expected_contract_hash)
+    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+        raise ContractAmendError("expected_contract_hash must be 64 lowercase hex characters")
+    who = _js_trim(actor)
+    if not who:
+        raise ContractAmendError("actor is required")
+
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT body, status, claim_lock, current_run_id FROM tasks WHERE id = ?",
+            (task_id,),
+        ).fetchone()
+        if row is None:
+            raise ContractAmendError(f"unknown task {task_id}")
+        status = _lossy_text(row["status"])
+        if status in _CONTRACT_TERMINAL_STATUSES:
+            raise ContractAmendError(
+                f"task {task_id} is terminal ({status}); contract amendment is refused"
+            )
+        if _lossy_text(row["claim_lock"]) or row["current_run_id"] is not None:
+            raise ContractAmendError(
+                f"task {task_id} has an active claim/run; contract amendment is refused"
+            )
+        if conn.execute(
+            "SELECT 1 FROM task_runs WHERE task_id = ? AND ended_at IS NULL LIMIT 1", (task_id,),
+        ).fetchone():
+            raise ContractAmendError(
+                f"task {task_id} has an open run; contract amendment is refused"
+            )
+
+        body = _lossy_text(row["body"]) or ""
+        before_fields = parse_contract_body(body)
+        before_hash = contract_fingerprint(before_fields)
+        if before_hash != expected:
+            raise ContractAmendError(
+                f"expected_contract_hash mismatch for {task_id}: "
+                f"expected {expected}, current {before_hash}"
+            )
+        after_fields = {**before_fields, "PASS": clean_pass}
+        after_hash = contract_fingerprint(after_fields)
+        if after_hash == before_hash:
+            raise ContractAmendError("new PASS is identical to the current PASS; nothing to amend")
+
+        after_body = _replace_pass_line(body, clean_pass)
+        cursor = conn.execute(
+            "UPDATE tasks SET body = ? "
+            " WHERE id = ? AND body IS ? AND claim_lock IS NULL AND current_run_id IS NULL",
+            (after_body, task_id, body),
+        )
+        if cursor.rowcount != 1:
+            raise ContractAmendError(f"task {task_id} changed concurrently; amendment aborted")
+
+        payload: dict[str, Any] = {
+            "actor": who,
+            "pre_contract_hash": before_hash,
+            "post_contract_hash": after_hash,
+            "pre_body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
+            "post_body_sha256": hashlib.sha256(after_body.encode("utf-8")).hexdigest(),
+            "changed_fields": ["PASS"],
+            "before_contract": normalize_contract(before_fields),
+            "after_contract": normalize_contract(after_fields),
+        }
+        _append_event(conn, task_id, "contract_amended", payload)
+        event_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    notify_task_updated(conn, task_id, ["body"])
+    return {
+        "task_id": task_id,
+        "event_id": event_id,
+        "actor": who,
+        "pre_contract_hash": before_hash,
+        "post_contract_hash": after_hash,
+        "pre_body_sha256": payload["pre_body_sha256"],
+        "post_body_sha256": payload["post_body_sha256"],
+        "changed_fields": ["PASS"],
+    }
 
 
 def block_task(
