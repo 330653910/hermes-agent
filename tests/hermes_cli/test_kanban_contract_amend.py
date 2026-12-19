@@ -123,6 +123,35 @@ def test_contract_fingerprint_matches_arova_intake_script():
              "priority": "", "difficulty": ""},
             "7cf436e93f1c6ed9f6736b7c06ae8c5f02ab1479ca74e2511b9b6611e55b35c7",
         ),
+        (
+            # ECMAScript trim, not Python strip: U+FEFF is whitespace for JS,
+            # U+001C/U+0085 are not.
+            {"task_key": "k\u001c", "GOAL": "\ufeffgoal\ufeff", "PASS": "\u0085 pass \u0085",
+             "allowed_paths": "\u001c a.py \u001c,\ufeff b.py \ufeff",
+             "billing_policy": "\ufeff", "data_scope": "\u0085",
+             "authorization_ref": " #568/1 ", "WHO": "worker",
+             "BOUNDARY": " b ", "RETURN": " r "},
+            "e4ee26749840b48debd5e80bedb58584d7a6eae1da2d961b0f1fb741b43de8e8",
+        ),
+        (
+            # JS Array.sort compares UTF-16 code units: the emoji's leading
+            # surrogate (U+D83D) sorts before U+FFFF even though the emoji's
+            # code point is higher.
+            {"task_key": "s-v1", "GOAL": "sort by utf-16 code units",
+             "PASS": "astral paths sort like JS",
+             "allowed_paths": "\U0001f600.py,\uffff.py,\u00e9.py,a.py"},
+            "9f1258d315a67ef585e3bde8d3d31f933d9451776608535f10fcc19277c8036c",
+        ),
+        (
+            {"task_key": "c-v1", "GOAL": "a\u000bb\u0000c", "PASS": "x\u2028y\u2029z\u007f",
+             "allowed_paths": "a.py", "data_scope": "ORDINARY_NON_SENSITIVE"},
+            "e21b649747f01c42622384c15a7cb97e11fa8f2ef4bee80a8da059756869c7ea",
+        ),
+        (
+            {"task_key": "d-v1", "GOAL": "g", "PASS": "p",
+             "allowed_paths": " b.py ,a.py,b.py,,a.py "},
+            "1f3dcef166ec882f4efa95465acc03cbd99f03eabe27990ad7ef575267a840be",
+        ),
     ]
     for fields, expected in cases:
         assert kb.contract_fingerprint(fields) == expected, fields
@@ -161,6 +190,14 @@ def test_parse_contract_body_accepts_task_id_work_key_alias():
     assert kb.parse_contract_body(body)["task_key"] == "alias-v1"
 
 
+def test_parse_contract_body_trims_like_javascript():
+    body = ("task_key=\ufefftk\ufeff\nGOAL=g\nPASS=\u001cpass\u001c\n"
+            "allowed_paths=a.py\n")
+    fields = kb.parse_contract_body(body)
+    assert fields["task_key"] == "tk"            # U+FEFF is ECMAScript whitespace
+    assert fields["PASS"] == "\u001cpass\u001c"  # U+001C is not
+
+
 def test_parse_contract_body_rejects_ambiguous_and_incomplete_cards():
     with pytest.raises(kb.ContractAmendError, match="repeats 'PASS'"):
         kb.parse_contract_body(_contract_body() + "PASS: a second PASS line\n")
@@ -183,12 +220,13 @@ def test_amend_pass_rewrites_only_the_pass_line(kanban_home):
     expected = _hash(body)
     with kbc.connect_closing() as conn:
         tid = _order(conn)
-        before = kb.get_task(conn, tid)
+        before_row = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
         before_runs = [tuple(r) for r in conn.execute("SELECT * FROM task_runs WHERE task_id = ?", (tid,))]
         facts = kb.amend_task_pass(
             conn, tid, new_pass=new_pass, expected_contract_hash=expected, actor="owner-test",
         )
         after = kb.get_task(conn, tid)
+        after_row = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
         after_runs = [tuple(r) for r in conn.execute("SELECT * FROM task_runs WHERE task_id = ?", (tid,))]
         events = [e for e in kb.list_events(conn, tid) if e.kind == "contract_amended"]
 
@@ -215,10 +253,10 @@ def test_amend_pass_rewrites_only_the_pass_line(kanban_home):
     assert len(changed) == 1
     assert changed[0] == ("PASS: 1. amendment function 2. CLI verb", f"PASS: {new_pass}")
 
-    assert (after.title, after.assignee, after.status, after.priority, after.created_at,
-            after.workspace_kind, after.workspace_path, after.current_run_id) == \
-        (before.title, before.assignee, before.status, before.priority, before.created_at,
-         before.workspace_kind, before.workspace_path, before.current_run_id)
+    # Every task column except body (title, assignee, workspace, status, budget,
+    # claim/run identity, ...) is byte-identical; only PASS changed.
+    assert {k: v for k, v in after_row.items() if k != "body"} == \
+        {k: v for k, v in before_row.items() if k != "body"}
     assert after_runs == before_runs
 
 

@@ -3095,9 +3095,19 @@ class ContractAmendError(ValueError):
     """A PASS-only contract amendment was refused; nothing was written."""
 
 
+# ECMAScript WhiteSpace + LineTerminator: exactly the set String.prototype.trim
+# removes. Python's str.strip() differs on U+001C..U+001F and U+0085 (it strips
+# them, JS does not) and U+FEFF (JS strips it, Python does not).
+_JS_WHITESPACE = (
+    "\t\n\v\f\r \u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
 def _js_trim(value: Any) -> str:
     """JS ``trimString``: only strings are trimmed; every other type reads as ''."""
-    return value.strip() if isinstance(value, str) else ""
+    return value.strip(_JS_WHITESPACE) if isinstance(value, str) else ""
 
 
 def _body_content(line: str) -> tuple[str, str]:
@@ -3128,7 +3138,7 @@ def parse_contract_body(body: Optional[str]) -> dict[str, str]:
             raise ContractAmendError(
                 f"contract body repeats {key!r} on {len(hits)} lines; refusing an ambiguous amendment"
             )
-        return hits[0][len(key) + 1:].strip() if hits else ""
+        return _js_trim(hits[0][len(key) + 1:]) if hits else ""
 
     fields = {key: one(key) for key in _CONTRACT_TEXT_FIELDS}
     if not fields["task_key"]:
@@ -3207,7 +3217,7 @@ def _replace_pass_line(body: str, new_pass: str) -> str:
 
 
 def _clean_new_pass(value: Any) -> str:
-    text = value.strip() if isinstance(value, str) else ""
+    text = _js_trim(value)
     if not text:
         raise ContractAmendError("new PASS is empty")
     if "\n" in text or "\r" in text:
