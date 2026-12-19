@@ -359,7 +359,7 @@ def test_contract_amended_snapshot_is_durable_and_append_only(kanban_home):
         assert events[1].payload["after_contract"]["PASS"] == "amended two"
 
 
-@pytest.mark.parametrize("edge", ["\\u001c", "\\u0085"])
+@pytest.mark.parametrize("edge", ["\u001c", "\u0085"])
 @pytest.mark.parametrize("placement", ["leading", "trailing"])
 def test_amend_pass_round_trips_non_js_python_whitespace_edges(kanban_home, edge, placement):
     # These characters are Python whitespace but NOT ECMAScript trim whitespace.
