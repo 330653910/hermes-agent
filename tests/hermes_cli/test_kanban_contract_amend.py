@@ -359,6 +359,33 @@ def test_contract_amended_snapshot_is_durable_and_append_only(kanban_home):
         assert events[1].payload["after_contract"]["PASS"] == "amended two"
 
 
+@pytest.mark.parametrize("edge", ["\\u001c", "\\u0085"])
+@pytest.mark.parametrize("placement", ["leading", "trailing"])
+def test_amend_pass_round_trips_non_js_python_whitespace_edges(kanban_home, edge, placement):
+    # These characters are Python whitespace but NOT ECMAScript trim whitespace.
+    # They are PASS data, not formatting, and must not leak into the replacement.
+    old_pass = f"{edge}old pass" if placement == "leading" else f"old pass{edge}"
+    body = _contract_body(PASS=old_pass)
+    expected = _hash(body)
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, body=body)
+        facts = kb.amend_task_pass(
+            conn, tid, new_pass="revised pass",
+            expected_contract_hash=expected, actor="whitespace-regression",
+        )
+        after_body = kb.get_task(conn, tid).body
+        events = [e for e in kb.list_events(conn, tid) if e.kind == "contract_amended"]
+
+    persisted_fields = kb.parse_contract_body(after_body)
+    assert persisted_fields["PASS"] == "revised pass"
+    assert kb.contract_fingerprint(persisted_fields) == facts["post_contract_hash"]
+    assert facts["changed_fields"] == ["PASS"]
+    assert after_body == body.replace(f"PASS: {old_pass}", "PASS: revised pass")
+    assert len(events) == 1
+    assert events[0].payload["changed_fields"] == ["PASS"]
+    assert events[0].payload["post_contract_hash"] == facts["post_contract_hash"]
+
+
 # ---------------------------------------------------------------------------
 # CLI surface
 # ---------------------------------------------------------------------------
