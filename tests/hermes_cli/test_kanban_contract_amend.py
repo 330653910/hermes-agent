@@ -1,8 +1,10 @@
 """Tests for the AROVA PASS-only contract amendment (hermes_cli.kanban_db / kanban).
 
 The fingerprint contract is AROVA's ``contractFingerprint`` from
-``scripts/arova-native-direct-intake-v0.mjs``; the golden digests below were
-produced by running that exact JS function under node over the same fields.
+``scripts/arova-native-direct-intake-v0.mjs``. The golden digests below were
+produced by running that exact JS function under node after converting
+``allowed_paths`` to the array shape the intake script actually passes (the JS
+function maps over an array; a comma-joined string would throw).
 """
 
 from __future__ import annotations
@@ -10,6 +12,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import threading
 from pathlib import Path
 
 import pytest
@@ -17,6 +20,8 @@ import pytest
 from hermes_cli import kanban as kc
 from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
+
+AUTH = "native-order-t_f9990c1d/owner-approval"
 
 
 @pytest.fixture
@@ -49,7 +54,10 @@ def _contract_body(**overrides) -> str:
         for key, value in fields.items()
     ]
     lines.append("contract_hash=" + "0" * 64)
-    return "\n".join(lines) + "\n"
+    body = "\n".join(lines) + "\n"
+    # The fingerprint ignores the contract_hash line, so the creation anchor
+    # can be computed from the placeholder body and then written in.
+    return body.replace("contract_hash=" + "0" * 64, "contract_hash=" + _hash(body))
 
 
 def _hash(body: str) -> str:
@@ -57,10 +65,28 @@ def _hash(body: str) -> str:
 
 
 def _order(conn, body: str | None = None, **kwargs) -> str:
-    return kb.create_task(
+    tid = kb.create_task(
         conn, title="native order", body=body if body is not None else _contract_body(),
         assignee="b05-iceman-worker", **kwargs,
     )
+    # create_task only accepts running/blocked initially; the dispatcher
+    # promotes a parentless card to ready, which is the state tests exercise.
+    conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ? AND status = 'running'", (tid,))
+    conn.commit()
+    return tid
+
+
+def _amend(conn, tid: str, new_pass: str, expected: str | None = None, **kwargs):
+    kwargs.setdefault("authorization_ref", AUTH)
+    return kb.amend_task_pass(
+        conn, tid, new_pass=new_pass,
+        expected_contract_hash=expected if expected is not None else _hash(kb.get_task(conn, tid).body),
+        **kwargs,
+    )
+
+
+def _amendment_events(conn, tid: str):
+    return [e for e in kb.list_events(conn, tid) if e.kind == "contract_amended"]
 
 
 # ---------------------------------------------------------------------------
@@ -222,20 +248,26 @@ def test_amend_pass_rewrites_only_the_pass_line(kanban_home):
         tid = _order(conn)
         before_row = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
         before_runs = [tuple(r) for r in conn.execute("SELECT * FROM task_runs WHERE task_id = ?", (tid,))]
-        facts = kb.amend_task_pass(
-            conn, tid, new_pass=new_pass, expected_contract_hash=expected, actor="owner-test",
-        )
+        facts = _amend(conn, tid, new_pass, expected, actor="owner-test")
         after = kb.get_task(conn, tid)
         after_row = dict(conn.execute("SELECT * FROM tasks WHERE id = ?", (tid,)).fetchone())
         after_runs = [tuple(r) for r in conn.execute("SELECT * FROM task_runs WHERE task_id = ?", (tid,))]
-        events = [e for e in kb.list_events(conn, tid) if e.kind == "contract_amended"]
+        events = _amendment_events(conn, tid)
 
     assert facts["pre_contract_hash"] == expected
     assert facts["post_contract_hash"] == _hash(after.body)
+    assert facts["ack_contract_hash"] == expected
     assert facts["changed_fields"] == ["PASS"]
+    assert facts["readback_verified"] is True
     assert len(events) == 1
     payload = events[0].payload
-    assert payload["actor"] == "owner-test"
+    assert payload["schema_version"] == 2
+    # --actor is a claim; the recorded actor is the trusted caller profile.
+    assert payload["actor_claimed"] == "owner-test"
+    assert payload["actor"] == facts["actor"] != "owner-test"
+    assert payload["caller_context"]["dispatcher_owned_worker"] is False
+    assert payload["authorization_ref"] == AUTH
+    assert payload["ack_contract_hash"] == expected
     assert payload["changed_fields"] == ["PASS"]
     assert payload["pre_contract_hash"] == expected
     assert payload["post_contract_hash"] == facts["post_contract_hash"]
@@ -264,9 +296,7 @@ def test_amend_pass_preserves_crlf_body(kanban_home):
     body = _contract_body().replace("\n", "\r\n")
     with kbc.connect_closing() as conn:
         tid = _order(conn, body=body)
-        kb.amend_task_pass(
-            conn, tid, new_pass="revised pass", expected_contract_hash=_hash(body), actor="a",
-        )
+        _amend(conn, tid, "revised pass", _hash(body))
         after = kb.get_task(conn, tid).body
     assert after == body.replace(
         "PASS: 1. amendment function 2. CLI verb", "PASS: revised pass",
@@ -280,16 +310,16 @@ def test_amend_pass_cas_conflict_leaves_card_untouched(kanban_home):
     with kbc.connect_closing() as conn:
         tid = _order(conn)
         with pytest.raises(kb.ContractAmendError, match="mismatch"):
-            kb.amend_task_pass(conn, tid, new_pass="first", expected_contract_hash="0" * 64, actor="a")
+            _amend(conn, tid, "first pass", "0" * 64)
         assert kb.get_task(conn, tid).body == _contract_body()
-        assert [e for e in kb.list_events(conn, tid) if e.kind == "contract_amended"] == []
+        assert _amendment_events(conn, tid) == []
 
-        kb.amend_task_pass(conn, tid, new_pass="first", expected_contract_hash=expected, actor="a")
+        _amend(conn, tid, "first pass", expected)
         amended_body = kb.get_task(conn, tid).body
         with pytest.raises(kb.ContractAmendError, match="mismatch"):
-            kb.amend_task_pass(conn, tid, new_pass="second", expected_contract_hash=expected, actor="a")
+            _amend(conn, tid, "second pass", expected)
         assert kb.get_task(conn, tid).body == amended_body
-        assert len([e for e in kb.list_events(conn, tid) if e.kind == "contract_amended"]) == 1
+        assert len(_amendment_events(conn, tid)) == 1
 
 
 def test_amend_pass_rejects_terminal_and_active_cards(kanban_home):
@@ -298,18 +328,29 @@ def test_amend_pass_rejects_terminal_and_active_cards(kanban_home):
     with kbc.connect_closing() as conn:
         done_id = _order(conn, body)
         kb.complete_task(conn, done_id, result="ok", force=True)
-        with pytest.raises(kb.ContractAmendError, match="terminal"):
-            kb.amend_task_pass(conn, done_id, new_pass="x", expected_contract_hash=expected, actor="a")
+        with pytest.raises(kb.ContractAmendError, match="pre-acceptance"):
+            _amend(conn, done_id, "valid pass", expected)
 
         archived_id = _order(conn, body)
         kb.archive_task(conn, archived_id)
-        with pytest.raises(kb.ContractAmendError, match="terminal"):
-            kb.amend_task_pass(conn, archived_id, new_pass="x", expected_contract_hash=expected, actor="a")
+        with pytest.raises(kb.ContractAmendError, match="pre-acceptance"):
+            _amend(conn, archived_id, "valid pass", expected)
+
+        review_id = _order(conn, body)
+        kb.request_review(conn, review_id, reviewer="reviewer")
+        with pytest.raises(kb.ContractAmendError, match="pre-acceptance"):
+            _amend(conn, review_id, "valid pass", expected)
+
+        custom_id = _order(conn, body)
+        conn.execute("UPDATE tasks SET status = 'custom_terminal' WHERE id = ?", (custom_id,))
+        conn.commit()
+        with pytest.raises(kb.ContractAmendError, match="pre-acceptance"):
+            _amend(conn, custom_id, "valid pass", expected)
 
         live_id = _order(conn, body)
         kb.claim_task(conn, live_id)
         with pytest.raises(kb.ContractAmendError, match="active claim/run"):
-            kb.amend_task_pass(conn, live_id, new_pass="x", expected_contract_hash=expected, actor="a")
+            _amend(conn, live_id, "valid pass", expected)
         assert kb.get_task(conn, live_id).body == body
 
 
@@ -318,48 +359,43 @@ def test_amend_pass_rejects_invalid_input_without_writing(kanban_home):
     expected = _hash(body)
     with kbc.connect_closing() as conn:
         tid = _order(conn)
-        for bad_pass in ("", "   ", "two\nlines"):
+        for bad_pass in ("", "   ", "two\nlines", "1234567", "x" * 4001):
             with pytest.raises(kb.ContractAmendError):
-                kb.amend_task_pass(
-                    conn, tid, new_pass=bad_pass, expected_contract_hash=expected, actor="a",
-                )
+                _amend(conn, tid, bad_pass, expected)
         with pytest.raises(kb.ContractAmendError, match="identical"):
-            kb.amend_task_pass(
-                conn, tid, new_pass="1. amendment function 2. CLI verb",
-                expected_contract_hash=expected, actor="a",
-            )
+            _amend(conn, tid, "1. amendment function 2. CLI verb", expected)
         with pytest.raises(kb.ContractAmendError, match="64 lowercase hex"):
-            kb.amend_task_pass(conn, tid, new_pass="x", expected_contract_hash="nope", actor="a")
-        with pytest.raises(kb.ContractAmendError, match="actor is required"):
-            kb.amend_task_pass(conn, tid, new_pass="x", expected_contract_hash=expected, actor="  ")
+            _amend(conn, tid, "valid pass", "nope")
+        with pytest.raises(kb.ContractAmendError, match="authorization_ref is required"):
+            kb.amend_task_pass(
+                conn, tid, new_pass="valid pass", expected_contract_hash=expected,
+                authorization_ref="   ", actor="Owner",
+            )
         with pytest.raises(kb.ContractAmendError, match="unknown task"):
-            kb.amend_task_pass(conn, "t_00000000", new_pass="x", expected_contract_hash=expected, actor="a")
+            _amend(conn, "t_00000000", "valid pass", expected)
         assert kb.get_task(conn, tid).body == body
-        assert [e for e in kb.list_events(conn, tid) if e.kind == "contract_amended"] == []
+        assert _amendment_events(conn, tid) == []
 
 
 def test_contract_amended_snapshot_is_durable_and_append_only(kanban_home):
     with kbc.connect_closing() as conn:
         tid = _order(conn)
-        kb.amend_task_pass(
-            conn, tid, new_pass="amended one",
-            expected_contract_hash=_hash(_contract_body()), actor="a",
-        )
+        _amend(conn, tid, "amended one", _hash(_contract_body()))
     with kbc.connect_closing() as conn:  # reopen: the snapshot survives on disk
         first = next(e for e in kb.list_events(conn, tid) if e.kind == "contract_amended")
         snapshot = json.dumps(first.payload, sort_keys=True)
         current = kb.contract_fingerprint(kb.parse_contract_body(kb.get_task(conn, tid).body))
-        kb.amend_task_pass(
-            conn, tid, new_pass="amended two", expected_contract_hash=current, actor="b",
-        )
-        events = [e for e in kb.list_events(conn, tid) if e.kind == "contract_amended"]
+        _amend(conn, tid, "amended two", current, actor="b")
+        events = _amendment_events(conn, tid)
         assert len(events) == 2
         assert events[0].id < events[1].id
         assert json.dumps(events[0].payload, sort_keys=True) == snapshot
         assert events[1].payload["after_contract"]["PASS"] == "amended two"
+        assert events[1].payload["pre_contract_hash"] == events[0].payload["post_contract_hash"]
+        assert events[1].payload["ack_contract_hash"] == events[0].payload["ack_contract_hash"]
 
 
-@pytest.mark.parametrize("edge", ["\u001c", "\u0085"])
+@pytest.mark.parametrize("edge", ["\u001c", "\u001f", "\u0085"])
 @pytest.mark.parametrize("placement", ["leading", "trailing"])
 def test_amend_pass_round_trips_non_js_python_whitespace_edges(kanban_home, edge, placement):
     # These characters are Python whitespace but NOT ECMAScript trim whitespace.
@@ -369,12 +405,9 @@ def test_amend_pass_round_trips_non_js_python_whitespace_edges(kanban_home, edge
     expected = _hash(body)
     with kbc.connect_closing() as conn:
         tid = _order(conn, body=body)
-        facts = kb.amend_task_pass(
-            conn, tid, new_pass="revised pass",
-            expected_contract_hash=expected, actor="whitespace-regression",
-        )
+        facts = _amend(conn, tid, "revised pass", expected, actor="whitespace-regression")
         after_body = kb.get_task(conn, tid).body
-        events = [e for e in kb.list_events(conn, tid) if e.kind == "contract_amended"]
+        events = _amendment_events(conn, tid)
 
     persisted_fields = kb.parse_contract_body(after_body)
     assert persisted_fields["PASS"] == "revised pass"
@@ -384,6 +417,193 @@ def test_amend_pass_round_trips_non_js_python_whitespace_edges(kanban_home, edge
     assert len(events) == 1
     assert events[0].payload["changed_fields"] == ["PASS"]
     assert events[0].payload["post_contract_hash"] == facts["post_contract_hash"]
+
+
+# ---------------------------------------------------------------------------
+# Ownership, authorization and anchoring
+# ---------------------------------------------------------------------------
+
+
+def test_amend_pass_rejects_dispatcher_worker_context(kanban_home, monkeypatch):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        body = kb.get_task(conn, tid).body
+        monkeypatch.setenv("HERMES_KANBAN_TASK", tid)
+        with pytest.raises(kb.ContractAmendError, match="dispatcher-owned worker"):
+            _amend(conn, tid, "valid pass", _hash(body))
+        assert kb.get_task(conn, tid).body == body
+        assert _amendment_events(conn, tid) == []
+
+
+def test_amend_pass_rejects_delegated_child_context(kanban_home):
+    from agent.delegation_context import delegated_child_context
+
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        body = kb.get_task(conn, tid).body
+        with delegated_child_context("child-session"):
+            with pytest.raises(kb.ContractAmendError, match="delegate_task child"):
+                _amend(conn, tid, "valid pass", _hash(body))
+        assert kb.get_task(conn, tid).body == body
+
+
+def test_amend_pass_actor_alone_is_not_authorization(kanban_home):
+    body = _contract_body()
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, body=body)
+        with pytest.raises(kb.ContractAmendError, match="authorization_ref is required"):
+            kb.amend_task_pass(
+                conn, tid, new_pass="valid pass", expected_contract_hash=_hash(body),
+                authorization_ref="", actor="Owner",
+            )
+        assert _amendment_events(conn, tid) == []
+
+
+def test_amend_pass_binds_authorization_to_contract_ref(kanban_home):
+    body = _contract_body(authorization_ref="#568/7309189798")
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, body=body)
+        with pytest.raises(kb.ContractAmendError, match="does not match"):
+            _amend(conn, tid, "valid pass", _hash(body), authorization_ref="unrelated-ref")
+        _amend(conn, tid, "valid pass", _hash(body), authorization_ref="#568/7309189798")
+        assert len(_amendment_events(conn, tid)) == 1
+
+
+def test_amend_pass_rejects_body_edited_before_first_amendment(kanban_home):
+    body = _contract_body()
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, body=body)
+        edited = body.replace("GOAL: implement", "GOAL: tampered")
+        kb.edit_task(conn, tid, body=edited)
+        with pytest.raises(kb.ContractAmendError, match="body was edited"):
+            _amend(conn, tid, "valid pass", _hash(edited))
+
+
+def test_amend_pass_rejects_silent_body_change(kanban_home):
+    body = _contract_body()
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, body=body)
+        tampered = body.replace("GOAL: implement", "GOAL: silent")
+        conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (tampered, tid))
+        conn.commit()
+        with pytest.raises(kb.ContractAmendError, match="creation contract_hash"):
+            _amend(conn, tid, "valid pass", _hash(tampered))
+
+
+def test_amend_pass_rejects_dashboard_null_edited_event(kanban_home):
+    body = _contract_body()
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, body=body)
+        conn.execute(
+            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', NULL, ?)",
+            (tid, 0),
+        )
+        conn.commit()
+        with pytest.raises(kb.ContractAmendError, match="untyped edited"):
+            _amend(conn, tid, "valid pass", _hash(body))
+
+
+def test_amend_pass_rejects_legacy_contract_amended_event(kanban_home):
+    body = _contract_body()
+    legacy = {
+        "at": 1, "by": "old-writer", "pre_sha256": "a" * 64,
+        "post_sha256": "b" * 64, "change": "PASS",
+    }
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, body=body)
+        conn.execute(
+            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'contract_amended', ?, ?)",
+            (tid, json.dumps(legacy), 0),
+        )
+        conn.commit()
+        with pytest.raises(kb.ContractAmendError, match="legacy"):
+            _amend(conn, tid, "valid pass", _hash(body))
+
+
+def test_amend_pass_rejects_chain_tamper_between_amendments(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        _amend(conn, tid, "first pass")
+        amended = kb.get_task(conn, tid).body
+        tampered = amended.replace("GOAL: implement", "GOAL: tampered")
+        conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (tampered, tid))
+        conn.commit()
+        with pytest.raises(kb.ContractAmendError, match="chain"):
+            _amend(conn, tid, "second pass", _hash(tampered))
+
+
+def test_amend_pass_rejects_edit_between_amendments(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        _amend(conn, tid, "first pass")
+        edited = kb.get_task(conn, tid).body.replace("GOAL: implement", "GOAL: tampered")
+        kb.edit_task(conn, tid, body=edited)
+        with pytest.raises(kb.ContractAmendError, match="body was edited"):
+            _amend(conn, tid, "second pass", _hash(edited))
+
+
+def test_gc_events_keeps_contract_amended_evidence(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        _amend(conn, tid, "gc pass value")
+        kb.complete_task(conn, tid, result="ok", force=True)
+        conn.execute("UPDATE task_events SET created_at = 0 WHERE task_id = ?", (tid,))
+        conn.commit()
+        before = [r["kind"] for r in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,))]
+        deleted = kb.gc_events(conn, older_than_seconds=1)
+        after = [r["kind"] for r in conn.execute(
+            "SELECT kind FROM task_events WHERE task_id = ? ORDER BY id", (tid,))]
+    assert "contract_amended" in before
+    assert after == ["contract_amended"]
+    assert deleted == len(before) - 1
+
+
+def test_amend_pass_enforces_pass_length_bounds(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        for bad in ("1234567", "x" * 4001):
+            with pytest.raises(kb.ContractAmendError, match="8..4000"):
+                _amend(conn, tid, bad)
+        _amend(conn, tid, "12345678")
+        _amend(conn, tid, "y" * 4000)
+        assert kb.parse_contract_body(kb.get_task(conn, tid).body)["PASS"] == "y" * 4000
+
+
+def test_amend_pass_true_concurrent_cas(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        expected = _hash(kb.get_task(conn, tid).body)
+    barrier = threading.Barrier(2)
+    results: list[tuple] = []
+    results_lock = threading.Lock()
+
+    def worker(new_pass: str) -> None:
+        try:
+            with kbc.connect_closing() as conn:
+                barrier.wait(timeout=10)
+                facts = kb.amend_task_pass(
+                    conn, tid, new_pass=new_pass, expected_contract_hash=expected,
+                    authorization_ref=AUTH,
+                )
+            outcome = ("ok", facts["post_contract_hash"])
+        except Exception as exc:  # the loser may see CAS mismatch or a busy lock
+            outcome = ("err", type(exc).__name__, str(exc))
+        with results_lock:
+            results.append(outcome)
+
+    threads = [
+        threading.Thread(target=worker, args=(f"concurrent pass {index}",))
+        for index in range(2)
+    ]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(timeout=20)
+    assert not any(thread.is_alive() for thread in threads)
+    assert len([r for r in results if r[0] == "ok"]) == 1, results
+    with kbc.connect_closing() as conn:
+        assert len(_amendment_events(conn, tid)) == 1
 
 
 # ---------------------------------------------------------------------------
@@ -405,12 +625,15 @@ def test_amend_pass_cli_reads_pass_from_file(kanban_home, tmp_path, capsys):
 
     rc = _cli(["amend-pass", tid, "--pass-file", str(pass_file),
                "--expected-contract-hash", _hash(_contract_body()),
+               "--authorization-ref", AUTH,
                "--actor", "cli-test", "--json"])
 
     assert rc == 0
     facts = json.loads(capsys.readouterr().out)
     assert facts["task_id"] == tid
     assert facts["changed_fields"] == ["PASS"]
+    assert facts["actor_claimed"] == "cli-test"
+    assert facts["authorization_ref"] == AUTH
     with kbc.connect_closing() as conn:
         assert kb.parse_contract_body(kb.get_task(conn, tid).body)["PASS"] == "new PASS from file"
 
@@ -422,9 +645,20 @@ def test_amend_pass_cli_rejects_wrong_hash(kanban_home, tmp_path, capsys):
     pass_file.write_text("new PASS", encoding="utf-8")
 
     rc = _cli(["amend-pass", tid, "--pass-file", str(pass_file),
-               "--expected-contract-hash", "0" * 64])
+               "--expected-contract-hash", "0" * 64,
+               "--authorization-ref", AUTH])
 
     assert rc == 1
     assert "mismatch" in capsys.readouterr().err
     with kbc.connect_closing() as conn:
         assert kb.get_task(conn, tid).body == _contract_body()
+
+
+def test_amend_pass_cli_requires_authorization_ref(kanban_home, tmp_path):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+    pass_file = tmp_path / "new_pass.txt"
+    pass_file.write_text("new PASS", encoding="utf-8")
+    with pytest.raises(SystemExit):
+        _cli(["amend-pass", tid, "--pass-file", str(pass_file),
+              "--expected-contract-hash", _hash(_contract_body())])

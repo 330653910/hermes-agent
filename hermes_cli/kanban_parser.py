@@ -317,7 +317,11 @@ _SPECS = [
         _arg("--expected-contract-hash", required=True,
              help="Current AROVA contract fingerprint (CAS): the amendment is "
                   "refused unless it matches the card body"),
-        _arg("--actor", help="Who authorizes the amendment (default: the active profile)"),
+        _arg("--authorization-ref", required=True,
+             help="Owner-side authorization reference (native order id / Owner "
+                  "approval). Recorded in the event; it is not inferred from --actor"),
+        _arg("--actor", help="Self-reported display name only, never authorization "
+                             "(default: none; the trusted profile is recorded separately)"),
         _json_flag(help="Emit the amendment facts as JSON"),
     ], help="Amend ONLY the PASS field of an AROVA contract card (atomic, CAS-guarded)"),
     _cmd("block", [

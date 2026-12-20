@@ -972,18 +972,25 @@ def _cmd_edit(args: argparse.Namespace) -> int:
 
 def _cmd_amend_pass(args: argparse.Namespace) -> int:
     pass_file = args.pass_file
+    limit = kb.PASS_AMEND_FILE_MAX_BYTES
     try:
-        new_pass = (sys.stdin.read() if pass_file == "-"
-                    else Path(pass_file).read_text(encoding="utf-8-sig"))
-    except OSError as exc:
+        if pass_file == "-":
+            new_pass = sys.stdin.read(limit + 1)
+        else:
+            with open(pass_file, "rb") as handle:
+                new_pass = handle.read(limit + 1).decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
         return _err(f"kanban amend-pass: --pass-file: {exc}", 2)
+    if len(new_pass.encode("utf-8")) > limit:
+        return _err(f"kanban amend-pass: --pass-file exceeds {limit} bytes", 2)
     with kbc.connect_closing() as conn:
         try:
             facts = kb.amend_task_pass(
                 conn, args.task_id,
                 new_pass=new_pass,
                 expected_contract_hash=args.expected_contract_hash,
-                actor=getattr(args, "actor", None) or _profile_author(),
+                authorization_ref=args.authorization_ref,
+                actor=getattr(args, "actor", None),
             )
         except kb.ContractAmendError as exc:
             return _err(f"kanban amend-pass: {exc}")

@@ -3087,7 +3087,18 @@ _CONTRACT_TEXT_FIELDS = (
 # JS and Python JSON byte-identical, so anything else is refused.
 _CONTRACT_NUMERIC_FIELDS = ("priority", "worker_max_turns", "worker_timeout_ms")
 _CONTRACT_REQUIRED_FIELDS = ("task_key", "GOAL", "PASS", "allowed_paths")
-_CONTRACT_TERMINAL_STATUSES = frozenset({"done", "archived"})
+# A card is pre-acceptance only in these columns. ``review`` waits for a
+# verdict, ``done``/``archived`` are closed and any custom workflow column is
+# unknown to this kernel, so all of them are refused (fail closed) instead of
+# guessing that an amendment is still meaningful.
+_CONTRACT_AMENDABLE_STATUSES = frozenset({"triage", "todo", "scheduled", "ready", "blocked"})
+_CONTRACT_AMEND_EVENT = "contract_amended"
+# v2 payload: chain-anchored, caller-context separated from the claimed actor.
+_CONTRACT_AMEND_SCHEMA_VERSION = 2
+_PASS_MIN_CHARS = 8
+_PASS_MAX_CHARS = 4000
+_MAX_AUTHORIZATION_REF_CHARS = 512
+PASS_AMEND_FILE_MAX_BYTES = 64 * 1024
 _JS_SAFE_INT = 2 ** 53 - 1
 
 
@@ -3201,6 +3212,179 @@ def contract_fingerprint(fields: Mapping[str, str]) -> str:
     return hashlib.sha256(_js_json(normalize_contract(fields)).encode("utf-8")).hexdigest()
 
 
+def _is_contract_hash(value: Any) -> bool:
+    return bool(re.fullmatch(r"[0-9a-f]{64}", _js_trim(value)))
+
+
+def _body_contract_hash(body: Optional[str]) -> str:
+    """The ``contract_hash=`` line AROVA stamps at creation: the ACK/original contract.
+
+    It is deliberately not part of :func:`contract_fingerprint` (the intake
+    script keeps the ORIGINAL creation hash in the body after an amendment), so
+    it is read separately and only as an anchor, never as the current hash.
+    """
+    hits = [
+        _body_content(line)[0] for line in (body or "").split("\n")
+        if _field_matches(_body_content(line)[0], "contract_hash")
+    ]
+    if len(hits) != 1:
+        raise ContractAmendError(
+            f"body has {len(hits)} contract_hash lines; exactly one anchor is required"
+        )
+    value = _js_trim(hits[0][len("contract_hash") + 1:])
+    if not _is_contract_hash(value):
+        raise ContractAmendError("body contract_hash line is not a 64 lowercase hex fingerprint")
+    return value
+
+
+def _contract_snapshot_hash(snapshot: Mapping[str, Any]) -> str:
+    """``sha256(JSON.stringify(snapshot))`` exactly as AROVA consumers recompute it."""
+    return hashlib.sha256(_js_json(snapshot).encode("utf-8")).hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _event_payload(row: sqlite3.Row) -> Optional[dict]:
+    return _json_or(_lossy_text(row["payload"]))
+
+
+def _contract_amend_caller_context() -> dict[str, Any]:
+    """Non-forgeable-by-argument call context recorded next to the authorization.
+
+    ``--actor`` is caller-supplied text and never proves anything; these markers
+    come from the process/context the call actually runs in.
+    """
+    from agent.delegation_context import (
+        is_delegated_child_process_context,
+        owned_kanban_task,
+    )
+
+    owned_task = owned_kanban_task()
+    return {
+        "dispatcher_owned_worker": bool(owned_task),
+        "delegated_child": bool(is_delegated_child_process_context()),
+        "owned_kanban_task": owned_task or None,
+        "os_uid": os.getuid() if hasattr(os, "getuid") else None,
+    }
+
+
+def _trusted_caller_profile() -> str:
+    """Profile the call runs for, resolved from the runtime (not from ``--actor``)."""
+    from hermes_cli.profiles import current_profile_name
+
+    try:
+        return current_profile_name("unknown") or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _assert_contract_amend_authorized(task_id: str) -> dict[str, Any]:
+    """Fail closed for dispatcher workers and delegated children.
+
+    A worker owns a board task for the duration of its Run; it may never
+    re-contract a card (its own or another) from that context. The Owner-side
+    CLI runs outside the dispatcher's task context. This is the library-level
+    gate the CLI fast-fail is not.
+    """
+    context = _contract_amend_caller_context()
+    if context["owned_kanban_task"]:
+        raise ContractAmendError(
+            f"process is the dispatcher-owned worker for {context['owned_kanban_task']}; "
+            "a worker cannot amend contracts (Owner-side authorization required)"
+        )
+    if context["delegated_child"]:
+        raise ContractAmendError(
+            "delegate_task child contexts cannot amend contracts (Owner-side authorization required)"
+        )
+    return context
+
+
+def _assert_body_history_is_amendable(conn: sqlite3.Connection, task_id: str) -> None:
+    """Refuse when a prior edit could have changed non-PASS contract fields.
+
+    ``edit --body`` writes an ``edited`` event naming ``body``; the dashboard
+    PATCH writes an ``edited`` event with a NULL payload; ``specify`` records
+    ``changed_fields``. A NULL/unnamed payload cannot be proven harmless, so it
+    is refused too (fail closed).
+    """
+    for row in conn.execute(
+        "SELECT id, kind, payload FROM task_events WHERE task_id = ? ORDER BY id", (task_id,),
+    ):
+        kind = _lossy_text(row["kind"])
+        if kind not in ("edited", "specified"):
+            continue
+        payload = _event_payload(row)
+        if payload is None:
+            raise ContractAmendError(
+                f"task {task_id} has an untyped {kind} event (event {row['id']}); "
+                "the body may have been changed outside PASS; amendment refused"
+            )
+        fields = payload.get("fields") if kind == "edited" else payload.get("changed_fields")
+        if "body" in (fields or []):
+            raise ContractAmendError(
+                f"task {task_id} body was edited (event {row['id']}); "
+                "only PASS may change before an amendment"
+            )
+
+
+def _verify_amendment_chain(conn: sqlite3.Connection, task_id: str, body: str, current_hash: str) -> str:
+    """Verify the existing v2 chain reaches *body*; return the creation/ACK anchor.
+
+    This is the writer-side twin of AROVA's ``contractAmendmentChain``: the
+    first event must start at the body's original ``contract_hash`` line, every
+    event must be PASS-only and continuous, and the last event must describe
+    the exact bytes now on the card. A legacy event (pre-v2 payload) cannot be
+    extended because consumers cannot prove it PASS-only.
+    """
+    anchor = _body_contract_hash(body)
+    previous: Optional[dict] = None
+    for row in conn.execute(
+        "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
+        (task_id, _CONTRACT_AMEND_EVENT),
+    ):
+        payload = _event_payload(row)
+        if not isinstance(payload, dict) or payload.get("schema_version") != _CONTRACT_AMEND_SCHEMA_VERSION:
+            raise ContractAmendError(
+                f"task {task_id} has a legacy {_CONTRACT_AMEND_EVENT} event (event {row['id']}); "
+                "its chain cannot be proven PASS-only, so it cannot be extended"
+            )
+        if payload.get("changed_fields") != ["PASS"]:
+            raise ContractAmendError(f"event {row['id']} is not PASS-only; amendment refused")
+        pre, post = payload.get("pre_contract_hash"), payload.get("post_contract_hash")
+        if not (_is_contract_hash(pre) and _is_contract_hash(post)) or pre == post:
+            raise ContractAmendError(f"event {row['id']} has invalid contract hashes")
+        before, after = payload.get("before_contract"), payload.get("after_contract")
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            raise ContractAmendError(f"event {row['id']} has no contract snapshots")
+        if _contract_snapshot_hash(before) != pre or _contract_snapshot_hash(after) != post:
+            raise ContractAmendError(f"event {row['id']} snapshots do not match its hashes")
+        if {k: v for k, v in before.items() if k != "PASS"} != {k: v for k, v in after.items() if k != "PASS"}:
+            raise ContractAmendError(f"event {row['id']} changed a non-PASS field; amendment refused")
+        if previous is None:
+            if pre != anchor:
+                raise ContractAmendError(
+                    f"first amendment starts at {pre}, not the creation contract {anchor}; "
+                    "the body was changed before it"
+                )
+        elif pre != previous.get("post_contract_hash"):
+            raise ContractAmendError(f"amendment chain is discontinuous at event {row['id']}")
+        previous = payload
+    if previous is None:
+        if current_hash != anchor:
+            raise ContractAmendError(
+                "current contract does not match the body's creation contract_hash; "
+                "the body was changed outside the amendment path"
+            )
+    else:
+        if previous.get("post_contract_hash") != current_hash:
+            raise ContractAmendError("current contract does not continue the amendment chain")
+        if previous.get("post_body_sha256") != _sha256_text(body):
+            raise ContractAmendError("current body is not the bytes the amendment chain produced")
+    return anchor
+
+
 def _replace_pass_line(body: str, new_pass: str) -> str:
     """Rewrite ONLY the PASS line's value; every other byte of the body is preserved."""
     lines = body.split("\n")
@@ -3225,6 +3409,10 @@ def _clean_new_pass(value: Any) -> str:
         raise ContractAmendError("new PASS is empty")
     if "\n" in text or "\r" in text:
         raise ContractAmendError("new PASS must be a single line (the body format is line-oriented)")
+    if not _PASS_MIN_CHARS <= len(text) <= _PASS_MAX_CHARS:
+        raise ContractAmendError(
+            f"new PASS must be {_PASS_MIN_CHARS}..{_PASS_MAX_CHARS} characters, got {len(text)}"
+        )
     return text
 
 
@@ -3234,38 +3422,54 @@ def amend_task_pass(
     *,
     new_pass: str,
     expected_contract_hash: str,
-    actor: str,
+    authorization_ref: str,
+    actor: Optional[str] = None,
 ) -> dict[str, Any]:
     """Amend exactly the PASS field of an AROVA contract card, atomically.
 
     The CAS key is ``(task_id, expected_contract_hash)`` where the hash is
     AROVA's ``contractFingerprint`` rebuilt from the card body. The amended
     body, an immutable before/after contract snapshot and a
-    ``contract_amended`` event are written in one ``BEGIN IMMEDIATE``
-    transaction. Refused (``ContractAmendError``, nothing written): hash
-    mismatch, active claim/run, terminal card, ambiguous or incomplete body.
+    ``contract_amended`` v2 event are written in one ``BEGIN IMMEDIATE``
+    transaction, then the same row is read back before COMMIT.
+
+    ``authorization_ref`` is the Owner-side authorization reference; it is
+    recorded in the event and, when the contract declares one, must match the
+    contract's own ``authorization_ref``. ``actor`` is only a self-reported
+    display claim: the trusted caller profile and process context are recorded
+    separately and a dispatcher-owned worker or delegated child is refused.
+
+    Refused (``ContractAmendError``, nothing written): worker/delegated
+    context, missing authorization, hash mismatch, active claim/run, terminal
+    or review/custom card, ambiguous/incomplete body, unanchored or legacy
+    amendment chain, prior body edit, non-round-tripping replacement.
     """
     clean_pass = _clean_new_pass(new_pass)
     expected = _js_trim(expected_contract_hash)
-    if not re.fullmatch(r"[0-9a-f]{64}", expected):
+    if not _is_contract_hash(expected):
         raise ContractAmendError("expected_contract_hash must be 64 lowercase hex characters")
-    who = _js_trim(actor)
-    if not who:
-        raise ContractAmendError("actor is required")
+    claimed_actor = _js_trim(actor) or None
+    authorization = _js_trim(authorization_ref)
+    if not authorization:
+        raise ContractAmendError(
+            "authorization_ref is required: an --actor string is not Owner authorization"
+        )
+    if (
+        len(authorization) > _MAX_AUTHORIZATION_REF_CHARS
+        or "\n" in authorization or "\r" in authorization
+    ):
+        raise ContractAmendError(
+            "authorization_ref must be one line of at most "
+            f"{_MAX_AUTHORIZATION_REF_CHARS} characters"
+        )
+    caller_context = _assert_contract_amend_authorized(task_id)
+    caller_profile = _trusted_caller_profile()
 
     with write_txn(conn):
-        row = conn.execute(
-            "SELECT body, status, claim_lock, current_run_id FROM tasks WHERE id = ?",
-            (task_id,),
-        ).fetchone()
-        if row is None:
+        before_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if before_row is None:
             raise ContractAmendError(f"unknown task {task_id}")
-        status = _lossy_text(row["status"])
-        if status in _CONTRACT_TERMINAL_STATUSES:
-            raise ContractAmendError(
-                f"task {task_id} is terminal ({status}); contract amendment is refused"
-            )
-        if _lossy_text(row["claim_lock"]) or row["current_run_id"] is not None:
+        if _lossy_text(before_row["claim_lock"]) or before_row["current_run_id"] is not None:
             raise ContractAmendError(
                 f"task {task_id} has an active claim/run; contract amendment is refused"
             )
@@ -3275,8 +3479,14 @@ def amend_task_pass(
             raise ContractAmendError(
                 f"task {task_id} has an open run; contract amendment is refused"
             )
+        status = _lossy_text(before_row["status"])
+        if status not in _CONTRACT_AMENDABLE_STATUSES:
+            raise ContractAmendError(
+                f"task {task_id} is in status {status!r}; only pre-acceptance cards "
+                f"({', '.join(sorted(_CONTRACT_AMENDABLE_STATUSES))}) may be amended"
+            )
 
-        body = _lossy_text(row["body"]) or ""
+        body = _lossy_text(before_row["body"]) or ""
         before_fields = parse_contract_body(body)
         before_hash = contract_fingerprint(before_fields)
         if before_hash != expected:
@@ -3284,6 +3494,14 @@ def amend_task_pass(
                 f"expected_contract_hash mismatch for {task_id}: "
                 f"expected {expected}, current {before_hash}"
             )
+        _assert_body_history_is_amendable(conn, task_id)
+        anchor = _verify_amendment_chain(conn, task_id, body, before_hash)
+        declared_authorization = _js_trim(before_fields.get("authorization_ref"))
+        if declared_authorization and declared_authorization != authorization:
+            raise ContractAmendError(
+                "authorization_ref does not match the contract's Owner-issued authorization_ref"
+            )
+
         after_fields = {**before_fields, "PASS": clean_pass}
         after_hash = contract_fingerprint(after_fields)
         if after_hash == before_hash:
@@ -3300,29 +3518,55 @@ def amend_task_pass(
         if cursor.rowcount != 1:
             raise ContractAmendError(f"task {task_id} changed concurrently; amendment aborted")
 
+        # In-transaction readback: prove the write landed on THIS task id and
+        # that every other column (title, assignee, workspace, status, budget,
+        # claim/run identity, ...) is still the pre-image. Any divergence
+        # raises and rolls the whole amendment back.
+        after_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if after_row is None:
+            raise ContractAmendError("post-write readback: task disappeared")
+        if _lossy_text(after_row["body"]) != after_body:
+            raise ContractAmendError("post-write readback: body is not the amended body")
+        for column in before_row.keys():
+            if column == "body":
+                continue
+            if after_row[column] != before_row[column]:
+                raise ContractAmendError(
+                    f"post-write readback: column {column!r} changed during the amendment"
+                )
+
         payload: dict[str, Any] = {
-            "actor": who,
+            "schema_version": _CONTRACT_AMEND_SCHEMA_VERSION,
+            "actor": caller_profile,
+            "actor_claimed": claimed_actor,
+            "authorization_ref": authorization,
+            "caller_context": caller_context,
+            "ack_contract_hash": anchor,
             "pre_contract_hash": before_hash,
             "post_contract_hash": after_hash,
-            "pre_body_sha256": hashlib.sha256(body.encode("utf-8")).hexdigest(),
-            "post_body_sha256": hashlib.sha256(after_body.encode("utf-8")).hexdigest(),
+            "pre_body_sha256": _sha256_text(body),
+            "post_body_sha256": _sha256_text(after_body),
             "changed_fields": ["PASS"],
             "before_contract": normalize_contract(before_fields),
             "after_contract": normalize_contract(after_fields),
         }
-        _append_event(conn, task_id, "contract_amended", payload)
+        _append_event(conn, task_id, _CONTRACT_AMEND_EVENT, payload)
         event_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
 
     notify_task_updated(conn, task_id, ["body"])
     return {
         "task_id": task_id,
         "event_id": event_id,
-        "actor": who,
+        "actor": caller_profile,
+        "actor_claimed": claimed_actor,
+        "authorization_ref": authorization,
+        "ack_contract_hash": anchor,
         "pre_contract_hash": before_hash,
         "post_contract_hash": after_hash,
         "pre_body_sha256": payload["pre_body_sha256"],
         "post_body_sha256": payload["post_body_sha256"],
         "changed_fields": ["PASS"],
+        "readback_verified": True,
     }
 
 
@@ -4186,16 +4430,22 @@ def _retention_seconds(older_than_seconds: int) -> int:
 
 
 def gc_events(conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3600) -> int:
-    """Prune old done/archived events, retaining decomposition identity until task deletion.
+    """Prune old done/archived events, retaining decomposition identity and
+    contract-amendment evidence until task deletion.
 
-    ``older_than_seconds=0`` means everything older than now; the CLI maps
-    ``--event-retention-days 0`` to "disabled" before calling this.
+    A ``contract_amended`` chain is the only proof that a card's body is the
+    original contract with PASS-only amendments; deleting it would turn a
+    verifiable card into an unprovable one (or silently re-anchor it on the old
+    ``contract_hash=`` line). ``older_than_seconds=0`` means everything older
+    than now; the CLI maps ``--event-retention-days 0`` to "disabled" before
+    calling this.
     """
     cutoff = int(time.time()) - _retention_seconds(older_than_seconds)
     with write_txn(conn):
         cur = conn.execute(
-            "DELETE FROM task_events WHERE created_at < ? AND kind != 'decomposed' AND task_id IN "
-            "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))", (cutoff,),
+            "DELETE FROM task_events WHERE created_at < ? AND kind NOT IN ('decomposed', ?) "
+            "AND task_id IN (SELECT id FROM tasks WHERE status IN ('done', 'archived'))",
+            (cutoff, _CONTRACT_AMEND_EVENT),
         )
     return int(cur.rowcount or 0)
 
