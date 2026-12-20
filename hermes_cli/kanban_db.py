@@ -3433,9 +3433,9 @@ def amend_task_pass(
     ``contract_amended`` v2 event are written in one ``BEGIN IMMEDIATE``
     transaction, then the same row is read back before COMMIT.
 
-    ``authorization_ref`` is the Owner-side authorization reference; it is
-    recorded in the event and, when the contract declares one, must match the
-    contract's own ``authorization_ref``. ``actor`` is only a self-reported
+    ``authorization_ref`` must exactly match the Owner-issued reference
+    embedded in the original ACK-bound contract. A missing contract reference
+    is refused; the caller cannot create authority by supplying a string. ``actor`` is only a self-reported
     display claim: the trusted caller profile and process context are recorded
     separately and a dispatcher-owned worker or delegated child is refused.
 
@@ -3497,7 +3497,11 @@ def amend_task_pass(
         _assert_body_history_is_amendable(conn, task_id)
         anchor = _verify_amendment_chain(conn, task_id, body, before_hash)
         declared_authorization = _js_trim(before_fields.get("authorization_ref"))
-        if declared_authorization and declared_authorization != authorization:
+        if not declared_authorization:
+            raise ContractAmendError(
+                "contract has no Owner-issued authorization_ref; amendment refused"
+            )
+        if declared_authorization != authorization:
             raise ContractAmendError(
                 "authorization_ref does not match the contract's Owner-issued authorization_ref"
             )

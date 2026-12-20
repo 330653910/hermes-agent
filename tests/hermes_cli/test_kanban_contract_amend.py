@@ -42,6 +42,7 @@ def _contract_body(**overrides) -> str:
         "allowed_paths": "b/two.py,a/one.py,b/two.py",
         "billing_policy": "FREE_ONLY",
         "data_scope": "ORDINARY_NON_SENSITIVE",
+        "authorization_ref": AUTH,
         "outcome_ref": "RESOURCES",
         "gap_key": "hermes-kanban-pass-amend-cas-v1",
         "priority": "12",
@@ -208,7 +209,7 @@ def test_parse_contract_body_reads_arova_fields():
     assert fields["PASS"] == "1. amendment function 2. CLI verb"
     assert fields["allowed_paths"] == "b/two.py,a/one.py,b/two.py"
     assert fields["priority"] == "12"
-    assert fields["authorization_ref"] == ""
+    assert fields["authorization_ref"] == AUTH
 
 
 def test_parse_contract_body_accepts_task_id_work_key_alias():
@@ -456,6 +457,16 @@ def test_amend_pass_actor_alone_is_not_authorization(kanban_home):
                 conn, tid, new_pass="valid pass", expected_contract_hash=_hash(body),
                 authorization_ref="", actor="Owner",
             )
+        assert _amendment_events(conn, tid) == []
+
+
+def test_amend_pass_rejects_missing_contract_authorization_ref(kanban_home):
+    body = _contract_body(authorization_ref="")
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, body=body)
+        with pytest.raises(kb.ContractAmendError, match="no Owner-issued authorization_ref"):
+            _amend(conn, tid, "valid pass", _hash(body), authorization_ref=AUTH)
+        assert kb.get_task(conn, tid).body == body
         assert _amendment_events(conn, tid) == []
 
 

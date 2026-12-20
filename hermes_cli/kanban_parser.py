@@ -318,8 +318,8 @@ _SPECS = [
              help="Current AROVA contract fingerprint (CAS): the amendment is "
                   "refused unless it matches the card body"),
         _arg("--authorization-ref", required=True,
-             help="Owner-side authorization reference (native order id / Owner "
-                  "approval). Recorded in the event; it is not inferred from --actor"),
+             help="Must exactly match the Owner-issued authorization_ref in the "
+                  "original ACK-bound contract; missing or mismatched references are refused"),
         _arg("--actor", help="Self-reported display name only, never authorization "
                              "(default: none; the trusted profile is recorded separately)"),
         _json_flag(help="Emit the amendment facts as JSON"),
