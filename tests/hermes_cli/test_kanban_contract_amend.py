@@ -22,6 +22,10 @@ from hermes_cli import kanban_db as kb
 from hermes_cli import kanban_db_connect as kbc
 
 AUTH = "native-order-t_f9990c1d/owner-approval"
+ACK_SCHEMA = "AROVA-NATIVE-DIRECT-INTAKE-ACK-V1"
+DEFAULT_ORDER_ID = "b0-direct-unit-test"
+DEFAULT_WRITE_KEY = "construction:demo-amend-v1"
+DEFAULT_INTAKE_HASH = "a" * 64
 
 
 @pytest.fixture
@@ -49,31 +53,92 @@ def _contract_body(**overrides) -> str:
         "TERMINAL PROTOCOL": "finish ONLY by calling native MCP kanban_complete/kanban_block.",
     }
     fields.update(overrides)
-    lines = ["task_key=demo-amend-v1"]
+    lines = [
+        "task_key=demo-amend-v1",
+        f"order_id={DEFAULT_ORDER_ID}",
+        f"write_key={DEFAULT_WRITE_KEY}",
+    ]
     lines += [
         f"{key}: {value}" if key in ("WHO", "GOAL", "PASS") else f"{key}={value}"
         for key, value in fields.items()
     ]
     lines.append("contract_hash=" + "0" * 64)
+    lines.append("intake_contract_hash=" + DEFAULT_INTAKE_HASH)
     body = "\n".join(lines) + "\n"
-    # The fingerprint ignores the contract_hash line, so the creation anchor
-    # can be computed from the placeholder body and then written in.
+    # The fingerprint ignores the hash lines, so the creation anchors can be
+    # computed from the placeholder body and then written in.
     return body.replace("contract_hash=" + "0" * 64, "contract_hash=" + _hash(body))
+
+
+def _legacy_contract_body(**overrides) -> str:
+    """Single-hash legacy body: no intake_contract_hash line (read-only)."""
+    body = _contract_body(**overrides)
+    return "\n".join(
+        line for line in body.split("\n")
+        if not line.startswith("intake_contract_hash=")
+    )
 
 
 def _hash(body: str) -> str:
     return kb.contract_fingerprint(kb.parse_contract_body(body))
 
 
-def _order(conn, body: str | None = None, **kwargs) -> str:
+def _ack_path(order_id: str = DEFAULT_ORDER_ID) -> Path:
+    return kb._contract_ack_root() / f"{order_id}.json"
+
+
+def _write_ack(body: str, tid: str, **overrides) -> Path:
+    fields = kb.parse_contract_body(body)
+    order_id = kb._body_field_value(body, "order_id", required=False) or DEFAULT_ORDER_ID
+    write_key = kb._body_field_value(body, "write_key", required=False) or DEFAULT_WRITE_KEY
+    try:
+        contract_hash = kb._body_intake_contract_hash(body)
+    except kb.ContractAmendError:
+        contract_hash = ""
+    try:
+        fingerprint = kb._body_contract_hash(body)
+    except kb.ContractAmendError:
+        fingerprint = ""
+    ack = {
+        "schema": ACK_SCHEMA,
+        "status": "DISPATCHED_TO_NATIVE_POOL",
+        "existing": False,
+        "actor": "unit-test",
+        "order_id": order_id,
+        "native_task_id": tid,
+        "task_key": fields.get("task_key", ""),
+        "write_key": write_key,
+        "contract_hash": contract_hash,
+        "contract_fingerprint": fingerprint,
+        "authorization_ref": fields.get("authorization_ref", ""),
+        "billing_policy": fields.get("billing_policy", "FREE_ONLY"),
+        "data_scope": fields.get("data_scope", "ORDINARY_NON_SENSITIVE"),
+    }
+    ack.update(overrides)
+    for key in [k for k, value in ack.items() if value is _MISSING]:
+        ack.pop(key)
+    path = _ack_path(order_id)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(ack, ensure_ascii=False), encoding="utf-8")
+    return path
+
+
+_MISSING = object()
+
+
+def _order(conn, body: str | None = None, *, write_ack: bool = True,
+           ack_overrides: dict | None = None, **kwargs) -> str:
+    resolved_body = body if body is not None else _contract_body()
     tid = kb.create_task(
-        conn, title="native order", body=body if body is not None else _contract_body(),
+        conn, title="native order", body=resolved_body,
         assignee="b05-iceman-worker", **kwargs,
     )
     # create_task only accepts running/blocked initially; the dispatcher
     # promotes a parentless card to ready, which is the state tests exercise.
     conn.execute("UPDATE tasks SET status = 'ready' WHERE id = ? AND status = 'running'", (tid,))
     conn.commit()
+    if write_ack:
+        _write_ack(resolved_body, tid, **(ack_overrides or {}))
     return tid
 
 
@@ -257,7 +322,8 @@ def test_amend_pass_rewrites_only_the_pass_line(kanban_home):
 
     assert facts["pre_contract_hash"] == expected
     assert facts["post_contract_hash"] == _hash(after.body)
-    assert facts["ack_contract_hash"] == expected
+    assert facts["ack_contract_hash"] == DEFAULT_INTAKE_HASH
+    assert facts["anchor_contract_hash"] == expected
     assert facts["changed_fields"] == ["PASS"]
     assert facts["readback_verified"] is True
     assert len(events) == 1
@@ -268,7 +334,8 @@ def test_amend_pass_rewrites_only_the_pass_line(kanban_home):
     assert payload["actor"] == facts["actor"] != "owner-test"
     assert payload["caller_context"]["dispatcher_owned_worker"] is False
     assert payload["authorization_ref"] == AUTH
-    assert payload["ack_contract_hash"] == expected
+    assert payload["ack_contract_hash"] == DEFAULT_INTAKE_HASH
+    assert payload["anchor_contract_hash"] == expected
     assert payload["changed_fields"] == ["PASS"]
     assert payload["pre_contract_hash"] == expected
     assert payload["post_contract_hash"] == facts["post_contract_hash"]
@@ -285,6 +352,10 @@ def test_amend_pass_rewrites_only_the_pass_line(kanban_home):
     changed = [(b, a) for b, a in zip(before_lines, after_lines) if b != a]
     assert len(changed) == 1
     assert changed[0] == ("PASS: 1. amendment function 2. CLI verb", f"PASS: {new_pass}")
+    assert [line for line in after_lines if line.startswith("contract_hash=")] == \
+        [line for line in before_lines if line.startswith("contract_hash=")]
+    assert [line for line in after_lines if line.startswith("intake_contract_hash=")] == \
+        [line for line in before_lines if line.startswith("intake_contract_hash=")]
 
     # Every task column except body (title, assignee, workspace, status, budget,
     # claim/run identity, ...) is byte-identical; only PASS changed.
@@ -394,6 +465,7 @@ def test_contract_amended_snapshot_is_durable_and_append_only(kanban_home):
         assert events[1].payload["after_contract"]["PASS"] == "amended two"
         assert events[1].payload["pre_contract_hash"] == events[0].payload["post_contract_hash"]
         assert events[1].payload["ack_contract_hash"] == events[0].payload["ack_contract_hash"]
+        assert events[1].payload["anchor_contract_hash"] == events[0].payload["anchor_contract_hash"]
 
 
 @pytest.mark.parametrize("edge", ["\u001c", "\u001f", "\u0085"])
@@ -464,7 +536,7 @@ def test_amend_pass_rejects_missing_contract_authorization_ref(kanban_home):
     body = _contract_body(authorization_ref="")
     with kbc.connect_closing() as conn:
         tid = _order(conn, body=body)
-        with pytest.raises(kb.ContractAmendError, match="no Owner-issued authorization_ref"):
+        with pytest.raises(kb.ContractAmendError, match="no authorization_ref"):
             _amend(conn, tid, "valid pass", _hash(body), authorization_ref=AUTH)
         assert kb.get_task(conn, tid).body == body
         assert _amendment_events(conn, tid) == []
@@ -511,6 +583,159 @@ def test_amend_pass_rejects_dashboard_null_edited_event(kanban_home):
         )
         conn.commit()
         with pytest.raises(kb.ContractAmendError, match="untyped edited"):
+            _amend(conn, tid, "valid pass", _hash(body))
+
+
+def test_dual_hash_anchors_are_outside_fingerprint():
+    body = _contract_body()
+    legacy = _legacy_contract_body()
+    assert _hash(body) == _hash(legacy)
+    assert kb._body_contract_hash(body) == _hash(body)
+    assert kb._body_intake_contract_hash(body) == DEFAULT_INTAKE_HASH
+    assert "intake_contract_hash" not in kb.parse_contract_body(body)
+
+
+def test_amend_pass_rejects_legacy_single_hash_card(kanban_home):
+    """Legacy cards without intake_contract_hash stay read-only even when the
+    body contract_hash line equals the current fingerprint and auth is present.
+    """
+    body = _legacy_contract_body()
+    assert kb._body_contract_hash(body) == _hash(body)
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, body=body)
+        with pytest.raises(kb.ContractAmendError, match="legacy card has no intake_contract_hash"):
+            _amend(conn, tid, "valid pass", _hash(body))
+        assert kb.get_task(conn, tid).body == body
+        assert _amendment_events(conn, tid) == []
+
+
+def test_amend_pass_rejects_malformed_intake_anchor(kanban_home):
+    base = _contract_body()
+    cases = {
+        "duplicate": base + "intake_contract_hash=" + "b" * 64 + "\n",
+        "malformed": base.replace(
+            "intake_contract_hash=" + DEFAULT_INTAKE_HASH,
+            "intake_contract_hash=not-a-hash",
+        ),
+        "empty": base.replace(
+            "intake_contract_hash=" + DEFAULT_INTAKE_HASH,
+            "intake_contract_hash=",
+        ),
+    }
+    with kbc.connect_closing() as conn:
+        for name, body in cases.items():
+            tid = _order(conn, body=body)
+            with pytest.raises(kb.ContractAmendError, match="intake_contract_hash"):
+                _amend(conn, tid, "valid pass", _hash(body))
+            assert kb.get_task(conn, tid).body == body, name
+            assert _amendment_events(conn, tid) == [], name
+
+
+def test_amend_pass_requires_trusted_ack(kanban_home):
+    body = _contract_body()
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, write_ack=False)
+        with pytest.raises(kb.ContractAmendError, match="trusted ACK not found"):
+            _amend(conn, tid, "valid pass", _hash(body))
+        assert kb.get_task(conn, tid).body == body
+        assert _amendment_events(conn, tid) == []
+
+
+@pytest.mark.parametrize(
+    "field,value,match",
+    [
+        ("schema", "WRONG-SCHEMA", "schema mismatch"),
+        ("order_id", "b0-direct-other", "order_id does not match"),
+        ("native_task_id", "t_other", "native_task_id does not match"),
+        ("task_key", "other-task", "task_key does not match"),
+        ("write_key", "construction:other", "write_key does not match"),
+        ("contract_hash", "b" * 64, "contract_hash does not match"),
+        ("contract_fingerprint", "c" * 64, "contract_fingerprint does not match"),
+        ("authorization_ref", "#unrelated", "trusted ACK authorization_ref"),
+        ("contract_fingerprint", _MISSING, "no valid normalized contract_fingerprint"),
+        ("authorization_ref", _MISSING, "trusted ACK has no authorization_ref"),
+    ],
+)
+def test_amend_pass_rejects_ack_binding_mismatch(kanban_home, field, value, match):
+    body = _contract_body()
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        _write_ack(body, tid, **{field: value})
+        with pytest.raises(kb.ContractAmendError, match=match):
+            _amend(conn, tid, "valid pass", _hash(body))
+        assert kb.get_task(conn, tid).body == body
+        assert _amendment_events(conn, tid) == []
+
+
+def test_amend_pass_rejects_chain_body_hash_discontinuity(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        _amend(conn, tid, "first pass")
+        _amend(conn, tid, "second pass")
+        row = conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = 'contract_amended' "
+            "ORDER BY id LIMIT 1", (tid,),
+        ).fetchone()
+        payload = json.loads(row["payload"])
+        payload["post_body_sha256"] = "f" * 64
+        conn.execute(
+            "UPDATE task_events SET payload = ? WHERE id = ?",
+            (json.dumps(payload), row["id"]),
+        )
+        conn.commit()
+        with pytest.raises(kb.ContractAmendError, match="body chain is discontinuous"):
+            _amend(conn, tid, "third pass")
+
+
+def test_amend_pass_rejects_chain_invalid_hash_format(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        _amend(conn, tid, "first pass")
+        row = conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = 'contract_amended' "
+            "ORDER BY id LIMIT 1", (tid,),
+        ).fetchone()
+        payload = json.loads(row["payload"])
+        payload["post_body_sha256"] = "not-a-64-hex-hash"
+        conn.execute(
+            "UPDATE task_events SET payload = ? WHERE id = ?",
+            (json.dumps(payload), row["id"]),
+        )
+        conn.commit()
+        with pytest.raises(kb.ContractAmendError, match="invalid contract/body hashes"):
+            _amend(conn, tid, "second pass")
+
+
+def test_amend_pass_rejects_chain_snapshot_key_set_change(kanban_home):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        _amend(conn, tid, "first pass")
+        row = conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = 'contract_amended' "
+            "ORDER BY id LIMIT 1", (tid,),
+        ).fetchone()
+        payload = json.loads(row["payload"])
+        payload["after_contract"].pop("PASS")
+        payload["post_contract_hash"] = kb._contract_snapshot_hash(payload["after_contract"])
+        conn.execute(
+            "UPDATE task_events SET payload = ? WHERE id = ?",
+            (json.dumps(payload), row["id"]),
+        )
+        conn.commit()
+        with pytest.raises(kb.ContractAmendError, match="changed snapshot fields"):
+            _amend(conn, tid, "second pass")
+
+
+def test_amend_pass_rejects_malformed_edited_payload(kanban_home):
+    body = _contract_body()
+    with kbc.connect_closing() as conn:
+        tid = _order(conn, body=body)
+        conn.execute(
+            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', ?, ?)",
+            (tid, json.dumps(["body"]), 0),
+        )
+        conn.commit()
+        with pytest.raises(kb.ContractAmendError, match="malformed edited"):
             _amend(conn, tid, "valid pass", _hash(body))
 
 

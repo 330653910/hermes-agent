@@ -315,11 +315,14 @@ _SPECS = [
         _arg("--pass-file", metavar="PATH", required=True,
              help="File holding the replacement PASS text ('-' = stdin)"),
         _arg("--expected-contract-hash", required=True,
-             help="Current AROVA contract fingerprint (CAS): the amendment is "
-                  "refused unless it matches the card body"),
+             help="Current normalized AROVA contract fingerprint (CAS): on a "
+                  "dual-hash card this is the body contract_hash line/fingerprint, "
+                  "not intake_contract_hash; the amendment is refused unless it matches"),
         _arg("--authorization-ref", required=True,
-             help="Must exactly match the Owner-issued authorization_ref in the "
-                  "original ACK-bound contract; missing or mismatched references are refused"),
+             help="Must exactly match the authorization_ref in both the card body "
+                  "and its trusted AROVA ACK (verified with the ACK canonical hash, "
+                  "contract_fingerprint and task/order binding); missing or mismatched "
+                  "references are refused"),
         _arg("--actor", help="Self-reported display name only, never authorization "
                              "(default: none; the trusted profile is recorded separately)"),
         _json_flag(help="Emit the amendment facts as JSON"),

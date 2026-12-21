@@ -11,6 +11,7 @@ import contextlib
 import json
 import os
 import shlex
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -994,6 +995,8 @@ def _cmd_amend_pass(args: argparse.Namespace) -> int:
             )
         except kb.ContractAmendError as exc:
             return _err(f"kanban amend-pass: {exc}")
+        except sqlite3.OperationalError as exc:
+            return _err(f"kanban amend-pass: database busy or unavailable: {exc}")
     if getattr(args, "json", False):
         _print_json(facts)
     else:
@@ -1426,6 +1429,7 @@ Common subcommands:
   `context <id>`        Full worker-context dump
   `runs <id>`           Attempt history
   `log <id>`            Worker log
+  `amend-pass <id>`     Amend ONLY PASS on a dual-hash AROVA card (ACK-bound, CAS)
 
 Run `/kanban <subcommand> -h` for arguments. \
 Read-only commands are safe while an agent is running.\
