@@ -3308,25 +3308,28 @@ def _main_db_path(conn: sqlite3.Connection) -> Path:
     return Path(raw).expanduser()
 
 
-def _contract_ack_root(conn: sqlite3.Connection) -> Path:
-    """The one trusted ACK root, derived from the board home and the live DB.
+def _board_home_for_db(db_path: Path) -> Path:
+    """The Hermes root that owns *db_path*, read from the DB file itself.
 
-    There is deliberately no CLI/API parameter and no environment override: an
-    ACK root the caller can redirect is not a trust root. The database behind
-    *conn* must live under :func:`kanban_home`, so pinning ``HERMES_KANBAN_DB``
-    at a real board while pointing ``HERMES_KANBAN_HOME`` at a scratch tree is
-    refused instead of silently trusting the scratch ACKs.
+    ``default`` keeps its DB at ``<root>/kanban.db``; every other board lives
+    at ``<root>/kanban/boards/<slug>/kanban.db`` (:func:`kanban_db_path`).
+    Deliberately not :func:`kanban_home`: ``HERMES_KANBAN_HOME`` is caller
+    environment, and a root the caller can redirect is not a trust root.
     """
-    home = kanban_home().expanduser().resolve()
-    db_path = _main_db_path(conn).resolve()
-    try:
-        db_path.relative_to(home)
-    except ValueError as exc:
-        raise ContractAmendError(
-            f"Kanban database {db_path} is outside the Kanban home {home}; "
-            "the ACK trust root cannot be established"
-        ) from exc
-    return home.joinpath(*_CONTRACT_ACK_ROOT_PARTS)
+    if db_path.parent.parent.name == "boards" and db_path.parent.parent.parent.name == "kanban":
+        return db_path.parents[3]
+    return db_path.parent
+
+
+def _contract_ack_root(conn: sqlite3.Connection) -> Path:
+    """The one trusted ACK root, derived from the live DB's own board home.
+
+    There is deliberately no CLI/API parameter and no environment override --
+    ``HERMES_KANBAN_HOME`` included: the ACK root always sits beside the
+    database being amended, so no environment variable can point the
+    amendment at a scratch tree's ACKs.
+    """
+    return _board_home_for_db(_main_db_path(conn).resolve()).joinpath(*_CONTRACT_ACK_ROOT_PARTS)
 
 
 def _assert_trusted_path(path: Path, *, label: str, directory: bool) -> os.stat_result:
@@ -3759,7 +3762,12 @@ def _process_ancestry_pids() -> list[int]:
         import psutil
 
         pids.extend(parent.pid for parent in psutil.Process().parents())
-    except Exception:
+    except Exception as exc:  # optional dependency or a live-process race
+        _log.warning(
+            "psutil ancestry is unavailable (%s); worker-ancestry checks degrade "
+            "to the direct parent process only",
+            exc,
+        )
         parent = os.getppid()
         if parent:
             pids.append(parent)

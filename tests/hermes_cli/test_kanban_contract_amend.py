@@ -983,6 +983,35 @@ def test_ack_root_is_not_redirectable_by_environment(kanban_home, tmp_path, monk
         assert kb.get_task(conn, tid).body == _contract_body()
 
 
+def test_ack_root_is_not_redirectable_by_kanban_home(kanban_home, tmp_path, monkeypatch):
+    with kbc.connect_closing() as conn:
+        tid = _order(conn)
+        real = _ack_path(conn)
+        fake_home = tmp_path / "fake-home"
+        fake_acks = fake_home / "arova-native-direct-intake" / "acks"
+        fake_acks.mkdir(parents=True)
+        (fake_acks / real.name).write_text(real.read_text(encoding="utf-8"), encoding="utf-8")
+        real.unlink()
+        monkeypatch.setenv("HERMES_KANBAN_HOME", str(fake_home))
+        with pytest.raises(kb.ContractAmendError, match="trusted ACK not found"):
+            _amend(conn, tid, "valid pass")
+        assert kb.get_task(conn, tid).body == _contract_body()
+
+
+def test_board_home_for_db_follows_the_board_layout(tmp_path):
+    assert kb._board_home_for_db(tmp_path / "kanban.db") == tmp_path
+    named = tmp_path / "kanban" / "boards" / "demo" / "kanban.db"
+    assert kb._board_home_for_db(named) == tmp_path
+
+
+def test_process_ancestry_warns_when_psutil_is_unavailable(monkeypatch, caplog):
+    monkeypatch.setitem(sys.modules, "psutil", None)
+    with caplog.at_level("WARNING", logger="hermes_cli.kanban_db"):
+        pids = kb._process_ancestry_pids()
+    assert os.getpid() in pids
+    assert any("psutil" in record.getMessage() for record in caplog.records)
+
+
 def test_amend_pass_cli_has_no_ack_root_flag(kanban_home, tmp_path):
     with kbc.connect_closing() as conn:
         tid = _order(conn)
