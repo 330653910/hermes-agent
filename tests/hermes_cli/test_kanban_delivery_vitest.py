@@ -176,6 +176,17 @@ def test_unsupported_verifier_blocks_instead_of_publish_only(body):
     assert err.value.code == "unsupported_verifier"
 
 
+def test_prose_vitest_mention_without_target_is_not_a_command():
+    # Explaining which runner the project uses is prose, not a declaration.
+    body = (
+        "PASS: vitest is the project runner; tests are required\n"
+        "allowed_paths=scripts/a.test.ts\n"
+    )
+    parsed = delivery.parse_declared_tests(body)
+    assert parsed["error"] == "missing_test_verifier"
+    assert parsed["commands"] == []
+
+
 @pytest.mark.parametrize("command", [
     "vitest run scripts/a.test.ts; touch /tmp/pwned",
     "vitest run scripts/a.test.ts && touch /tmp/pwned",

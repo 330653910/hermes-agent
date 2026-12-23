@@ -92,14 +92,12 @@ _VITEST_FLAGS = frozenset({
 _SHELL_UNSAFE = re.compile(r"[`$&|<>]|&&|\|\||\$\(")
 
 _UNSUPPORTED_VERIFIER_PATTERNS = (
-    (re.compile(r"(?i)(?<![\w-])(?:pytest|jest|mocha|ava|tap|cypress|playwright)(?:\s+\S+)?\b"),
+    (re.compile(r"(?i)(?<![\w-])(?:jest|mocha|ava|tap|cypress|playwright)(?:\s+\S+)?\b"),
      "unsupported test verifier"),
     (re.compile(r"(?i)(?<![\w-])(?:npm|pnpm|yarn|bun)\s+(?:run\s+)?test\b"),
      "package-manager test scripts are not an explicit verifier"),
-    (re.compile(r"(?i)(?<![\w-])(?:npx|pnpm\s+exec|yarn\s+exec)\s+vitest\b"),
+    (re.compile(r"(?i)(?<![\w-])(?:npx|npm|pnpm|yarn|bun)\s+(?:exec\s+)?vitest\b"),
      "vitest must resolve from the workspace, not npx/package managers"),
-    (re.compile(r"(?i)(?<![\w-])vitest(?!\s+run\b)"),
-     "vitest must be declared explicitly as `vitest run <test files>`"),
     (re.compile(r"(?i)(?<![\w-])(?:go|cargo)\s+test\b"),
      "unsupported test verifier"),
     (re.compile(r"(?<![\w-])node\s+[A-Za-z0-9._/-]+\.(?:[cm]?[jt]sx?)\b"),
@@ -111,11 +109,125 @@ _TEST_INTENT = re.compile(
     r"|测试|\btests?\b"
 )
 
+# Documentation-only delivery exemption. The exact case-sensitive marker
+# NO_TESTS_REQUIRED is accepted only when the card's whole write domain is
+# documentation and the marker carries a non-empty reason. Source, script and
+# test paths never qualify, so the exemption cannot hide an executable change.
+_DOCUMENTATION_EXTENSIONS = frozenset({
+    ".md", ".mdx", ".markdown", ".rst", ".txt", ".adoc", ".asciidoc",
+})
+_NO_TESTS_REQUIRED = re.compile(r"(?<![\w-])NO_TESTS_REQUIRED(?![\w-])")
+_NO_TESTS_REQUIRED_REASON = re.compile(r"[ \t]*(?:[:：=]\s*|\(\s*)([^)\n]*)")
+
 _ANSI_ESCAPE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]")
 
 
+_UNUTEST_MODULE_RE = re.compile(r"^[A-Za-z0-9_][A-Za-z0-9_./-]*$")
+_UNUTEST_SELECTOR_RE = re.compile(r"^(-[A-Za-z][\w-]*|unittest)$")
+_UNITTEST_FLAGS = frozenset({"-v", "-q", "-f", "-b", "-c"})
+_PYTEST_FLAGS = frozenset({"-q", "-v"})
+_MARKDOWN_CODE_SPAN = re.compile(
+    r"[A-Za-z0-9_./:=+@#,\-]+(?:[ \t]+[A-Za-z0-9_./:=+@#,\-]+)*"
+)
+_MARKDOWN_PLACEHOLDER = re.compile(r"<[A-Za-z0-9_./-]+>")
+_INLINE_TEST_COMMAND = re.compile(
+    r"(?i)^\s*(?:/[A-Za-z0-9._/-]+/)?"
+    r"(?:python3?|node|vitest|pytest|jest|mocha|ava|tap|cypress|playwright|unittest|npm|pnpm|yarn|bun|npx)\b"
+)
+
+
+def _strip_markdown_code_spans(text: str) -> str:
+    """Normalize balanced inline Markdown wrappers without weakening checks.
+
+    Only complete, delimiter-safe spans made of command-safe characters are
+    considered Markdown formatting. A span that is documentation-only — a
+    ``<placeholder>`` example, a nested ``PASS:`` example, or the bare
+    ``python -m`` phrase — is removed so prose examples are not mistaken for
+    executable declarations. Backticks glued into a shell token, unbalanced
+    backticks and spans containing shell metacharacters (redirection, ``$``,
+    ``;``, etc.) are left untouched so ``_SHELL_UNSAFE`` still rejects them.
+    """
+    text = text or ""
+    if "`" not in text:
+        return text
+    out: list[str] = []
+    size = len(text)
+    i = 0
+    while i < size:
+        if text[i] != "`":
+            out.append(text[i])
+            i += 1
+            continue
+        end = text.find("`", i + 1)
+        if end < 0:
+            out.append(text[i:])
+            break
+        content = text[i + 1:end]
+        before = text[i - 1] if i > 0 else ""
+        after = text[end + 1] if end + 1 < size else ""
+        prev_ok = (
+            not before or before.isspace() or ord(before) > 127
+            or before in "([{,;:=，。；：、"
+        )
+        next_ok = (
+            not after or after.isspace() or ord(after) > 127
+            or after in ".,;:!?)]}，。；：！？、）"
+        )
+        stripped = content.strip()
+        placeholder_rest = _MARKDOWN_PLACEHOLDER.sub(" ", content).strip()
+        has_placeholder = bool(_MARKDOWN_PLACEHOLDER.search(content))
+        safe_plain = bool(content and _MARKDOWN_CODE_SPAN.fullmatch(content))
+        safe_placeholder = (
+            has_placeholder and bool(placeholder_rest)
+            and "<" not in placeholder_rest and ">" not in placeholder_rest
+            and bool(_MARKDOWN_CODE_SPAN.fullmatch(placeholder_rest))
+        )
+        # PASS clauses often include shell commands as diagnostic evidence
+        # (for example plutil/launchctl). Those are not test declarations
+        # and must not poison parsing of the actual, separately declared test.
+        # Keep any inline span that starts with a supported or explicitly
+        # unsupported test runner so shell metacharacters and unsupported
+        # verifiers still fail closed. Other balanced inline spans are prose
+        # examples only: remove them before argv parsing; they are never run.
+        is_test_command = bool(_INLINE_TEST_COMMAND.match(stripped))
+        # A non-runner inline span can still be an argument inside an already
+        # declared test command (for example vitest run `touch ...`). Preserve
+        # it in that context so the shell-safety gate rejects it. A semicolon,
+        # newline or Chinese semicolon ends the preceding declaration.
+        preceding_clause = re.split(r"[;；\n]", text[:i])[-1]
+        inside_test_command = bool(re.search(
+            r"(?i)(?<![A-Za-z0-9_./-])(?:vitest\s+run|node\s+--test|python3?)\b",
+            preceding_clause,
+        ))
+        preserve_span = is_test_command or inside_test_command
+        if (
+            content
+            and "`" not in content
+            and "\n" not in content
+            and prev_ok
+            and next_ok
+            and (safe_plain or safe_placeholder or not preserve_span)
+        ):
+            doc_only = (
+                safe_placeholder
+                or not preserve_span
+                or stripped.startswith("PASS:")
+                or bool(re.fullmatch(r"python3?[ \t]+-m", stripped))
+            )
+            out.append(" " if doc_only else content)
+            i = end + 1
+        else:
+            out.append(text[i])
+            i += 1
+    return "".join(out)
+
 def _is_node_test(path: str) -> bool:
     return _safe_rel(path) and bool(_NODE_TEST.search(path))
+
+
+def _is_node_executable(token: str) -> bool:
+    """An absolute path to a ``node`` executable (e.g. /usr/local/bin/node)."""
+    return bool(re.fullmatch(r"/[A-Za-z0-9._/-]*/node\b", token))
 
 
 def _is_python_test(path: str) -> bool:
@@ -188,17 +300,85 @@ def _arg_tokens(text: str) -> list[str]:
     return tokens
 
 
+def _python_file_no_ext(path: str) -> str:
+    stem = path.rsplit("/", 1)[-1]
+    if stem.endswith(".py"):
+        stem = stem[:-3]
+    return stem
+
+
+def _resolve_unittest_module(module: str, allowed: Sequence[str]) -> Optional[str]:
+    """Map a ``python3 -m unittest`` module name to exactly one allowed
+    python test file. Fails closed on escapes, missing, ambiguous or
+    non-declared modules. Bare names match the file stem uniquely among
+    allowed python test files; slash-bearing names are file-path modules
+    and must themselves be a declared test file."""
+    if not module:
+        return None
+    if "\\" in module:
+        return None
+    if "/" in module:
+        if not _safe_rel(module) or not _is_python_test(module):
+            return None
+        allowed_files = [p for p in allowed if _is_python_test(p)]
+        if module not in allowed_files:
+            return None
+        return module
+    stem = _python_file_no_ext(module)
+    allowed_files = [p for p in allowed if _is_python_test(p)]
+    if "." in module and "/" not in module:
+        # dotted package notation (pkg.test_x) resolves to pkg/test_x.py
+        dotted = module.replace(".", "/")
+        candidates = [p for p in allowed_files if p.endswith(dotted + ".py")]
+        if len(candidates) == 1:
+            return candidates[0]
+        return None
+    matches = [p for p in allowed_files if _python_file_no_ext(p) == stem]
+    if len(matches) != 1:
+        return None
+    return matches[0]
+
+
+def _documentation_path(path: str) -> bool:
+    """True only for a safe relative path in the supported docs whitelist."""
+    if not _safe_rel(path):
+        return False
+    suffix = Path(path).suffix.lower()
+    return suffix in _DOCUMENTATION_EXTENSIONS
+
+
+def _no_tests_required_reasons(pass_text: str) -> Optional[list[str]]:
+    """Reasons attached to every exact NO_TESTS_REQUIRED marker, if any.
+
+    The marker is case-sensitive and must be followed by ``:``/``=`` or a
+    parenthesized reason. A bare marker yields an empty reason so the caller
+    can fail closed instead of treating the declaration as valid.
+    """
+    reasons: list[str] = []
+    for marker in _NO_TESTS_REQUIRED.finditer(pass_text or ""):
+        tail = (pass_text or "")[marker.end():]
+        match = _NO_TESTS_REQUIRED_REASON.match(tail)
+        reasons.append(match.group(1).strip() if match else "")
+    return reasons or None
+
+
 def parse_declared_tests(body: str) -> dict:
     """Parse the card's own PASS-declared test commands.
 
     Returns an audit dict with ``commands`` (each a canonical validated
     argv), ``error`` (a stable blocking code) and ``reason``. Supported
-    verifiers are explicit ``vitest run <files>``, ``node --test <files>``
-    and ``python3 <test.py>`` declarations. Mixing them is allowed; every
-    command is validated and later executed separately. No runner is ever
-    inferred from a file extension such as ``.ts`` or ``.mjs``.
+    verifiers are explicit ``vitest run <files>``, ``node --test <files>``,
+    ``python3 <test.py>``, ``python3 -m unittest <module>`` and
+    ``python3 -m pytest [-q|-v] <test files>`` declarations. Mixing them is
+    allowed; every command is validated and later executed separately. No
+    runner is ever inferred from a file extension such as ``.ts`` or
+    ``.mjs``. Balanced
+    Markdown inline code spans in contract prose are separated from shell
+    syntax before the shell-metacharacter check. Ordinary ``.py`` file
+    references and prose mentions of a verifier are explanatory text, not
+    commands; only a span that names a concrete test target becomes argv.
     """
-    pass_text = contract_field(body, "PASS")
+    pass_text = _strip_markdown_code_spans(contract_field(body, "PASS"))
     allowed = allowed_paths(body)
     if not pass_text and not allowed:
         return {"commands": [], "error": None, "reason": ""}
@@ -219,9 +399,49 @@ def parse_declared_tests(body: str) -> dict:
                 "reason": f"{reason}: {found.group(0).strip()}",
             }
 
+    # Bare pytest/vitest are still not verifiers: only the explicit module
+    # entry points ``python3 -m pytest`` and ``vitest run`` are supported
+    # declarations. A prose mention of a runner (for example explaining the
+    # fallback chain "unittest discovery -> pytest -> bare Python") is
+    # explanatory text, not a command: it is rejected only when the mention
+    # actually names a command target (a flag, a declared path or a test-file
+    # path). Without a target, TEST_INTENT below still refuses a
+    # test-requiring card with missing_test_verifier instead of pretending the
+    # prose was a verifier.
+    for found in re.finditer(r"(?i)(?<![\w-])(pytest|vitest)\b", pass_text or ""):
+        head = found.group(1).lower()
+        if head == "pytest" and re.search(
+            r"(?i)python3?\s+-m\s+$", (pass_text or "")[: found.start()]
+        ):
+            continue
+        if head == "vitest" and re.match(r"(?i)\s+run\b", (pass_text or "")[found.end():]):
+            continue
+        target_match = re.match(r"\s+([^\s]+)", (pass_text or "")[found.end():])
+        target = (target_match.group(1) if target_match else "").rstrip(
+            "，。；、,;:：)"
+        )
+        command_like = bool(target) and (
+            target.startswith("-")
+            or target in allowed
+            or _looks_like_test_path(target)
+        )
+        if not command_like:
+            continue
+        if head == "vitest":
+            reason = "vitest must be declared explicitly as `vitest run <test files>`"
+        else:
+            reason = "unsupported test verifier: pytest"
+        return {
+            "commands": [],
+            "error": "unsupported_verifier",
+            "reason": reason,
+        }
+
     matchers = (
         ("vitest", re.compile(r"(?<![A-Za-z0-9_./-])vitest\s+run(?=\s|$|[；;，,。])")),
-        ("node", re.compile(r"(?<![A-Za-z0-9_./-])node(?=\s+--)")),
+        ("node", re.compile(
+            r"(?<![A-Za-z0-9_./-])node(?:(?=\s+--)|(?=\s+/[A-Za-z0-9._/-]*/node\b))"
+        )),
         ("python", re.compile(r"(?<![A-Za-z0-9_./-])python3?(?=\s|$|[；;，,。])")),
     )
     matches = []
@@ -285,6 +505,10 @@ def parse_declared_tests(body: str) -> dict:
                     }
                 elif _is_node_test(token):
                     paths.append(token)
+                elif _is_node_executable(token):
+                    # Absolute executables follow the vitest form: the
+                    # declared command runs the workspace test file.
+                    continue
                 else:
                     return {
                         "commands": [],
@@ -309,48 +533,216 @@ def parse_declared_tests(body: str) -> dict:
             ])
             continue
 
-        paths = []
-        for token in tokens:
-            if token.startswith("-"):
+        # A prose mention of the python entry point (for example explaining
+        # that ``python3 -m unittest`` is supported) is not a declaration.
+        # Only a span that names a python test file or a module after the
+        # ``-m unittest`` selector is parsed as a command; everything else
+        # stays explanatory text and never becomes argv.
+        names_test_file = any(_is_python_test(token) for token in tokens)
+        names_unittest_module = (
+            ("-m" in tokens or "unittest" in tokens)
+            and any(
+                token != "unittest"
+                and _UNUTEST_MODULE_RE.fullmatch(token)
+                and not token.endswith(".py")
+                for token in tokens
+            )
+        )
+        if not (names_test_file or names_unittest_module):
+            # A stray flag or a path that escapes the workspace is still a
+            # real command attempt and must fail closed instead of being
+            # dissolved into prose.
+            for token in tokens:
+                if token.startswith("-") and token != "-m":
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": f"unsupported python argument: {token}",
+                    }
+                if token.startswith("/") or ".." in token.split("/"):
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": f"python test path is not a safe declared test file: {token}",
+                    }
+            continue
+
+        if any(token == "pytest" for token in tokens):
+            # python3 -m pytest [-q|-v] <declared test files>: an explicit
+            # module entry point with a concrete target list. Flags are a
+            # closed allowlist; every target must be a safe python test file.
+            if tokens[:2] != ["-m", "pytest"]:
                 return {
                     "commands": [],
                     "error": "invalid_test_arguments",
-                    "reason": f"unsupported python argument: {token}",
+                    "reason": "pytest entry point requires python3 -m pytest",
                 }
+            pytest_flags: list[str] = []
+            pytest_paths: list[str] = []
+            for token in tokens[2:]:
+                if token.startswith("-"):
+                    if token not in _PYTEST_FLAGS:
+                        return {
+                            "commands": [],
+                            "error": "invalid_test_arguments",
+                            "reason": f"unsupported pytest argument: {token}",
+                        }
+                    pytest_flags.append(token)
+                elif _is_python_test(token):
+                    pytest_paths.append(token)
+                else:
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": (
+                            "pytest test path is not a safe declared test file: "
+                            f"{token}"
+                        ),
+                    }
+            if not pytest_paths:
+                if pytest_flags:
+                    return {
+                        "commands": [],
+                        "error": "missing_test_files",
+                        "reason": (
+                            "python3 -m pytest declaration names no explicit test files"
+                        ),
+                    }
+                # ``python3 -m pytest`` with no flag and no target cannot be
+                # the card's acceptance command: it is a prose mention (for
+                # example a note that this form is not accepted). TEST_INTENT
+                # below still blocks a test-requiring card with
+                # missing_test_verifier when nothing else is declared.
+                continue
+            commands.append([
+                "python3", "-m", "pytest",
+                *dict.fromkeys(pytest_flags),
+                *dict.fromkeys(pytest_paths),
+            ])
+            continue
+
+        paths = []
+        modules: list[str] = []
+        is_unittest_selector = False
+        saw_module_flag = False
+        for token in tokens:
+            if token == "unittest":
+                if is_unittest_selector or not saw_module_flag:
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": "unittest entry point requires python3 -m unittest",
+                    }
+                is_unittest_selector = True
+                continue
+            if token == "-m":
+                if saw_module_flag or is_unittest_selector:
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": "duplicate or misplaced python -m flag",
+                    }
+                saw_module_flag = True
+                continue
+            if token.startswith("-"):
+                # Controlled parameters are recognized only after the
+                # unittest entry point; anything else fails closed.
+                if not is_unittest_selector or token not in _UNITTEST_FLAGS:
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": f"unsupported python argument: {token}",
+                    }
+                continue
             if _is_python_test(token):
                 paths.append(token)
+            elif (
+                _UNUTEST_MODULE_RE.fullmatch(token)
+                and not token.endswith(".py")
+                and _resolve_unittest_module(token, allowed) is not None
+            ):
+                # Only a token that resolves to an explicitly allowed test
+                # module is a unittest target. PASS prose after a test path
+                # (for example "exit 0; validate ...") must terminate argv,
+                # not become a spurious module name.
+                modules.append(token)
+            elif paths or modules:
+                # After a concrete target, a non-flag token that is neither a
+                # test file nor a module is the tail of the surrounding prose
+                # (for example "exit=0"); it ends the declaration instead of
+                # becoming argv. Shell syntax glued to a token still fails
+                # closed here.
+                if re.search(r"[;`$&|<>\\\"']", token):
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": f"python test argument is not shell-safe: {token}",
+                    }
+                break
             else:
                 return {
                     "commands": [],
                     "error": "invalid_test_arguments",
                     "reason": f"python test path is not a safe declared test file: {token}",
                 }
-        if not paths:
+        if not paths and not modules:
             return {
                 "commands": [],
                 "error": "missing_test_files",
                 "reason": "python3 declaration names no explicit test files",
             }
-        commands.append(["python3", *dict.fromkeys(paths)])
+        if saw_module_flag and not is_unittest_selector:
+            return {
+                "commands": [],
+                "error": "invalid_test_arguments",
+                "reason": "only python3 -m unittest <module> module entry is supported",
+            }
+        if modules and not is_unittest_selector:
+            return {
+                "commands": [],
+                "error": "invalid_test_arguments",
+                "reason": "python module names require the -m unittest entry point",
+            }
+        if is_unittest_selector:
+            # python3 -m unittest <module>: only the unittest entry point is
+            # accepted, and every module name must resolve uniquely to one
+            # declared python test file. Arbitrary -m modules, unknown flags
+            # and mixed declaration shapes fail closed.
+            allowed = [p for p in allowed if _is_python_test(p)]
+            for module in modules:
+                resolved = _resolve_unittest_module(module, allowed)
+                if resolved is None:
+                    return {
+                        "commands": [],
+                        "error": "invalid_test_arguments",
+                        "reason": (
+                            f"python -m unittest module does not uniquely map "
+                            f"to a declared python test file: {module}"
+                        )
+                    }
+                paths.append(resolved)
+            commands.append(["python3", "-m", "unittest", *dict.fromkeys(paths)])
+        else:
+            commands.append(["python3", *dict.fromkeys(paths)])
 
     if not commands:
         # Legacy declarations that name only a bare python test file (no
-        # explicit runner word) keep their existing meaning. Node/Vitest
-        # files are never inferred from extensions.
+        # explicit runner word) keep their existing meaning. Ordinary ``.py``
+        # file references (source files, file lists, Markdown-wrapped paths)
+        # are not test declarations, and Node/Vitest files are never inferred
+        # from extensions.
         py_tokens = [
-            m.group(1)
-            for m in re.finditer(
-                r"(?<![A-Za-z0-9._/\\-])([A-Za-z0-9._/\\-]+\.py)(?![A-Za-z0-9._/\\-])",
-                pass_text or "",
+            token
+            for token in (
+                m.group(1)
+                for m in re.finditer(
+                    r"(?<![A-Za-z0-9._/\\-])([A-Za-z0-9._/\\-]+\.py)(?![A-Za-z0-9._/\\-])",
+                    pass_text or "",
+                )
             )
+            if _is_python_test(token)
         ]
         if py_tokens:
-            if not all(_is_python_test(token) for token in py_tokens):
-                return {
-                    "commands": [],
-                    "error": "invalid_test_arguments",
-                    "reason": "declared python test path is unsafe or not a test file",
-                }
             resolved: list[str] = []
             for token in py_tokens:
                 if "/" in token:
@@ -370,6 +762,25 @@ def parse_declared_tests(body: str) -> dict:
             commands.append(["python3", *dict.fromkeys(resolved)])
 
     if not commands:
+        reasons = _no_tests_required_reasons(pass_text or "")
+        if reasons is not None:
+            if not all(reasons):
+                return {
+                    "commands": [],
+                    "error": "invalid_no_tests_required",
+                    "reason": "NO_TESTS_REQUIRED requires a non-empty reason",
+                }
+            if not allowed or not all(_documentation_path(p) for p in allowed):
+                return {
+                    "commands": [],
+                    "error": "invalid_no_tests_required",
+                    "reason": (
+                        "NO_TESTS_REQUIRED is limited to a non-empty "
+                        "documentation-only allowed_paths domain; source, "
+                        "script and test paths still require a verifier"
+                    ),
+                }
+            return {"commands": [], "error": None, "reason": ""}
         has_test_paths = any(_looks_like_test_path(p) for p in allowed)
         if has_test_paths or _TEST_INTENT.search(pass_text or ""):
             return {
@@ -440,41 +851,49 @@ def _node_tally(pattern, text: str) -> tuple[bool, Optional[int]]:
 
 def _observed_vitest_pass(text: str) -> bool:
     clean = _ANSI_ESCAPE.sub("", text or "")
-    summaries = [
-        line for line in clean.splitlines()
-        if re.match(r"^\s*Tests\s+", line)
-    ]
-    if not summaries:
-        return False
-    for line in summaries:
-        body = re.sub(r"^\s*Tests\s+", "", line).strip()
-        if re.search(r"\bno tests\b", body, re.I):
+
+    def summary(label: str) -> tuple[bool, Optional[int], Optional[dict]]:
+        rows = [
+            re.sub(r"^\s*" + label + r"\s+", "", line).strip()
+            for line in clean.splitlines()
+            if re.match(r"^\s*" + label + r"\s+", line)
+        ]
+        if not rows:
+            return False, None, None
+        parsed = set()
+        for body in rows:
+            if re.search(r"\bno tests\b", body, re.I):
+                parsed.add((0, ()))
+                continue
+            total_match = re.search(r"\((\d+)\)\s*$", body)
+            if not total_match:
+                return True, None, None
+            total = int(total_match.group(1))
+            counts: dict[str, int] = {}
+            for match in re.finditer(
+                r"(\d+)\s+(passed|failed|skipped|todo|disabled|pending|skipped)\b",
+                body[: total_match.start()],
+                re.I,
+            ):
+                key = match.group(2).lower()
+                counts[key] = counts.get(key, 0) + int(match.group(1))
+            if not counts or sum(counts.values()) != total:
+                return True, None, None
+            parsed.add((total, tuple(sorted(counts.items()))))
+        if len(parsed) != 1:
+            return True, None, None
+        total, counts = parsed.pop()
+        return True, total, dict(counts)
+
+    for label in ("Test Files", "Tests"):
+        present, total, counts = summary(label)
+        if not present or total is None or total < 1 or counts is None:
             return False
-        total_match = re.search(r"\((\d+)\)\s*$", body)
-        if not total_match:
+        if any(value for status, value in counts.items() if status != "passed"):
             return False
-        total = int(total_match.group(1))
-        counts: dict[str, int] = {}
-        for match in re.finditer(
-            r"(\d+)\s+(passed|failed|skipped|todo|disabled|pending)\b",
-            body,
-            re.I,
-        ):
-            key = match.group(2).lower()
-            counts[key] = counts.get(key, 0) + int(match.group(1))
-        if (
-            total < 1
-            or counts.get("passed", 0) != total
-            or counts.get("failed", 0) != 0
-            or counts.get("skipped", 0) != 0
-            or counts.get("todo", 0) != 0
-            or counts.get("disabled", 0) != 0
-            or counts.get("pending", 0) != 0
-            or sum(counts.values()) != total
-        ):
+        if counts.get("passed", 0) != total:
             return False
     return True
-
 
 def observed_passing_run(argv: Sequence[str], output: str) -> bool:
     """True only when the runner itself reports executed, passing tests."""
@@ -592,6 +1011,14 @@ def _python_invocations(python: str, path: str) -> list[list[str]]:
 def _aggregate_python(
     python: str, paths: Sequence[str], *, cwd: Path, env: dict, timeout: int
 ) -> tuple[bool, str, str]:
+    # python3 -m unittest <module files>: the parser already resolved every
+    # module name to a declared python test file, so execute exactly the
+    # declared command and never rebuild a different runner shape.
+    if len(paths) >= 2 and paths[0] == "-m" and paths[1] == "unittest":
+        return _run_once(
+            [python, "-m", "unittest", *paths[2:]],
+            cwd=cwd, env=env, timeout=timeout,
+        )
     outputs: list[str] = []
     for path in paths:
         last_out = ""
@@ -672,7 +1099,9 @@ def deployment_source_root(
     for test_argv in commands:
         if test_argv[0] == "python3":
             test_paths.extend(p for p in test_argv[1:] if p.endswith(".py"))
-        elif test_argv[0] in ("node", "vitest"):
+        elif test_argv[0] == "vitest":
+            test_paths.extend(p for p in test_argv[2:] if not p.startswith("--"))
+        elif test_argv[0] == "node":
             test_paths.extend(p for p in test_argv[1:] if not p.startswith("--"))
     if not test_paths:
         return None
@@ -732,7 +1161,13 @@ def _runtime_test_paths(argv: Sequence[str]) -> list[str]:
     if argv[0] == "node":
         return [item for item in argv[1:] if not item.startswith("-")]
     if argv[0] == "python3":
-        return [item for item in argv[1:] if not item.startswith("-")]
+        rest = list(argv[1:])
+        # Module-mode argv (python3 -m unittest|pytest <resolved test files>):
+        # the parser already mapped every module to a declared file path, so
+        # only the resolved paths are validated here.
+        if len(rest) >= 2 and rest[0] == "-m" and rest[1] in ("unittest", "pytest"):
+            return [item for item in rest[2:] if not item.startswith("-")]
+        return [item for item in rest if not item.startswith("-")]
     return []
 
 
@@ -802,6 +1237,17 @@ def run_declared_tests(
     env["HOME"] = scratch
     try:
         if python:
+            # Module-mode argv (python3 -m unittest|pytest <files>) is
+            # authoritative: execute it verbatim, never rewrite it into file
+            # shape candidate invocations.
+            if (
+                len(runtime) >= 3
+                and runtime[1] == "-m"
+                and runtime[2] in ("unittest", "pytest")
+            ):
+                return _run_once(
+                    runtime, cwd=root, env=env, timeout=timeout_seconds
+                )
             return _aggregate_python(
                 runtime[0], list(runtime[1:]),
                 cwd=root, env=env, timeout=timeout_seconds,
