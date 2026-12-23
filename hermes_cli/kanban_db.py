@@ -21,6 +21,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import subprocess
 import sys
 import logging
@@ -1251,6 +1252,7 @@ def create_task(
                         "parents": list(parents),
                         "creator_task_id": creator_task_id,
                         "tenant": tenant,
+                        "body_sha256": _sha256_text(body or ""),
                         "workspace_kind": workspace_kind,
                         "workspace_path": workspace_path,
                         "branch_name": branch_name,
@@ -3010,6 +3012,10 @@ def edit_task(
         status = _task_status(conn, task_id)
         if status is None or (result is not None and status != "done"):
             return False
+        previous_body = None
+        if body is not None:
+            row = conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            previous_body = _lossy_text(row["body"]) if row is not None else None
         assignments = []
         params = []
         for field, value in (("title", title), ("body", body), ("priority", priority)):
@@ -3031,7 +3037,11 @@ def edit_task(
         if result is None:
             non_priority_fields = [field for field in changed_fields if field != "priority"]
             if non_priority_fields:
-                _append_event(conn, task_id, "edited", {"fields": non_priority_fields})
+                payload: dict[str, Any] = {"fields": non_priority_fields}
+                if body is not None:
+                    payload["body_sha256_before"] = _sha256_text(previous_body or "")
+                    payload["body_sha256_after"] = _sha256_text(body)
+                _append_event(conn, task_id, "edited", payload)
         else:
             handoff_summary = summary if summary is not None else result
             changed_fields.append("summary")
@@ -3059,15 +3069,15 @@ def edit_task(
                         "UPDATE task_runs SET metadata = ? WHERE id = ?",
                         (json.dumps(metadata, ensure_ascii=False), run_id),
                     )
-            _append_event(
-                conn, task_id, "edited",
-                {
-                    "fields": ["result", "summary"] + (["metadata"] if metadata is not None else []),
-                    "result_len": len(result) if result else 0,
-                    "summary": _first_line(handoff_summary, 400) or None,
-                },
-                run_id=run_id,
-            )
+            payload = {
+                "fields": [field for field in changed_fields if field != "priority"],
+                "result_len": len(result) if result else 0,
+                "summary": _first_line(handoff_summary, 400) or None,
+            }
+            if body is not None:
+                payload["body_sha256_before"] = _sha256_text(previous_body or "")
+                payload["body_sha256_after"] = _sha256_text(body)
+            _append_event(conn, task_id, "edited", payload, run_id=run_id)
     notify_task_updated(conn, task_id, changed_fields, board=board)
     return True
 
@@ -3093,10 +3103,16 @@ _CONTRACT_REQUIRED_FIELDS = ("task_key", "GOAL", "PASS", "allowed_paths")
 # guessing that an amendment is still meaningful.
 _CONTRACT_AMENDABLE_STATUSES = frozenset({"triage", "todo", "scheduled", "ready", "blocked"})
 _CONTRACT_AMEND_EVENT = "contract_amended"
-# v2 payload: chain-anchored, caller-context separated from the claimed actor.
-_CONTRACT_AMEND_SCHEMA_VERSION = 2
+# v3 payload: the v2 snapshots plus prev-event links, an event hash and the
+# external chain-tip anchor. v2 events cannot be extended: they carry no
+# prev-event identity, so a deleted/reordered event would be indistinguishable
+# from a shorter chain.
+_CONTRACT_AMEND_SCHEMA_VERSION = 3
 _CONTRACT_AMEND_ACK_SCHEMA = "AROVA-NATIVE-DIRECT-INTAKE-ACK-V1"
-_CONTRACT_ACK_ROOT_ENV = "AROVA_DIRECT_INTAKE_ACK_ROOT"
+_CONTRACT_CHAIN_TIP_SCHEMA = "AROVA-CONTRACT-AMEND-CHAIN-TIP-V1"
+_CONTRACT_CHAIN_DOMAIN = "AROVA-CONTRACT-AMEND-CHAIN-V1"
+_CONTRACT_ACK_ROOT_PARTS = ("arova-native-direct-intake", "acks")
+_MAX_ACK_BYTES = 1024 * 1024
 _PASS_MIN_CHARS = 8
 _PASS_MAX_CHARS = 4000
 _MAX_AUTHORIZATION_REF_CHARS = 512
@@ -3277,50 +3293,147 @@ def _body_intake_contract_hash(body: Optional[str]) -> str:
     return value
 
 
-def _contract_ack_root(ack_root: Optional[str] = None) -> Path:
-    """Trusted AROVA direct-intake ACK root (never caller-content authority)."""
-    if ack_root:
-        return Path(ack_root).expanduser()
-    override = os.environ.get(_CONTRACT_ACK_ROOT_ENV, "").strip()
-    if override:
-        return Path(override).expanduser()
-    return kanban_home() / "arova-native-direct-intake" / "acks"
+def _main_db_path(conn: sqlite3.Connection) -> Path:
+    """The actual file behind *conn*'s main database, resolved."""
+    from hermes_cli.kanban_db_connect import _main_db_file
+
+    raw = _main_db_file(conn)
+    if not raw:
+        raise ContractAmendError(
+            "cannot resolve the Kanban database file behind this connection; "
+            "contract amendment is refused"
+        )
+    # Deliberately not resolved: lstat-based trust checks must still see a
+    # symlinked database instead of being handed its target.
+    return Path(raw).expanduser()
+
+
+def _contract_ack_root(conn: sqlite3.Connection) -> Path:
+    """The one trusted ACK root, derived from the board home and the live DB.
+
+    There is deliberately no CLI/API parameter and no environment override: an
+    ACK root the caller can redirect is not a trust root. The database behind
+    *conn* must live under :func:`kanban_home`, so pinning ``HERMES_KANBAN_DB``
+    at a real board while pointing ``HERMES_KANBAN_HOME`` at a scratch tree is
+    refused instead of silently trusting the scratch ACKs.
+    """
+    home = kanban_home().expanduser().resolve()
+    db_path = _main_db_path(conn).resolve()
+    try:
+        db_path.relative_to(home)
+    except ValueError as exc:
+        raise ContractAmendError(
+            f"Kanban database {db_path} is outside the Kanban home {home}; "
+            "the ACK trust root cannot be established"
+        ) from exc
+    return home.joinpath(*_CONTRACT_ACK_ROOT_PARTS)
+
+
+def _assert_trusted_path(path: Path, *, label: str, directory: bool) -> os.stat_result:
+    """Require a real (non-symlink) path owned by this uid and not group/other writable.
+
+    This is the OS half of the amendment boundary: the ACK root and the SQLite
+    file must not be replaceable by a different user. It cannot distinguish two
+    processes of the same uid — that residual is documented, not papered over.
+    """
+    try:
+        st = path.lstat()
+    except OSError as exc:
+        raise ContractAmendError(f"{label} {path} is unavailable: {exc}") from exc
+    if stat.S_ISLNK(st.st_mode):
+        raise ContractAmendError(f"{label} {path} is a symlink; refusing to trust it")
+    if directory and not stat.S_ISDIR(st.st_mode):
+        raise ContractAmendError(f"{label} {path} is not a directory")
+    if not directory and not stat.S_ISREG(st.st_mode):
+        raise ContractAmendError(f"{label} {path} is not a regular file")
+    if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+        raise ContractAmendError(
+            f"{label} {path} is owned by uid {st.st_uid}, not the current uid "
+            f"{os.geteuid()}; the OS permission boundary is not trusted"
+        )
+    if st.st_mode & 0o022:
+        raise ContractAmendError(
+            f"{label} {path} is writable by group/other "
+            f"(mode {stat.S_IMODE(st.st_mode):04o}); the OS permission boundary is not trusted"
+        )
+    return st
+
+
+def _read_private_json(path: Path, *, label: str) -> dict[str, Any]:
+    """Read one trusted JSON file through an ``O_NOFOLLOW`` fd, verifying it first."""
+    flags = os.O_RDONLY
+    if hasattr(os, "O_NOFOLLOW"):
+        flags |= os.O_NOFOLLOW
+    try:
+        fd = os.open(path, flags)
+    except OSError as exc:
+        raise ContractAmendError(f"{label} is unreadable for {path.name}: {exc}") from exc
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ContractAmendError(f"{label} {path} is not a regular file")
+        if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
+            raise ContractAmendError(f"{label} {path} is not owned by the current user")
+        if st.st_mode & 0o022:
+            raise ContractAmendError(
+                f"{label} {path} is writable by group/other "
+                f"(mode {stat.S_IMODE(st.st_mode):04o})"
+            )
+        if st.st_size > _MAX_ACK_BYTES:
+            raise ContractAmendError(f"{label} {path} exceeds {_MAX_ACK_BYTES} bytes")
+        with os.fdopen(os.dup(fd), "rb") as handle:
+            raw = handle.read(_MAX_ACK_BYTES + 1)
+    finally:
+        os.close(fd)
+    if len(raw) > _MAX_ACK_BYTES:
+        raise ContractAmendError(f"{label} {path} exceeds {_MAX_ACK_BYTES} bytes")
+    try:
+        value = json.loads(raw.decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ContractAmendError(f"{label} is unreadable for {path.name}: {exc}") from exc
+    if not isinstance(value, dict):
+        raise ContractAmendError(f"{label} for {path.name} is not a JSON object")
+    return value
+
+
+def _read_trusted_ack(path: Path) -> dict[str, Any]:
+    return _read_private_json(path, label="trusted ACK")
 
 
 def _verify_contract_ack(
-    task_id: str,
+    conn: sqlite3.Connection,
+    task_row: sqlite3.Row,
     body: str,
     fields: Mapping[str, str],
     authorization: str,
-    *,
-    ack_root: Optional[str] = None,
-) -> dict[str, str]:
-    """Bind body identity, dual hashes and authorization_ref to the trusted ACK.
+) -> dict[str, Any]:
+    """Bind the whole security-relevant body to the trusted intake ACK.
 
-    The ACK is the intake-produced file for the card's ``order_id``. It must
-    match the task identity, normalized body fingerprint, ACK canonical hash
-    and ``authorization_ref``; a missing/legacy/mismatched ACK is refused before
-    any write.
+    Identity (order/task/task_key/write_key), both contract hashes, the
+    authorization reference, the execution binding (workspace/base_sha) and
+    provenance (source/origin/source_actor) must agree with the ACK for this
+    card's ``order_id``. A missing, legacy, redirected or mismatched ACK is
+    refused before any write.
     """
+    task_id = _lossy_text(task_row["id"])
     order_id = _body_field_value(body, "order_id")
     if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,191}", order_id):
         raise ContractAmendError("body order_id is not a safe ACK file identifier")
     write_key = _body_field_value(body, "write_key")
     intake_hash = _body_intake_contract_hash(body)
     body_fingerprint = _body_contract_hash(body)
-    ack_path = _contract_ack_root(ack_root) / f"{order_id}.json"
-    if ack_path.is_symlink() or not ack_path.is_file():
-        raise ContractAmendError(
-            f"trusted ACK not found for {order_id}: {ack_path}"
-        )
+    ack_root = _contract_ack_root(conn)
     try:
-        ack = json.loads(ack_path.read_text(encoding="utf-8"))
-    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        _assert_trusted_path(ack_root.parent, label="ACK root parent", directory=True)
+        _assert_trusted_path(ack_root, label="ACK root", directory=True)
+    except ContractAmendError as exc:
         raise ContractAmendError(
-            f"trusted ACK is unreadable for {order_id}: {exc}"
+            f"trusted ACK not found for {order_id}: {ack_root} ({exc})"
         ) from exc
-    if not isinstance(ack, dict):
-        raise ContractAmendError(f"trusted ACK for {order_id} is not a JSON object")
+    ack_path = ack_root / f"{order_id}.json"
+    if ack_path.is_symlink() or not ack_path.is_file():
+        raise ContractAmendError(f"trusted ACK not found for {order_id}: {ack_path}")
+    ack = _read_trusted_ack(ack_path)
     ack_schema = _js_trim(ack.get("schema"))
     if ack_schema != _CONTRACT_AMEND_ACK_SCHEMA:
         raise ContractAmendError(
@@ -3356,11 +3469,160 @@ def _verify_contract_ack(
         raise ContractAmendError(
             "authorization_ref does not match the trusted ACK authorization_ref"
         )
+
+    # Execution binding: workspace/base_sha decide where the worker runs and
+    # what baseline it trusts, and neither is covered by the contract
+    # fingerprint. The ACK carries both; the body and the task row must agree.
+    ack_workspace = _js_trim(ack.get("workspace"))
+    if not ack_workspace:
+        raise ContractAmendError("trusted ACK has no workspace binding; amendment refused")
+    body_workspace = _body_field_value(body, "workspace", required=False)
+    if body_workspace != ack_workspace:
+        raise ContractAmendError(
+            "body workspace does not match the trusted ACK workspace; amendment refused"
+        )
+    task_workspace = _js_trim(task_row["workspace_path"]) if "workspace_path" in task_row.keys() else ""
+    if task_workspace and (
+        Path(task_workspace).expanduser().resolve() != Path(ack_workspace).expanduser().resolve()
+    ):
+        raise ContractAmendError(
+            "task workspace does not match the trusted ACK workspace; amendment refused"
+        )
+    ack_base = _js_trim(ack.get("base_sha"))
+    body_base = _body_field_value(body, "base_sha", required=False)
+    if ack_base or body_base:
+        if not ack_base or not body_base:
+            raise ContractAmendError(
+                "body/base_sha binding is incomplete between the body and the trusted ACK"
+            )
+        if ack_base != body_base:
+            raise ContractAmendError(
+                "body base_sha does not match the trusted ACK base_sha; amendment refused"
+            )
+
+    normalized = normalize_contract(fields)
+    for field in ("billing_policy", "data_scope"):
+        ack_value = _js_trim(ack.get(field))
+        if not ack_value:
+            raise ContractAmendError(f"trusted ACK has no {field} binding; amendment refused")
+        if ack_value != normalized[field]:
+            raise ContractAmendError(
+                f"body {field} does not match the trusted ACK {field}; amendment refused"
+            )
+    for field in ("outcome_ref", "gap_key"):
+        if _js_trim(ack.get(field)) != _js_trim(fields.get(field)):
+            raise ContractAmendError(
+                f"body {field} does not match the trusted ACK {field}; amendment refused"
+            )
+    for field, body_reader in (
+        ("source", lambda: _body_field_value(body, "source", required=False)),
+        ("origin", lambda: _body_field_value(body, "origin", required=False)),
+        ("actor", lambda: _body_field_value(body, "source_actor", required=False)),
+    ):
+        ack_value = _js_trim(ack.get(field))
+        body_value = body_reader()
+        if body_value != ack_value:
+            raise ContractAmendError(
+                f"body {field} does not match the trusted ACK {field}; amendment refused"
+            )
+    ack_reuse = _js_trim(ack.get("execution_reuse_contract"))
+    body_reuse = _body_field_value(body, "execution_reuse_contract", required=False)
+    if body_reuse != ack_reuse:
+        raise ContractAmendError(
+            "body execution_reuse_contract does not match the trusted ACK; amendment refused"
+        )
+
     return {
         "order_id": order_id,
+        "ack_path": ack_path,
         "ack_contract_hash": intake_hash,
-        "anchor_contract_hash": body_fingerprint,
+        "anchor_contract_hash": ack_fingerprint,
+        "authorization_ref": ack_authorization,
+        "workspace": ack_workspace,
+        "base_sha": ack_base,
+        "outcome_ref": _js_trim(ack.get("outcome_ref")),
     }
+
+
+_CONTRACT_BODY_PROTECTED_KEYS = frozenset({
+    "order_id", "task_key", "task_id/work_key", "write_key",
+    "contract_hash", "intake_contract_hash", "workspace", "base_sha",
+    "source", "origin", "source_actor", "execution_reuse_contract",
+})
+_CONTRACT_BODY_KNOWN_KEYS = frozenset(_CONTRACT_TEXT_FIELDS) | _CONTRACT_BODY_PROTECTED_KEYS
+_TERMINAL_PROTOCOL_TEXT = "finish ONLY by calling native MCP kanban_complete/kanban_block."
+
+
+def _line_key(content: str) -> str:
+    """The field name before the first ``=``/``:``, or '' when the line has none."""
+    positions = [index for index in (content.find("="), content.find(":")) if index > 0]
+    return content[:min(positions)] if positions else ""
+
+
+def _validate_contract_body_structure(body: str, outcome_ref: str) -> None:
+    """Refuse every line the amendment kernel cannot attribute to the ACK.
+
+    The contract fingerprint covers only AROVA's contract fields. The rest of
+    the body is checked explicitly instead of being carried along: identity,
+    execution and provenance lines are bound to the ACK by
+    :func:`_verify_contract_ack`, hash anchors are checked separately, and an
+    unknown line (or a case-variant shadow of a protected key) is refused
+    because it has no creation anchor.
+    """
+    seen: dict[str, int] = {}
+    terminal_protocol = 0
+    outcome_context = 0
+    known_casefold = {key.casefold() for key in _CONTRACT_BODY_KNOWN_KEYS}
+    for raw in body.split("\n"):
+        content = _body_content(raw)[0]
+        if not content.strip(_JS_WHITESPACE):
+            continue
+        key = _line_key(content)
+        if not key:
+            raise ContractAmendError(f"body has an unattributable line: {content[:120]!r}")
+        if key in _CONTRACT_BODY_KNOWN_KEYS:
+            seen[key] = seen.get(key, 0) + 1
+            if seen[key] > 1:
+                raise ContractAmendError(f"body repeats {key!r}; amendment refused")
+            continue
+        if key.casefold() in known_casefold:
+            raise ContractAmendError(
+                f"body line {key!r} shadows a protected field with a different case; "
+                "amendment refused"
+            )
+        value = _js_trim(content[len(key) + 1:])
+        if key == "OUTCOME_CONTEXT":
+            outcome_context += 1
+            if outcome_context > 8 or len(value) > 8192:
+                raise ContractAmendError("OUTCOME_CONTEXT is over the 8-line/8192-byte bound")
+            try:
+                context = json.loads(value)
+            except json.JSONDecodeError as exc:
+                raise ContractAmendError(f"OUTCOME_CONTEXT line is not JSON: {exc}") from exc
+            if not isinstance(context, dict):
+                raise ContractAmendError("OUTCOME_CONTEXT line is not a JSON object")
+            node_id = _js_trim(context.get("node_id"))
+            if not node_id or not outcome_ref or node_id != outcome_ref:
+                raise ContractAmendError(
+                    "OUTCOME_CONTEXT node_id does not match the trusted ACK outcome_ref"
+                )
+            continue
+        if key == "TERMINAL PROTOCOL":
+            terminal_protocol += 1
+            if terminal_protocol > 1:
+                raise ContractAmendError("body repeats 'TERMINAL PROTOCOL'; amendment refused")
+            if value != _TERMINAL_PROTOCOL_TEXT:
+                raise ContractAmendError(
+                    "TERMINAL PROTOCOL line is not the canonical native-MCP completion text"
+                )
+            continue
+        raise ContractAmendError(
+            f"body has an unrecognized {key!r} line; amendment refused (no creation anchor for it)"
+        )
+    if seen.get("task_key") and seen.get("task_id/work_key"):
+        raise ContractAmendError(
+            "body has both task_key and task_id/work_key; the identity is ambiguous"
+        )
 
 
 def _contract_snapshot_hash(snapshot: Mapping[str, Any]) -> str:
@@ -3376,23 +3638,107 @@ def _event_payload(row: sqlite3.Row) -> Optional[dict]:
     return _json_or(_lossy_text(row["payload"]))
 
 
+def _canonical_json(value: Any) -> str:
+    """Key-sorted compact JSON: stable across writers and JSON round-trips."""
+    return json.dumps(value, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+
+
+def _chain_genesis_hash(task_id: str, binding: Mapping[str, Any]) -> str:
+    """Hash of the immutable chain origin (task/order/ACK anchors + authorization)."""
+    return hashlib.sha256(_canonical_json({
+        "domain": _CONTRACT_CHAIN_DOMAIN,
+        "task_id": task_id,
+        "order_id": binding["order_id"],
+        "ack_contract_hash": binding["ack_contract_hash"],
+        "anchor_contract_hash": binding["anchor_contract_hash"],
+        "authorization_ref": binding["authorization_ref"],
+    }).encode("utf-8")).hexdigest()
+
+
+def _event_hash(payload: Mapping[str, Any]) -> str:
+    unsigned = {key: value for key, value in payload.items() if key != "event_hash"}
+    return hashlib.sha256(_canonical_json(unsigned).encode("utf-8")).hexdigest()
+
+
+def _chain_tip_path(ack_root: Path, order_id: str) -> Path:
+    return ack_root / f"{order_id}.chain-tip.json"
+
+
+def _read_chain_tip(ack_root: Path, order_id: str) -> Optional[dict[str, Any]]:
+    """The external tip anchor for one order, or None when no amendment happened yet.
+
+    It lives outside SQLite on purpose: a writer who can rewrite the whole event
+    chain in the database still cannot make it match this anchor. A same-uid
+    writer who can also rewrite this file is outside the app boundary.
+    """
+    path = _chain_tip_path(ack_root, order_id)
+    if path.is_symlink():
+        raise ContractAmendError(f"contract chain tip {path} is a symlink; refusing")
+    if not path.exists():
+        return None
+    tip = _read_private_json(path, label="contract chain tip")
+    if _js_trim(tip.get("schema")) != _CONTRACT_CHAIN_TIP_SCHEMA:
+        raise ContractAmendError("contract chain tip has an unknown schema")
+    if _js_trim(tip.get("order_id")) != order_id:
+        raise ContractAmendError("contract chain tip belongs to another order")
+    return tip
+
+
+def _write_chain_tip(ack_root: Path, order_id: str, tip: Mapping[str, Any]) -> Path:
+    """Atomically replace one chain-tip anchor with mode 0600."""
+    path = _chain_tip_path(ack_root, order_id)
+    if path.is_symlink():
+        raise ContractAmendError(f"contract chain tip {path} is a symlink; refusing")
+    tmp = ack_root / f".{order_id}.{os.getpid()}.{secrets.token_hex(6)}.tmp"
+    fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+    committed = False
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            fd = -1
+            json.dump(dict(tip), handle, ensure_ascii=False, sort_keys=True)
+            handle.write("\n")
+            handle.flush()
+            os.fsync(handle.fileno())
+        committed = True
+    finally:
+        if fd >= 0:
+            os.close(fd)
+        if not committed:
+            with contextlib.suppress(FileNotFoundError):
+                tmp.unlink()
+    os.replace(tmp, path)
+    return path
+
+
 def _contract_amend_caller_context() -> dict[str, Any]:
-    """Non-forgeable-by-argument call context recorded next to the authorization.
+    """Runtime call context recorded next to the authorization.
 
     ``--actor`` is caller-supplied text and never proves anything; these markers
-    come from the process/context the call actually runs in.
+    come from the process/context the call actually runs in. They are one layer
+    only: a same-uid process can clear them, which is why the DB-backed
+    execution-history gate and the OS permission checks below exist.
     """
     from agent.delegation_context import (
+        DELEGATED_CHILD_ENV_MARKER,
         is_delegated_child_process_context,
         owned_kanban_task,
     )
 
     owned_task = owned_kanban_task()
+    kanban_task_env = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    kanban_run_env = (os.environ.get("HERMES_KANBAN_RUN_ID") or "").strip()
+    session_source = (os.environ.get("HERMES_SESSION_SOURCE") or "").strip()
+    delegated_marker = (os.environ.get(DELEGATED_CHILD_ENV_MARKER) or "").strip()
     return {
-        "dispatcher_owned_worker": bool(owned_task),
-        "delegated_child": bool(is_delegated_child_process_context()),
-        "owned_kanban_task": owned_task or None,
+        "dispatcher_owned_worker": bool(owned_task or kanban_task_env or kanban_run_env),
+        "delegated_child": bool(is_delegated_child_process_context() or delegated_marker),
+        "owned_kanban_task": owned_task or kanban_task_env or None,
+        "kanban_task_env": kanban_task_env or None,
+        "kanban_run_env": kanban_run_env or None,
+        "kanban_session_source": session_source or None,
+        "delegated_child_marker": delegated_marker or None,
         "os_uid": os.getuid() if hasattr(os, "getuid") else None,
+        "pid": os.getpid(),
     }
 
 
@@ -3406,16 +3752,82 @@ def _trusted_caller_profile() -> str:
         return "unknown"
 
 
-def _assert_contract_amend_authorized(task_id: str) -> dict[str, Any]:
-    """Fail closed for dispatcher workers and delegated children.
+def _process_ancestry_pids() -> list[int]:
+    """This process and its ancestors, nearest first (best effort, bounded)."""
+    pids = [os.getpid()]
+    try:
+        import psutil
 
-    A worker owns a board task for the duration of its Run; it may never
-    re-contract a card (its own or another) from that context. The Owner-side
-    CLI runs outside the dispatcher's task context. This is the library-level
-    gate the CLI fast-fail is not.
+        pids.extend(parent.pid for parent in psutil.Process().parents())
+    except Exception:
+        parent = os.getppid()
+        if parent:
+            pids.append(parent)
+    return pids[:64]
+
+
+def _assert_no_live_worker_ancestry(conn: sqlite3.Connection) -> None:
+    """Refuse when this process (or an ancestor) is a live dispatcher worker.
+
+    The dispatcher records the worker PID on its open run, so this check does
+    not depend on environment markers a same-uid process could clear. A
+    double-forked descendant is not covered; the OS user boundary is.
+    """
+    pids = _process_ancestry_pids()
+    placeholders = ",".join("?" for _ in pids)
+    row = conn.execute(
+        f"SELECT task_id FROM task_runs WHERE ended_at IS NULL "
+        f"AND worker_pid IN ({placeholders}) LIMIT 1",
+        pids,
+    ).fetchone()
+    if row is not None:
+        raise ContractAmendError(
+            f"process is inside the live worker for {row['task_id']}; "
+            "a worker cannot amend contracts (Owner-side authorization required)"
+        )
+
+
+def _task_has_execution_history(
+    conn: sqlite3.Connection, task_id: str, task_row: sqlite3.Row,
+) -> str:
+    """Why *task_id* must never be re-contracted again, or ''.
+
+    This is the DB-backed half of worker isolation: a worker that clears its
+    environment markers is still refused on a card it (or anyone) ever ran,
+    completed or reopened. A never-run card has no such history.
+    """
+    if task_row["completed_at"] is not None:
+        return "completed_at is set"
+    if conn.execute("SELECT 1 FROM task_runs WHERE task_id = ? LIMIT 1", (task_id,)).fetchone():
+        return "task has run history"
+    for row in conn.execute(
+        "SELECT kind, payload FROM task_events WHERE task_id = ?", (task_id,),
+    ):
+        if _lossy_text(row["kind"]) not in (
+            "status", "descendant_invalidated", "completed", "archived",
+        ):
+            continue
+        payload = _event_payload(row)
+        if not isinstance(payload, dict):
+            continue
+        statuses = {
+            payload.get(key)
+            for key in ("status", "previous_status", "prior_status", "requested_status", "resume_status")
+        }
+        if statuses & {"done", "archived"}:
+            return "task has terminal-status history"
+    return ""
+
+
+def _assert_contract_amend_caller_authorized() -> dict[str, Any]:
+    """Refuse dispatcher workers and delegated children from the runtime markers.
+
+    This is the first, cheap layer. It is not the only boundary: a same-uid
+    process can clear these markers, so :func:`_assert_no_execution_history`
+    and the OS permission checks exist too.
     """
     context = _contract_amend_caller_context()
-    if context["owned_kanban_task"]:
+    if context["dispatcher_owned_worker"]:
         raise ContractAmendError(
             f"process is the dispatcher-owned worker for {context['owned_kanban_task']}; "
             "a worker cannot amend contracts (Owner-side authorization required)"
@@ -3424,7 +3836,42 @@ def _assert_contract_amend_authorized(task_id: str) -> dict[str, Any]:
         raise ContractAmendError(
             "delegate_task child contexts cannot amend contracts (Owner-side authorization required)"
         )
+    if context["kanban_session_source"] == "kanban":
+        raise ContractAmendError(
+            "Kanban worker sessions cannot amend contracts (Owner-side authorization required)"
+        )
     return context
+
+
+def _assert_no_execution_history(
+    conn: sqlite3.Connection, task_id: str, task_row: sqlite3.Row,
+) -> None:
+    """DB-backed half of worker isolation: a card that ever ran is not re-contractible."""
+    history = _task_has_execution_history(conn, task_id, task_row)
+    if history:
+        raise ContractAmendError(
+            f"task {task_id} has execution history ({history}); a previously executed "
+            "card cannot be re-contracted (Owner must issue a new order)"
+        )
+
+
+def _assert_os_write_boundary(conn: sqlite3.Connection) -> None:
+    """Require the SQLite file to sit on a real, uid-owned, non-shared-writable path.
+
+    This is the OS half of the boundary: it refuses a database (or directory)
+    another user could replace. It cannot separate two processes of the same
+    uid; that residual requires OS user separation and is not claimed here.
+    """
+    db_path = _main_db_path(conn)
+    _assert_trusted_path(db_path, label="Kanban database", directory=False)
+    _assert_trusted_path(db_path.parent, label="Kanban database directory", directory=True)
+    for suffix in ("-wal", "-shm"):
+        sidecar = db_path.with_name(db_path.name + suffix)
+        try:
+            sidecar.lstat()
+        except FileNotFoundError:
+            continue
+        _assert_trusted_path(sidecar, label=f"Kanban database{suffix}", directory=False)
 
 
 def _assert_body_history_is_amendable(conn: sqlite3.Connection, task_id: str) -> None:
@@ -3465,77 +3912,155 @@ def _assert_body_history_is_amendable(conn: sqlite3.Connection, task_id: str) ->
             )
 
 
-def _verify_amendment_chain(conn: sqlite3.Connection, task_id: str, body: str, current_hash: str) -> str:
-    """Verify the existing v2 chain reaches *body*; return the body anchor.
+def _verify_amendment_chain(
+    conn: sqlite3.Connection,
+    task_id: str,
+    body: str,
+    current_hash: str,
+    binding: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Verify the existing v3 chain reaches *body* and return its verified tip.
 
-    Writer-side mirror of AROVA's ``contractAmendmentChain``: the card must
-    carry the dual-hash anchors (``contract_hash`` body fingerprint and
-    ``intake_contract_hash`` ACK canonical hash, no legacy single-hash cards),
-    every event must be PASS-only with four valid hashes and identical snapshot
-    key sets, pre/post contract and body hashes must be continuous, and the
-    last event must describe the exact current bytes/snapshot. A legacy event
-    (pre-v2 payload) cannot be extended because consumers cannot prove it
-    PASS-only.
+    Writer-side mirror of AROVA's ``contractAmendmentChain`` plus tamper
+    evidence: every event is PASS-only with four valid hashes, identical
+    snapshot key sets, pre/post contract and body continuity, ACK-bound
+    authorization, and a prev-event id/hash link. The first ``pre_contract_hash``
+    is the ACK's creation fingerprint, never the (rewritable) body hash line.
+    The last event must describe the exact current bytes/snapshot AND match the
+    external chain-tip anchor, so deleting, reordering, replacing or
+    recomputing the whole DB chain is detected unless the attacker can also
+    rewrite the ACK root (an OS-boundary question, not an app-layer one).
     """
-    anchor = _body_contract_hash(body)
-    intake_anchor = _body_intake_contract_hash(body)
+    anchor = binding["anchor_contract_hash"]
+    intake_anchor = binding["ack_contract_hash"]
+    authorization = binding["authorization_ref"]
+    created_row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'created' ORDER BY id LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    created_payload = _event_payload(created_row) if created_row is not None else None
+    creation_body_sha = (
+        _js_trim(created_payload.get("body_sha256"))
+        if isinstance(created_payload, dict) else ""
+    )
+    if creation_body_sha and not _is_contract_hash(creation_body_sha):
+        raise ContractAmendError("created event has an invalid body_sha256 anchor")
     previous: Optional[dict] = None
+    previous_id: Optional[int] = None
+    previous_hash = _chain_genesis_hash(task_id, binding)
+    last_event_id: Optional[int] = None
     for row in conn.execute(
         "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
         (task_id, _CONTRACT_AMEND_EVENT),
     ):
+        row_id = int(row["id"])
         payload = _event_payload(row)
         if not isinstance(payload, dict) or payload.get("schema_version") != _CONTRACT_AMEND_SCHEMA_VERSION:
             raise ContractAmendError(
-                f"task {task_id} has a legacy {_CONTRACT_AMEND_EVENT} event (event {row['id']}); "
+                f"task {task_id} has a legacy {_CONTRACT_AMEND_EVENT} event (event {row_id}); "
                 "its chain cannot be proven PASS-only, so it cannot be extended"
             )
         if payload.get("changed_fields") != ["PASS"]:
-            raise ContractAmendError(f"event {row['id']} is not PASS-only; amendment refused")
+            raise ContractAmendError(f"event {row_id} is not PASS-only; amendment refused")
         pre, post = payload.get("pre_contract_hash"), payload.get("post_contract_hash")
         pre_body, post_body = payload.get("pre_body_sha256"), payload.get("post_body_sha256")
         if not all(_is_contract_hash(value) for value in (pre, post, pre_body, post_body)):
-            raise ContractAmendError(f"event {row['id']} has invalid contract/body hashes")
+            raise ContractAmendError(f"event {row_id} has invalid contract/body hashes")
         if pre == post:
-            raise ContractAmendError(f"event {row['id']} has unchanged contract hashes")
+            raise ContractAmendError(f"event {row_id} has unchanged contract hashes")
         if payload.get("ack_contract_hash") != intake_anchor:
             raise ContractAmendError(
-                f"event {row['id']} ack_contract_hash does not match the body intake_contract_hash"
+                f"event {row_id} ack_contract_hash does not match the trusted ACK"
             )
         if payload.get("anchor_contract_hash") != anchor:
             raise ContractAmendError(
-                f"event {row['id']} anchor_contract_hash does not match the body contract_hash"
+                f"event {row_id} anchor_contract_hash does not match the trusted ACK"
             )
+        if payload.get("authorization_ref") != authorization:
+            raise ContractAmendError(
+                f"event {row_id} authorization_ref does not match the trusted ACK"
+            )
+        caller_context = payload.get("caller_context")
+        if (
+            not isinstance(caller_context, dict)
+            or caller_context.get("dispatcher_owned_worker")
+            or caller_context.get("delegated_child")
+        ):
+            raise ContractAmendError(f"event {row_id} was written from a worker/child context")
+        if payload.get("prev_event_id") != previous_id:
+            raise ContractAmendError(f"event {row_id} does not link to the previous event id")
+        if payload.get("prev_event_hash") != previous_hash:
+            raise ContractAmendError(f"event {row_id} does not link to the previous event hash")
+        recorded_hash = payload.get("event_hash")
+        if not _is_contract_hash(recorded_hash) or recorded_hash != _event_hash(payload):
+            raise ContractAmendError(f"event {row_id} hash does not match its payload")
         before, after = payload.get("before_contract"), payload.get("after_contract")
         if not isinstance(before, dict) or not isinstance(after, dict):
-            raise ContractAmendError(f"event {row['id']} has no contract snapshots")
+            raise ContractAmendError(f"event {row_id} has no contract snapshots")
         if set(before.keys()) != set(after.keys()):
-            raise ContractAmendError(f"event {row['id']} changed snapshot fields; amendment refused")
+            raise ContractAmendError(f"event {row_id} changed snapshot fields; amendment refused")
         if _contract_snapshot_hash(before) != pre or _contract_snapshot_hash(after) != post:
-            raise ContractAmendError(f"event {row['id']} snapshots do not match its hashes")
+            raise ContractAmendError(f"event {row_id} snapshots do not match its hashes")
         if before.get("PASS") == after.get("PASS"):
-            raise ContractAmendError(f"event {row['id']} changed no PASS value; amendment refused")
+            raise ContractAmendError(f"event {row_id} changed no PASS value; amendment refused")
         if {k: v for k, v in before.items() if k != "PASS"} != {k: v for k, v in after.items() if k != "PASS"}:
-            raise ContractAmendError(f"event {row['id']} changed a non-PASS field; amendment refused")
+            raise ContractAmendError(f"event {row_id} changed a non-PASS field; amendment refused")
         if previous is None:
             if pre != anchor:
                 raise ContractAmendError(
-                    f"first amendment starts at {pre}, not the creation contract {anchor}; "
+                    f"first amendment starts at {pre}, not the trusted creation anchor {anchor}; "
+                    "the body was changed before it"
+                )
+            if creation_body_sha and pre_body != creation_body_sha:
+                raise ContractAmendError(
+                    "first amendment body hash does not match the creation body anchor; "
                     "the body was changed before it"
                 )
         else:
             if pre != previous.get("post_contract_hash"):
-                raise ContractAmendError(f"amendment chain is discontinuous at event {row['id']}")
+                raise ContractAmendError(f"amendment chain is discontinuous at event {row_id}")
             if pre_body != previous.get("post_body_sha256"):
-                raise ContractAmendError(f"amendment body chain is discontinuous at event {row['id']}")
+                raise ContractAmendError(f"amendment body chain is discontinuous at event {row_id}")
         previous = payload
+        previous_id = row_id
+        previous_hash = recorded_hash
+        last_event_id = row_id
+    ack_root = _contract_ack_root(conn)
+    tip = _read_chain_tip(ack_root, binding["order_id"])
     if previous is None:
+        if tip is not None:
+            raise ContractAmendError(
+                "a contract chain tip anchor exists but the amendment chain is gone; "
+                "amendment events were deleted"
+            )
         if current_hash != anchor:
             raise ContractAmendError(
-                "current contract does not match the body's creation contract_hash; "
+                "current contract does not match the trusted creation anchor; "
+                "the body was changed outside the amendment path"
+            )
+        if creation_body_sha and _sha256_text(body) != creation_body_sha:
+            raise ContractAmendError(
+                "current body does not match the creation body anchor; "
                 "the body was changed outside the amendment path"
             )
     else:
+        if tip is None:
+            raise ContractAmendError(
+                "amendment chain has no external tip anchor; a full-chain rewrite cannot be excluded"
+            )
+        if _js_trim(tip.get("native_task_id")) != task_id:
+            raise ContractAmendError("contract chain tip belongs to another task")
+        tip_event_id = tip.get("tip_event_id")
+        if not isinstance(tip_event_id, int) or isinstance(tip_event_id, bool):
+            raise ContractAmendError("contract chain tip has an invalid event id")
+        if tip_event_id != last_event_id:
+            raise ContractAmendError("amendment chain does not match the external tip anchor (event id)")
+        if _js_trim(tip.get("tip_event_hash")) != previous.get("event_hash"):
+            raise ContractAmendError("amendment chain does not match the external tip anchor (hash)")
+        if _js_trim(tip.get("post_contract_hash")) != previous.get("post_contract_hash"):
+            raise ContractAmendError("amendment chain does not match the external tip anchor (contract)")
+        if _js_trim(tip.get("post_body_sha256")) != previous.get("post_body_sha256"):
+            raise ContractAmendError("amendment chain does not match the external tip anchor (body)")
         if previous.get("post_contract_hash") != current_hash:
             raise ContractAmendError("current contract does not continue the amendment chain")
         if previous.get("post_body_sha256") != _sha256_text(body):
@@ -3543,7 +4068,12 @@ def _verify_amendment_chain(conn: sqlite3.Connection, task_id: str, body: str, c
         current_snapshot = normalize_contract(parse_contract_body(body))
         if _js_json(current_snapshot) != _js_json(previous.get("after_contract")):
             raise ContractAmendError("current contract snapshot does not match the amendment chain")
-    return anchor
+    return {
+        "anchor": anchor,
+        "prev_event_id": previous_id,
+        "prev_event_hash": previous_hash,
+        "last_event_id": last_event_id,
+    }
 
 
 def _replace_pass_line(body: str, new_pass: str) -> str:
@@ -3585,31 +4115,30 @@ def amend_task_pass(
     expected_contract_hash: str,
     authorization_ref: str,
     actor: Optional[str] = None,
-    ack_root: Optional[str] = None,
 ) -> dict[str, Any]:
     """Amend exactly the PASS field of a dual-hash AROVA contract card, atomically.
 
     The CAS key is ``(task_id, expected_contract_hash)`` where the hash is
-    AROVA's normalized ``contractFingerprint`` rebuilt from the card body
-    (the card's ``contract_hash`` line; the ACK canonical hash is carried on
-    ``intake_contract_hash``). The amended body and a ``contract_amended`` v2
-    event with before/after snapshots are written in one ``BEGIN IMMEDIATE``
-    transaction, then the same row and every non-body column are read back
-    before COMMIT.
+    AROVA's normalized ``contractFingerprint`` rebuilt from the card body.
+    The amended body and a ``contract_amended`` v3 event with before/after
+    snapshots, prev-event links and an event hash are written in one
+    ``BEGIN IMMEDIATE`` transaction, then the same row and every non-body
+    column are read back before COMMIT.
 
-    ``authorization_ref`` must exactly match both the card body and the
-    trusted AROVA direct-intake ACK for the card's ``order_id``; the ACK must
-    bind the task/order identity, the normalized body fingerprint
-    (``contract_fingerprint``), the ACK canonical hash and the authorization
-    reference. Legacy single-hash cards without a valid ``intake_contract_hash``
-    and matching ACK are refused (read-only). ``actor`` is only a self-reported
-    display claim: the trusted caller profile and process context are recorded
-    separately and a dispatcher-owned worker or delegated child is refused.
+    ``authorization_ref`` must exactly match the card body and the trusted
+    AROVA direct-intake ACK for the card's ``order_id``. The ACK root is fixed
+    under :func:`kanban_home` (there is no CLI argument or environment override)
+    and must be a real, uid-owned, non-shared-writable directory; the ACK itself
+    is opened ``O_NOFOLLOW`` and binds identity, both contract hashes,
+    authorization, workspace/base_sha and provenance. Legacy single-hash cards
+    are refused (read-only). ``actor`` is only a self-reported display claim:
+    the trusted caller profile and process context are recorded separately.
 
     Refused (``ContractAmendError``, nothing written): worker/delegated
-    context, missing/mismatched authorization or ACK binding, legacy card,
-    hash mismatch, active claim/run, terminal or review/custom card,
-    ambiguous/incomplete body, unanchored or legacy amendment chain, prior
+    context, a card with run/terminal history, an untrusted ACK root or SQLite
+    path, missing/mismatched authorization or ACK binding, legacy card, hash
+    mismatch, active claim/run, terminal or review/custom card, ambiguous or
+    unattributable body, unanchored/legacy/recomputed amendment chain, prior
     body edit, non-round-tripping replacement.
     """
     clean_pass = _clean_new_pass(new_pass)
@@ -3630,7 +4159,8 @@ def amend_task_pass(
             "authorization_ref must be one line of at most "
             f"{_MAX_AUTHORIZATION_REF_CHARS} characters"
         )
-    caller_context = _assert_contract_amend_authorized(task_id)
+    caller_context = _assert_contract_amend_caller_authorized()
+    _assert_os_write_boundary(conn)
     caller_profile = _trusted_caller_profile()
 
     with write_txn(conn):
@@ -3653,6 +4183,8 @@ def amend_task_pass(
                 f"task {task_id} is in status {status!r}; only pre-acceptance cards "
                 f"({', '.join(sorted(_CONTRACT_AMENDABLE_STATUSES))}) may be amended"
             )
+        _assert_no_live_worker_ancestry(conn)
+        _assert_no_execution_history(conn, task_id, before_row)
 
         body = _lossy_text(before_row["body"]) or ""
         before_fields = parse_contract_body(body)
@@ -3663,7 +4195,6 @@ def amend_task_pass(
                 f"expected {expected}, current {before_hash}"
             )
         _assert_body_history_is_amendable(conn, task_id)
-        anchor = _verify_amendment_chain(conn, task_id, body, before_hash)
         declared_authorization = _js_trim(before_fields.get("authorization_ref"))
         if not declared_authorization:
             raise ContractAmendError(
@@ -3674,8 +4205,13 @@ def amend_task_pass(
                 "authorization_ref does not match the contract body authorization_ref"
             )
         ack_binding = _verify_contract_ack(
-            task_id, body, before_fields, authorization, ack_root=ack_root,
+            conn, before_row, body, before_fields, authorization,
         )
+        _validate_contract_body_structure(body, ack_binding["outcome_ref"])
+        chain = _verify_amendment_chain(conn, task_id, body, before_hash, ack_binding)
+        anchor = chain["anchor"]
+        if _body_contract_hash(body) != anchor:
+            raise ContractAmendError("body contract_hash does not match the trusted ACK anchor")
 
         after_fields = {**before_fields, "PASS": clean_pass}
         after_hash = contract_fingerprint(after_fields)
@@ -3730,14 +4266,34 @@ def amend_task_pass(
             "changed_fields": ["PASS"],
             "before_contract": normalize_contract(before_fields),
             "after_contract": normalize_contract(after_fields),
+            "prev_event_id": chain["prev_event_id"],
+            "prev_event_hash": chain["prev_event_hash"],
         }
+        payload["event_hash"] = _event_hash(payload)
         _append_event(conn, task_id, _CONTRACT_AMEND_EVENT, payload)
         event_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+        # Written inside the txn so a failure here rolls the amendment back.
+        # A crash between this rename and COMMIT leaves the tip ahead of the
+        # DB, which the next amendment refuses (fail closed, Owner reconciles).
+        tip_path = _write_chain_tip(_contract_ack_root(conn), ack_binding["order_id"], {
+            "schema": _CONTRACT_CHAIN_TIP_SCHEMA,
+            "order_id": ack_binding["order_id"],
+            "native_task_id": task_id,
+            "tip_event_id": event_id,
+            "tip_event_hash": payload["event_hash"],
+            "post_contract_hash": after_hash,
+            "post_body_sha256": payload["post_body_sha256"],
+            "updated_at": int(time.time()),
+        })
 
     notify_task_updated(conn, task_id, ["body"])
     return {
         "task_id": task_id,
         "event_id": event_id,
+        "event_hash": payload["event_hash"],
+        "prev_event_id": chain["prev_event_id"],
+        "prev_event_hash": chain["prev_event_hash"],
+        "chain_tip_path": str(tip_path),
         "actor": caller_profile,
         "actor_claimed": claimed_actor,
         "authorization_ref": authorization,
@@ -4406,10 +4962,11 @@ def specify_triage_task(
                 "Specified — updated " + ", ".join(changed_fields) + " and promoted to todo.",
                 int(time.time()),
             )
-        _append_event(
-            conn, task_id, "specified",
-            {"changed_fields": changed_fields} if changed_fields else None,
-        )
+        specified_payload: dict[str, Any] = {"changed_fields": changed_fields}
+        if "body" in changed_fields:
+            specified_payload["body_sha256_before"] = _sha256_text(existing["body"] or "")
+            specified_payload["body_sha256_after"] = _sha256_text(body or "")
+        _append_event(conn, task_id, "specified", specified_payload)
     # Own IMMEDIATE txn (outside the one above): a parent-free specified task
     # flips to 'ready' now instead of idling until the next tick.
     recompute_ready(conn)
@@ -4611,25 +5168,77 @@ def _retention_seconds(older_than_seconds: int) -> int:
     return older_than_seconds
 
 
+def _event_has_security_audit_value(kind: str, payload_raw: Any) -> bool:
+    """Whether an old event is evidence a later amendment/audit must still see.
+
+    Kept deliberately conservative: a payload that cannot be proven harmless is
+    kept, not guessed away. ``contract_amended`` and ``decomposed`` are always
+    kept (identity/chain proof). Body-edit evidence and terminal->open reopen
+    records are kept because they explain how a card's body/status changed.
+    """
+    if kind in ("decomposed", _CONTRACT_AMEND_EVENT):
+        return True
+    payload = _json_or(_lossy_text(payload_raw))
+    if kind in ("edited", "specified"):
+        if not isinstance(payload, dict):
+            return True
+        fields = payload.get("fields") if kind == "edited" else payload.get("changed_fields")
+        if not isinstance(fields, (list, tuple)):
+            return True
+        return bool({"body", "result", "summary", "metadata"} & set(fields)) \
+            or "body_sha256_before" in payload or "body_sha256_after" in payload
+    if kind in ("status", "descendant_invalidated"):
+        if not isinstance(payload, dict):
+            return True
+        statuses = {
+            payload.get(key)
+            for key in ("status", "previous_status", "prior_status", "requested_status", "resume_status")
+        }
+        return bool(statuses & {"done", "archived"})
+    return False
+
+
 def gc_events(conn: sqlite3.Connection, *, older_than_seconds: int = 30 * 24 * 3600) -> int:
-    """Prune old done/archived events, retaining decomposition identity and
-    contract-amendment evidence until task deletion.
+    """Prune old done/archived events while retaining security-audit evidence.
 
     A ``contract_amended`` chain is the only proof that a card's body is the
     original contract with PASS-only amendments; deleting it would turn a
-    verifiable card into an unprovable one (or silently re-anchor it on the old
-    ``contract_hash=`` line). ``older_than_seconds=0`` means everything older
-    than now; the CLI maps ``--event-retention-days 0`` to "disabled" before
-    calling this.
+    verifiable card into an unprovable one. Every event of a card whose body
+    carries an AROVA contract anchor is therefore kept, as are body-edit
+    evidence and terminal->open reopen records on other cards. ``older_than_seconds=0``
+    means everything older than now; the CLI maps ``--event-retention-days 0``
+    to "disabled" before calling this.
     """
     cutoff = int(time.time()) - _retention_seconds(older_than_seconds)
+    deleted = 0
     with write_txn(conn):
-        cur = conn.execute(
-            "DELETE FROM task_events WHERE created_at < ? AND kind NOT IN ('decomposed', ?) "
-            "AND task_id IN (SELECT id FROM tasks WHERE status IN ('done', 'archived'))",
-            (cutoff, _CONTRACT_AMEND_EVENT),
-        )
-    return int(cur.rowcount or 0)
+        terminal_ids = {
+            row["id"] for row in conn.execute(
+                "SELECT id FROM tasks WHERE status IN ('done', 'archived')"
+            )
+        }
+        contract_ids = {
+            row["id"] for row in conn.execute(
+                "SELECT id FROM tasks WHERE status IN ('done', 'archived') "
+                "AND (instr(body, 'contract_hash=') > 0 OR instr(body, 'intake_contract_hash=') > 0)"
+            )
+        }
+        doomed: list[int] = []
+        for row in conn.execute(
+            "SELECT id, task_id, kind, payload FROM task_events WHERE created_at < ?", (cutoff,),
+        ):
+            task_id = row["task_id"]
+            if task_id not in terminal_ids or task_id in contract_ids:
+                continue
+            if _event_has_security_audit_value(_lossy_text(row["kind"]), row["payload"]):
+                continue
+            doomed.append(int(row["id"]))
+        for start in range(0, len(doomed), 500):
+            chunk = doomed[start:start + 500]
+            placeholders = ",".join("?" for _ in chunk)
+            cur = conn.execute(f"DELETE FROM task_events WHERE id IN ({placeholders})", chunk)
+            deleted += int(cur.rowcount or 0)
+    return deleted
 
 
 def gc_worker_logs(*, older_than_seconds: int = 30 * 24 * 3600, board: Optional[str] = None) -> int:

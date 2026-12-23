@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import asyncio
 import getpass
+import hashlib
 import importlib
 import json
 import logging
@@ -721,8 +722,13 @@ def _open_parent_refusal(conn, task_id: str, s: str) -> Optional[str]:
 
 
 def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Optional[str]) -> None:
-    """PATCH title/body phase: one UPDATE + ``edited`` event, then the post-commit observer
-    (field names only — values never leave the DB via this payload)."""
+    """PATCH title/body phase: one UPDATE + a typed ``edited`` event in the same txn.
+
+    The event names every changed field and, for a body edit, records the
+    before/after sha256 so a later contract amendment (or audit) can prove what
+    happened even after a done card is reopened. Values never leave the DB via
+    this payload.
+    """
     with kanban_db.write_txn(conn):
         sets, vals = [], []
         if payload.title is not None:
@@ -733,11 +739,22 @@ def _patch_title_body(conn, task_id: str, payload: UpdateTaskBody, board: Option
         if payload.body is not None:
             sets.append("body = ?")
             vals.append(payload.body)
+        previous_body = None
+        if payload.body is not None:
+            row = conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()
+            previous_body = row["body"] if row is not None else None
         vals.append(task_id)
         conn.execute(f"UPDATE tasks SET {', '.join(sets)} WHERE id = ?", vals)
+        fields = [f for f in ("title", "body") if getattr(payload, f) is not None]
+        event_payload: dict[str, Any] = {"fields": fields}
+        if payload.body is not None:
+            event_payload["body_sha256_before"] = hashlib.sha256(
+                (previous_body or "").encode("utf-8")).hexdigest()
+            event_payload["body_sha256_after"] = hashlib.sha256(
+                payload.body.encode("utf-8")).hexdigest()
         conn.execute(
-            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', NULL, ?)",
-            (task_id, int(time.time())))
+            "INSERT INTO task_events (task_id, kind, payload, created_at) VALUES (?, 'edited', ?, ?)",
+            (task_id, json.dumps(event_payload, ensure_ascii=False), int(time.time())))
     kanban_db.notify_task_updated(
         conn, task_id, [f for f in ("title", "body") if getattr(payload, f) is not None], board=board)
 
@@ -829,9 +846,16 @@ def _set_status_direct(conn: sqlite3.Connection, task_id: str, new_status: str) 
                 conn, task_id, outcome="reclaimed", status="reclaimed",
                 summary=f"status changed to {effective_status} (dashboard/direct)")
             terminations.append((prev["worker_pid"], prev["claim_lock"], prev["worker_started_at"]))
+        event_payload = {
+            "status": effective_status,
+            "requested_status": new_status,
+            "previous_status": prev["status"],
+        }
+        if prev["status"] in {"done", "archived"} and effective_status not in {"done", "archived"}:
+            event_payload["reopened_from_terminal"] = True
         conn.execute(
             "INSERT INTO task_events (task_id, run_id, kind, payload, created_at) VALUES (?, ?, 'status', ?, ?)",
-            (task_id, run_id, json.dumps({"status": effective_status, "requested_status": new_status}), int(time.time())))
+            (task_id, run_id, json.dumps(event_payload), int(time.time())))
         if reopening_satisfied_parent:
             # Domain-layer invalidation composes via a savepoint inside our txn and hands
             # back worker terminations to perform post-commit.
