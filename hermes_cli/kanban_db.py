@@ -3351,7 +3351,7 @@ def _assert_trusted_path(path: Path, *, label: str, directory: bool) -> os.stat_
             f"{label} {path} is owned by uid {st.st_uid}, not the current uid "
             f"{os.geteuid()}; the OS permission boundary is not trusted"
         )
-    if st.st_mode & 0o022:
+    if os.name == "posix" and st.st_mode & 0o022:
         raise ContractAmendError(
             f"{label} {path} is writable by group/other "
             f"(mode {stat.S_IMODE(st.st_mode):04o}); the OS permission boundary is not trusted"
@@ -3374,7 +3374,7 @@ def _read_private_json(path: Path, *, label: str) -> dict[str, Any]:
             raise ContractAmendError(f"{label} {path} is not a regular file")
         if hasattr(os, "geteuid") and st.st_uid != os.geteuid():
             raise ContractAmendError(f"{label} {path} is not owned by the current user")
-        if st.st_mode & 0o022:
+        if os.name == "posix" and st.st_mode & 0o022:
             raise ContractAmendError(
                 f"{label} {path} is writable by group/other "
                 f"(mode {stat.S_IMODE(st.st_mode):04o})"
