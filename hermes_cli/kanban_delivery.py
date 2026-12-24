@@ -106,8 +106,64 @@ _UNSUPPORTED_VERIFIER_PATTERNS = (
 
 _TEST_INTENT = re.compile(
     r"(?i)(?<![\w-])(?:vitest|pytest|jest|mocha|unittest|node\s+--test)\b"
-    r"|测试|\btests?\b"
+    r"|\btests?\b"
 )
+
+# Chinese ``测试`` is handled separately from the lexical scan above: a bare
+# mention of the word must not force a verifier. ``不创建测试订单`` (t_39c11416
+# Run 1923) is a prohibition on creating orders, not a test requirement, and
+# blocking on it made an already-delivered card uncompletable. Negation is
+# evaluated clause by clause so one negated mention never hides a real
+# requirement in the same sentence, and any clause that is not recognised as
+# negated still counts as intent (fail closed, never fail open).
+_CN_TEST_WORD = re.compile(r"测试")
+_CN_CLAUSE = re.compile(r"[，。；;\n、（）()：:！!？?]")
+_CN_TEST_NEGATION = re.compile(
+    r"(?:"
+    # 不 + denial verb + 测试: 不测试 / 不涉及测试 / 不需要测试 / 不创建测试订单 ...
+    r"不(?:测试|涉及(?:任何)?测试|需要(?:任何)?测试|必测试|须测试|用测试|"
+    r"做(?:任何)?测试|跑(?:任何)?测试|运行(?:任何)?测试|执行(?:任何)?测试|"
+    r"提供(?:任何)?测试|含(?:任何)?测试|包含(?:任何)?测试|算(?:作)?测试|"
+    r"新增(?:任何)?测试|创建(?:任何)?测试|修改(?:任何)?测试|动(?:任何)?测试|"
+    r"写(?:任何)?测试|改(?:任何)?测试|单独(?:地)?测试|额外(?:地)?测试|"
+    r"另(?:外)?(?:做|加)?测试|强制(?:要)?测试|要求(?:提供|执行|运行)?测试|"
+    r"进行(?:任何)?测试|开展(?:任何)?测试|再(?:做|跑|执行)?测试|来测试)"
+    # 无 / 没有 / 未 + 测试 (…要求 / …覆盖 / …证据 stay negated)
+    r"|无(?:需|须|需要|不必)?(?:任何|其他)?测试(?:要求|覆盖|证据|用例)?"
+    r"|没有(?:任何|其他)?测试(?:要求|覆盖|证据|用例)?"
+    r"|未(?:进行|开展|做|跑|执行|提供)?(?:任何|其他)?测试"
+    r"|非测试"
+    # explicit prohibitions of testing itself
+    r"|(?:禁止|严禁|不准)(?:新增|创建|做|跑|运行|执行|提供|进行|开展|修改|写)?测试"
+    # negation expressed after the noun
+    r"|测试(?:无关|不需要|无需|不必|不做|不涉及|不强制|未覆盖)"
+    r")"
+)
+
+
+def _cn_test_intent(text: str) -> bool:
+    """True when a Chinese ``测试`` mention asserts a real test requirement.
+
+    Every clause containing ``测试`` is inspected independently: a clause that
+    is a recognised Chinese negation contributes no intent, any other clause
+    does. A PASS made only of negated mentions therefore declares no test
+    intent, while ``回归测试必须通过`` or a bare ``测试`` still does.
+    """
+    text = text or ""
+    if _CN_TEST_WORD.search(text) is None:
+        return False
+    for clause in _CN_CLAUSE.split(text):
+        if _CN_TEST_WORD.search(clause) is None:
+            continue
+        if _CN_TEST_NEGATION.search(clause) is not None:
+            continue
+        return True
+    return False
+
+
+def _test_intent_declared(text: str) -> bool:
+    """Runner names, English ``test(s)`` and non-negated Chinese ``测试``."""
+    return _TEST_INTENT.search(text or "") is not None or _cn_test_intent(text)
 
 # Documentation-only delivery exemption. The exact case-sensitive marker
 # NO_TESTS_REQUIRED is accepted only when the card's whole write domain is
@@ -782,7 +838,7 @@ def parse_declared_tests(body: str) -> dict:
                 }
             return {"commands": [], "error": None, "reason": ""}
         has_test_paths = any(_looks_like_test_path(p) for p in allowed)
-        if has_test_paths or _TEST_INTENT.search(pass_text or ""):
+        if has_test_paths or _test_intent_declared(pass_text or ""):
             return {
                 "commands": [],
                 "error": "missing_test_verifier",
