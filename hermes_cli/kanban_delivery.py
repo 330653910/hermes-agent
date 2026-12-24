@@ -124,12 +124,15 @@ _CN_TEST_NEGATION = re.compile(
     r"不(?:测试|涉及(?:任何)?测试|需要(?:任何)?测试|必测试|须测试|用测试|"
     r"做(?:任何)?测试|跑(?:任何)?测试|运行(?:任何)?测试|执行(?:任何)?测试|"
     r"提供(?:任何)?测试|含(?:任何)?测试|包含(?:任何)?测试|算(?:作)?测试|"
-    r"新增(?:任何)?测试|创建(?:任何)?测试|修改(?:任何)?测试|动(?:任何)?测试|"
+    r"新增(?:任何)?测试|新建(?:任何)?测试|生成(?:任何)?测试|添加(?:任何)?测试|"
+    r"创建(?:任何)?测试|修改(?:任何)?测试|动(?:任何)?测试|"
     r"写(?:任何)?测试|改(?:任何)?测试|单独(?:地)?测试|额外(?:地)?测试|"
     r"另(?:外)?(?:做|加)?测试|强制(?:要)?测试|要求(?:提供|执行|运行)?测试|"
+    r"允许(?:创建|新增|新建|生成|添加)?(?:任何)?测试|"
     r"进行(?:任何)?测试|开展(?:任何)?测试|再(?:做|跑|执行)?测试|来测试)"
     # 无 / 没有 / 未 + 测试 (…要求 / …覆盖 / …证据 stay negated)
-    r"|无(?:需|须|需要|不必)?(?:任何|其他)?测试(?:要求|覆盖|证据|用例)?"
+    r"|无(?:需|须|需要|不必)?(?:进行|开展|执行|运行)?(?:任何|其他)?"
+    r"(?:回归|单元|集成|端到端|冒烟|负向|正向|完整|自动化)?测试(?:要求|覆盖|证据|用例)?"
     r"|没有(?:任何|其他)?测试(?:要求|覆盖|证据|用例)?"
     r"|未(?:进行|开展|做|跑|执行|提供)?(?:任何|其他)?测试"
     r"|非测试"
@@ -1764,8 +1767,7 @@ def _remember_passing_evidence(key: str) -> None:
         _EVIDENCE_CACHE.popitem(last=False)
 
 
-def publish_requirement(body: str) -> Optional[str]:
-    """``MAIN`` / ``PR`` when the contract requires publishing, else None."""
+def _declared_publish(body: str) -> Optional[str]:
     raw = contract_field(body, "publish").strip().upper()
     if raw in ("MAIN", "PR"):
         return raw
@@ -1773,6 +1775,57 @@ def publish_requirement(body: str) -> Optional[str]:
     # ("BOUNDARY: ... publish=MAIN ..."), so fall back to a token scan.
     match = re.search(r"\bpublish\s*[:=]\s*(MAIN|PR)\b", body or "", re.I)
     return match.group(1).upper() if match else None
+
+
+# A delivery gate that demands MAIN containment while the same contract forbids
+# merging/deploying forces the worker to break its own BOUNDARY (native order
+# t_067cbf9e, Runs 2128-2172). Fail closed on that exact contradiction instead
+# of either silently dropping the publish gate or compelling a forbidden merge.
+# The lawful revision is an explicit ``publish=PR`` declaration in PASS written
+# through the CAS-guarded native contract amendment along the original order
+# identity; without it the conflict still blocks completion.
+_PUBLISH_CONFLICT_PATTERNS = (
+    re.compile(
+        r"(?:不得|禁止|严禁|不允许|不可)(?:[^。；;\n]{0,12}?)?"
+        r"(?:合并(?:、|或|和|及|/|，)?部署|部署(?:、|或|和|及|/|，)?合并)"
+    ),
+    re.compile(r"(?i)\b(?:do not|must not|never)\s+merge\s+(?:or|and)\s+deploy\b"),
+)
+
+
+def _publish_boundary_conflict_text(body: str) -> bool:
+    text = "\n".join(contract_field(body, key) for key in ("GOAL", "PASS", "BOUNDARY"))
+    return any(pattern.search(text) for pattern in _PUBLISH_CONFLICT_PATTERNS)
+
+
+def _pass_publish_amendment(body: str) -> Optional[str]:
+    """Explicit publish target declared in a CAS-guarded PASS amendment."""
+    match = re.search(
+        r"(?<![\w-])publish\s*[:=]\s*(PR|MAIN)\b",
+        contract_field(body, "PASS") or "",
+        re.I,
+    )
+    return match.group(1).upper() if match else None
+
+
+def publish_requirement(body: str) -> Optional[str]:
+    """``MAIN`` / ``PR`` when the contract requires publishing, else None."""
+    raw = _declared_publish(body)
+    if raw == "MAIN" and _publish_boundary_conflict_text(body):
+        # Only an explicit PR amendment inside PASS may supersede a conflicting
+        # MAIN intake footer; it still requires a pushed branch (check_publish).
+        if _pass_publish_amendment(body) == "PR":
+            return "PR"
+    return raw
+
+
+def publish_contract_conflict(body: str) -> bool:
+    """True when ``publish=MAIN`` contradicts an explicit no-merge/no-deploy rule."""
+    if _declared_publish(body) != "MAIN":
+        return False
+    if not _publish_boundary_conflict_text(body):
+        return False
+    return _pass_publish_amendment(body) != "PR"
 
 
 def check_publish(workspace: Optional[str], requirement: str) -> dict:
@@ -1846,6 +1899,15 @@ def evaluate_completion(
     raises DeliveryEvidenceError when the contract was not met.
     """
     requirement = publish_requirement(body)
+    if publish_contract_conflict(body):
+        raise DeliveryEvidenceError(
+            "publish_contract_conflict",
+            [],
+            "the contract requires publish=MAIN while its PASS/BOUNDARY "
+            "explicitly forbids merging/deploying; revise the publish target "
+            "along the original order identity (e.g. publish=PR) instead of "
+            "forcing a boundary violation",
+        )
     parsed = parse_declared_tests(body)
     if parsed["error"]:
         raise DeliveryEvidenceError(

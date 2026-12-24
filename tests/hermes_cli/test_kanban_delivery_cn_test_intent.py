@@ -48,6 +48,16 @@ DOC_BODY = "allowed_paths=docs/operations/report.md\n"
     "不新增测试用例。",
     "不强制测试。",
     "测试无关。",
+    "不新建测试订单。",
+    "不生成测试订单。",
+    "不添加测试用例。",
+    "无需回归测试。",
+    "不涉及任何测试。",
+    "不运行测试，仅发布文档。",
+    "不执行测试也不创建测试订单。",
+    "无测试用例。",
+    "测试不涉及源码改动。",
+    "不允许测试订单创建。",
 ])
 def test_chinese_negation_declares_no_test_intent(pass_text):
     body = f"PASS: {pass_text}\n{DOC_BODY}"
