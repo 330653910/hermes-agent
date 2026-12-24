@@ -1808,15 +1808,42 @@ def _pass_publish_amendment(body: str) -> Optional[str]:
     return match.group(1).upper() if match else None
 
 
+def effective_contract(body: str) -> dict:
+    """Single canonical effective contract reading for a native card.
+
+    The immutable body footer keeps the original ``publish`` intake field so
+    CAS amendment hashes and ACK anchors remain byte-stable. Only when a
+    conflicting ``publish=MAIN`` card has an explicit CAS-guarded PASS
+    amendment declaring ``publish=PR`` does that declaration become the one
+    effective publish target; every other field comes from the body as-is.
+    All consumers (native delivery gate and MCP authorization readback) must
+    resolve ``publish`` through this same rule rather than reading both the
+    footer and the PASS declaration independently.
+    """
+    fields = {
+        key: contract_field(body, key)
+        for key in (
+            "GOAL", "PASS", "BOUNDARY", "RETURN", "task_key", "write_key",
+            "order_id", "contract_hash", "intake_contract_hash", "publish",
+            "allowed_paths", "billing_policy", "data_scope", "outcome_ref",
+            "gap_key", "priority", "authorization_ref", "WHO",
+        )
+    }
+    declared = _declared_publish(body)
+    if (
+        declared == "MAIN"
+        and _publish_boundary_conflict_text(body)
+        and _pass_publish_amendment(body) == "PR"
+    ):
+        fields["publish"] = "PR"
+    elif declared is not None:
+        fields["publish"] = declared
+    return fields
+
+
 def publish_requirement(body: str) -> Optional[str]:
-    """``MAIN`` / ``PR`` when the contract requires publishing, else None."""
-    raw = _declared_publish(body)
-    if raw == "MAIN" and _publish_boundary_conflict_text(body):
-        # Only an explicit PR amendment inside PASS may supersede a conflicting
-        # MAIN intake footer; it still requires a pushed branch (check_publish).
-        if _pass_publish_amendment(body) == "PR":
-            return "PR"
-    return raw
+    """The single effective ``MAIN`` / ``PR`` publish target, else None."""
+    return effective_contract(body).get("publish") or None
 
 
 def publish_contract_conflict(body: str) -> bool:

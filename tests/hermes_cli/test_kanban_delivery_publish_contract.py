@@ -101,6 +101,18 @@ def test_pass_declared_main_cannot_override_the_conflict():
     assert err.value.code == "publish_contract_conflict"
 
 
+def test_effective_contract_resolves_one_publish_value():
+    """Footer and PASS must not leave two competing effective publish readings."""
+    assert delivery.effective_contract(CONFLICTING_BODY)["publish"] == "MAIN"
+    amended_pass = (
+        "PASS: 不得合并、部署；合同发布边界修订：publish=PR（分支交付，不合并、不部署）。\n"
+        "publish=MAIN\n"
+    )
+    assert delivery.effective_contract(amended_pass)["publish"] == "PR"
+    assert delivery.publish_requirement(amended_pass) == "PR"
+    assert delivery.effective_contract("BOUNDARY: 只读\n").get("publish") in (None, "")
+
+
 def test_pr_without_amendment_needs_pushed_branch(tmp_path):
     body = (
         "PASS: 不得合并、部署；执行 node --test scripts/a.test.mjs\n"
