@@ -8,6 +8,7 @@ REST surface without spinning up the whole dashboard.
 from __future__ import annotations
 
 import contextlib
+import hashlib
 import importlib.util
 import json
 import os
@@ -1474,3 +1475,48 @@ def test_ws_events_for_archived_board_does_not_recreate_it(tmp_path, monkeypatch
         "/api/plugins/kanban/events?token=secret-xyz&board=alive"
     ) as ws:
         assert ws is not None
+
+
+def test_patch_body_records_typed_edited_event(client):
+    task = client.post(
+        "/api/plugins/kanban/tasks", json={"title": "x", "body": "old body"},
+    ).json()["task"]
+    response = client.patch(
+        f"/api/plugins/kanban/tasks/{task['id']}", json={"body": "new body"},
+    )
+    assert response.status_code == 200, response.text
+    with kbc.connect_closing() as conn:
+        row = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'edited' "
+            "ORDER BY id DESC LIMIT 1", (task["id"],),
+        ).fetchone()
+    payload = json.loads(row["payload"])
+    assert payload["fields"] == ["body"]
+    assert payload["body_sha256_before"] == hashlib.sha256(b"old body").hexdigest()
+    assert payload["body_sha256_after"] == hashlib.sha256(b"new body").hexdigest()
+
+
+def test_reopening_done_task_records_traceable_status_event(client):
+    task = client.post("/api/plugins/kanban/tasks", json={"title": "x"}).json()["task"]
+    done = client.patch(
+        f"/api/plugins/kanban/tasks/{task['id']}",
+        json={"status": "done", "result": "done", "summary": "done"},
+    )
+    assert done.status_code == 200, done.text
+    reopened = client.patch(
+        f"/api/plugins/kanban/tasks/{task['id']}", json={"status": "todo"},
+    )
+    assert reopened.status_code == 200, reopened.text
+    with kbc.connect_closing() as conn:
+        payloads = [
+            json.loads(row["payload"]) for row in conn.execute(
+                "SELECT payload FROM task_events WHERE task_id = ? AND kind = 'status' ORDER BY id",
+                (task["id"],),
+            )
+        ]
+    assert any(
+        payload.get("previous_status") == "done"
+        and payload.get("status") == "todo"
+        and payload.get("reopened_from_terminal") is True
+        for payload in payloads
+    ), payloads

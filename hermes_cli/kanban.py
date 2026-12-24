@@ -11,6 +11,7 @@ import contextlib
 import json
 import os
 import shlex
+import sqlite3
 import sys
 import time
 from pathlib import Path
@@ -207,7 +208,7 @@ def _profile_author() -> str:
 
 _DELEGATED_CHILD_DENIED_ACTIONS: frozenset[str] = frozenset({
     "init", "create", "swarm", "assign", "reclaim", "reassign", "link", "unlink",
-    "claim", "comment", "attach", "attach-rm", "complete", "edit", "block",
+    "claim", "comment", "attach", "attach-rm", "complete", "edit", "amend-pass", "block",
     "schedule", "unblock", "promote", "archive", "dispatch", "daemon", "repair",
     "heartbeat", "notify-subscribe", "notify-unsubscribe", "specify", "decompose",
     "request-review", "request-changes", "reopen-review",
@@ -970,6 +971,43 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     )
 
 
+def _cmd_amend_pass(args: argparse.Namespace) -> int:
+    pass_file = args.pass_file
+    limit = kb.PASS_AMEND_FILE_MAX_BYTES
+    try:
+        if pass_file == "-":
+            new_pass = sys.stdin.read(limit + 1)
+        else:
+            with open(pass_file, "rb") as handle:
+                new_pass = handle.read(limit + 1).decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        return _err(f"kanban amend-pass: --pass-file: {exc}", 2)
+    if len(new_pass.encode("utf-8")) > limit:
+        return _err(f"kanban amend-pass: --pass-file exceeds {limit} bytes", 2)
+    with kbc.connect_closing() as conn:
+        try:
+            facts = kb.amend_task_pass(
+                conn, args.task_id,
+                new_pass=new_pass,
+                expected_contract_hash=args.expected_contract_hash,
+                authorization_ref=args.authorization_ref,
+                actor=getattr(args, "actor", None),
+            )
+        except kb.ContractAmendError as exc:
+            return _err(f"kanban amend-pass: {exc}")
+        except sqlite3.OperationalError as exc:
+            return _err(f"kanban amend-pass: database busy or unavailable: {exc}")
+    if getattr(args, "json", False):
+        _print_json(facts)
+    else:
+        print(
+            f"Amended PASS on {facts['task_id']} "
+            f"({facts['pre_contract_hash'][:12]} -> {facts['post_contract_hash'][:12]}, "
+            f"event {facts['event_id']})"
+        )
+    return 0
+
+
 def _commented(conn, reason: Optional[str], author, prefix: str, op):
     """Wrap a per-task ``op`` so a ``reason`` is first recorded as a ``PREFIX: reason`` comment."""
     def run(tid):
@@ -1355,7 +1393,8 @@ _HANDLERS = {
     "link": _cmd_link, "unlink": _cmd_unlink, "claim": _cmd_claim,
     "comment": _cmd_comment, "attach": _cmd_attach,
     "attachments": _cmd_attachments, "attach-rm": _cmd_attach_rm,
-    "complete": _cmd_complete, "edit": _cmd_edit, "block": _cmd_block,
+    "complete": _cmd_complete, "edit": _cmd_edit, "amend-pass": _cmd_amend_pass,
+    "block": _cmd_block,
     "schedule": _cmd_schedule, "unblock": _cmd_unblock,
     "request-review": _cmd_request_review, "request-changes": _cmd_request_changes,
     "reopen-review": _cmd_reopen_review, "promote": _cmd_promote,
@@ -1390,6 +1429,7 @@ Common subcommands:
   `context <id>`        Full worker-context dump
   `runs <id>`           Attempt history
   `log <id>`            Worker log
+  `amend-pass <id>`     Amend ONLY PASS on a dual-hash AROVA card (ACK-bound, CAS)
 
 Run `/kanban <subcommand> -h` for arguments. \
 Read-only commands are safe while an agent is running.\
