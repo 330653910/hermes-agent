@@ -320,9 +320,10 @@ _SPECS = [
                   "not intake_contract_hash; the amendment is refused unless it matches"),
         _arg("--authorization-ref", required=True,
              help="Must exactly match the authorization_ref in both the card body "
-                  "and its trusted AROVA ACK. The ACK root is fixed under the Kanban "
-                  "home (no flag/env override) and is verified with the ACK canonical "
-                  "hash, contract_fingerprint and task/order/workspace/base_sha "
+                  "and its trusted AROVA ACK. The ACK root is derived from the DB "
+                  "file's board home (no flag/env override) and is verified with "
+                  "the ACK canonical hash, contract_fingerprint and "
+                  "task/order/workspace/base_sha "
                   "binding; missing or mismatched references are refused"),
         _arg("--actor", help="Self-reported display name only, never authorization "
                              "(default: none; the trusted profile is recorded separately)"),

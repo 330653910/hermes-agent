@@ -4134,10 +4134,11 @@ def amend_task_pass(
     column are read back before COMMIT.
 
     ``authorization_ref`` must exactly match the card body and the trusted
-    AROVA direct-intake ACK for the card's ``order_id``. The ACK root is fixed
-    under :func:`kanban_home` (there is no CLI argument or environment override)
-    and must be a real, uid-owned, non-shared-writable directory; the ACK itself
-    is opened ``O_NOFOLLOW`` and binds identity, both contract hashes,
+    AROVA direct-intake ACK for the card's ``order_id``. The ACK root is derived
+    from the DB file's own board home (:func:`_board_home_for_db`); there is no
+    CLI argument and no environment override. It must be a real, uid-owned,
+    non-shared-writable directory; the ACK itself is opened ``O_NOFOLLOW`` and
+    binds identity, both contract hashes,
     authorization, workspace/base_sha and provenance. Legacy single-hash cards
     are refused (read-only). ``actor`` is only a self-reported display claim:
     the trusted caller profile and process context are recorded separately.
