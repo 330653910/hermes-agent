@@ -3416,11 +3416,15 @@ def generate_launchd_plist() -> str:
         resolved_node_dir = str(Path(resolved_node).resolve().parent)
         if resolved_node_dir not in priority_dirs:
             priority_dirs.append(resolved_node_dir)
-    sane_path = ":".join(
-        dict.fromkeys(
-            priority_dirs + [p for p in os.environ.get("PATH", "").split(":") if p]
-        )
-    )
+    # Drop host-agent sandbox plumbing (brokered shims): those stand-ins only
+    # work inside the agent execution that created them; once launchd starts
+    # the gateway they fail every command with "policy check unavailable".
+    env_path_entries = [
+        p
+        for p in os.environ.get("PATH", "").split(":")
+        if p and "sandbox-center-runtime-kit" not in p
+    ]
+    sane_path = ":".join(dict.fromkeys(priority_dirs + env_path_entries))
 
     # Build ProgramArguments array, including --profile when using a named profile
     prog_args = [
@@ -3463,6 +3467,8 @@ def generate_launchd_plist() -> str:
         <string>{venv_dir}</string>
         <key>HERMES_HOME</key>
         <string>{hermes_home}</string>
+        <key>HERMES_GATEWAY_SUPERVISOR</key>
+        <string>1</string>
     </dict>
 
     <key>LimitLoadToSessionType</key>

@@ -2180,6 +2180,37 @@ class TestProfileArg:
         assert "<string>Aqua</string>" in plist
         assert "<string>Background</string>" in plist
 
+    def test_launchd_plist_proves_supervisor_identity_to_worker_guard(
+        self, tmp_path, monkeypatch
+    ):
+        """launchd is a supervisor: without this env var the worker guard
+        refuses ``gateway run --replace`` (exit 78) whenever a live gateway
+        still holds the dispatcher lock, and KeepAlive crash-loops."""
+        home = tmp_path / ".hermes"
+        home.mkdir()
+        monkeypatch.setattr(gateway_cli, "get_hermes_home", lambda: home)
+        plist = gateway_cli.generate_launchd_plist()
+        assert (
+            "<key>HERMES_GATEWAY_SUPERVISOR</key>\n        <string>1</string>"
+            in plist
+        )
+
+    def test_launchd_plist_path_excludes_agent_sandbox_shims(self, monkeypatch):
+        """A plist generated from inside an agent shell must not capture the
+        brokered sandbox PATH dirs (they fail outside that execution)."""
+        monkeypatch.setenv(
+            "PATH",
+            "/usr/bin:/bin:"
+            "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/"
+            "cli/vendor/sandbox-center-runtime-kit/shim/brokered-bin:"
+            "/Applications/WorkBuddy.app/Contents/Resources/app.asar.unpacked/"
+            "cli/vendor/sandbox-center-runtime-kit/shim/safe-bin",
+        )
+        plist = gateway_cli.generate_launchd_plist()
+        assert "sandbox-center-runtime-kit" not in plist
+        assert "<string>/usr/bin</string>" not in plist  # PATH is one string
+        assert "/usr/bin:/bin" in plist
+
     def test_launchd_plist_path_uses_real_user_home_not_profile_home(self, tmp_path, monkeypatch):
         profile_dir = tmp_path / ".hermes" / "profiles" / "orcha"
         profile_dir.mkdir(parents=True)
