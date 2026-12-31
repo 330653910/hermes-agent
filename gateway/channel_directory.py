@@ -17,6 +17,24 @@ from utils import atomic_json_write
 logger = logging.getLogger(__name__)
 
 DIRECTORY_PATH = get_hermes_home() / "channel_directory.json"
+
+# One-shot flag: Slack users.conversations failing with missing_scope is a
+# permanent app-configuration condition, not a transient fault. Log the
+# fallback once per process instead of warning on every directory refresh.
+_SLACK_MISSING_SCOPE_LOGGED = False
+
+
+def _is_missing_scope_error(exc: Exception) -> bool:
+    """True when an SDK/HTTP error carries Slack's missing_scope marker."""
+    response = getattr(exc, "response", None)
+    if isinstance(response, dict):
+        return response.get("error") == "missing_scope"
+    if response is not None and hasattr(response, "get"):
+        try:
+            return response.get("error") == "missing_scope"
+        except Exception:
+            return False
+    return "missing_scope" in str(exc)
 # User-maintained friendly-name overlay. The directory is fully regenerated
 # from live adapters + session data on a timer, so hand-edits to
 # channel_directory.json don't survive. Aliases declared here are re-applied
@@ -208,6 +226,7 @@ async def _build_slack(adapter) -> List[Dict[str, Any]]:
     discovered from session history (IMs aren't useful to enumerate
     proactively).
     """
+    global _SLACK_MISSING_SCOPE_LOGGED  # noqa: F824
     team_clients = getattr(adapter, "_team_clients", None) or {}
     if not team_clients:
         return _build_from_sessions("slack")
@@ -247,6 +266,20 @@ async def _build_slack(adapter) -> List[Dict[str, Any]]:
                 if not cursor:
                     break
         except Exception as e:
+            # Slack apps provisioned with write-only scopes permanently fail
+            # users.conversations with missing_scope; retrying every refresh
+            # tick only floods the log. Detect it once and fall back to
+            # session-based discovery, which still resolves channel names.
+            if _is_missing_scope_error(e):
+                global _SLACK_MISSING_SCOPE_LOGGED  # noqa: F824
+                if not _SLACK_MISSING_SCOPE_LOGGED:
+                    _SLACK_MISSING_SCOPE_LOGGED = True
+                    logger.info(
+                        "Channel directory: Slack app lacks read scopes "
+                        "(channels:read/groups:read/im:read/mpim:read); "
+                        "using session-based discovery instead of listing"
+                    )
+                break
             logger.warning(
                 "Channel directory: failed to list Slack channels for team %s: %s",
                 team_id, e,
