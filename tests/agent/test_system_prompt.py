@@ -67,6 +67,16 @@ def _stable_prompt(agent):
         return build_system_prompt_parts(agent)["stable"]
 
 
+def _volatile_prompt(agent):
+    with (
+        patch("run_agent.load_soul_md", return_value=""),
+        patch("run_agent.build_nous_subscription_prompt", return_value=""),
+        patch("run_agent.build_environment_hints", return_value=""),
+        patch("run_agent.build_context_files_prompt", return_value=""),
+    ):
+        return build_system_prompt_parts(agent)["volatile"]
+
+
 class TestCodingContextBlock:
     def test_injected_when_active(self, monkeypatch, tmp_path):
         import subprocess
@@ -74,9 +84,16 @@ class TestCodingContextBlock:
         subprocess.run(["git", "-C", str(tmp_path), "init", "-q"], check=True)
         monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
         agent = _make_agent(valid_tool_names=["read_file"], platform="cli")
+        # Workspace-specific blocks (coding posture, profile hint) live in the
+        # VOLATILE tier: they differ per workspace/session, so keeping them in
+        # the stable tier would break the cross-session provider prefix cache
+        # right before the byte-identical context-files tier (AGENTS.md).
+        volatile = _volatile_prompt(agent)
+        assert "coding agent" in volatile
+        assert "Workspace" in volatile
         stable = _stable_prompt(agent)
-        assert "coding agent" in stable
-        assert "Workspace" in stable
+        assert "coding agent" not in stable
+        assert "Workspace" not in stable
 
     def test_absent_when_off(self, monkeypatch, tmp_path):
         import subprocess
@@ -87,7 +104,9 @@ class TestCodingContextBlock:
         # Drive the real path: force the resolved mode to "off" via config.
         with patch("agent.coding_context._coding_mode", return_value="off"):
             stable = _stable_prompt(agent)
+            volatile = _volatile_prompt(agent)
         assert "coding agent" not in stable
+        assert "coding agent" not in volatile
 
     def test_absent_without_tools(self, monkeypatch, tmp_path):
         import subprocess
@@ -96,3 +115,4 @@ class TestCodingContextBlock:
         monkeypatch.setenv("TERMINAL_CWD", str(tmp_path))
         agent = _make_agent(valid_tool_names=[], platform="cli")
         assert "coding agent" not in _stable_prompt(agent)
+        assert "coding agent" not in _volatile_prompt(agent)
