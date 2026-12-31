@@ -10583,9 +10583,12 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # immediately instead of incrementing by 1.
     crash_details: list[tuple[str, int, str, bool, str]] = []
     # (task_id, pid, claimer, protocol_violation, error_text)
+    # (task_id, profile, detail) — quota walls to record in the resource
+    # ledger after the txn (mirrors crash_details handling).
+    rate_limited_walls: list[tuple[str, str, str]] = []
     with write_txn(conn):
         rows = conn.execute(
-            "SELECT id, worker_pid, claim_lock, started_at FROM tasks "
+            "SELECT id, worker_pid, claim_lock, started_at, assignee FROM tasks "
             "WHERE status = 'running' AND worker_pid IS NOT NULL"
         ).fetchall()
         host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
@@ -10692,6 +10695,13 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
                         (error_text[:500], row["id"]),
                     )
                     rate_limited.append(row["id"])
+                    # Collect for post-txn ledger recording so the profile
+                    # that just hit the wall cools down for ALL pending
+                    # cards, not just this one (mirrors the worker-side
+                    # dead-end classifier, which already records here).
+                    rate_limited_walls.append(
+                        (row["id"], row["assignee"] or "", error_text)
+                    )
                 else:
                     crashed.append(row["id"])
                     crash_details.append(
@@ -10740,6 +10750,17 @@ def detect_crashed_workers(conn: sqlite3.Connection) -> list[str]:
     # Same side-channel for rate-limited requeues — these did NOT count a
     # failure and are NOT crashes, so they stay out of the ``crashed`` return.
     detect_crashed_workers._last_rate_limited = rate_limited  # type: ignore[attr-defined]
+    # Outside the main txn: record each quota wall in the resource ledger so
+    # the dispatcher's profile cooldown stops re-picking the wall-hitting
+    # profile for other ready cards. Failures here are best-effort — the
+    # task-level respawn guard still applies even if the ledger is busy.
+    for _tid, _profile, _err in rate_limited_walls:
+        if not _profile:
+            continue
+        try:
+            record_provider_quota_wall(_profile, detail=_err)
+        except Exception:
+            pass
     return crashed
 
 
@@ -11030,6 +11051,20 @@ def _independent_rate_handoff(conn, task_id, target):
     ).fetchone()
     if not last or last["outcome"] != "rate_limited" or not last["profile"] or last["profile"] == target:
         return False
+    # Burst cap: an early handoff is a cheap probe of ONE other quota group.
+    # If the task already burned ≥2 rate_limited runs inside the cooldown
+    # window, every remaining group is almost certainly walled too — stop
+    # probing and let the plain cooldown space the next attempt instead of
+    # sweeping the whole fleet in a one-minute burst.
+    window = _resolve_rate_limit_cooldown_seconds()
+    if window > 0:
+        rl_recent = conn.execute(
+            "SELECT COUNT(*) FROM task_runs WHERE task_id=? AND outcome='rate_limited' "
+            "AND ended_at IS NOT NULL AND ended_at >= ?",
+            (task_id, int(time.time()) - window),
+        ).fetchone()[0]
+        if rl_recent >= 2:
+            return False
     try:
         from hermes_cli.resource_eligibility import eligibility, pool_profiles, pool_quota_identity
         ledger = json.loads(_ledger_path().read_text())
