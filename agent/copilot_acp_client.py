@@ -165,6 +165,131 @@ def _extract_dynamic_suffix_xml_calls(
     return calls, spans
 
 
+# DeepSeek-family DSML native tool-call dialect.  The same shared ACP text
+# adapter serves every model in the pool; DeepSeek models emit tool calls as
+# DSML tags wrapped in full-width vertical-bar control tokens, e.g.
+#   <|DSML| calls> / <|DSML| invoke name="terminal"> / <|DSML| parameter ...>
+# (single or doubled full-width bars; the token may also decode as the
+# ``｜DSML｜`` special-token spelling, and the tag may carry the ``tool_`` prefix
+# or omit it).  Parsing is done after normalising those markers back to the
+# canonical XML shape, with the same whole-turn gate, whitelist, duplicate-key
+# and parameter-integrity fail-closed rules as every other dialect.
+_DSML_CONTROL_TOKEN = r"[｜|]+\s*(?:DSML|｜DSML｜)\s*[｜|]+"
+_DSML_OPEN_MARK_RE = re.compile(r"<\s*" + _DSML_CONTROL_TOKEN + r"\s*", re.IGNORECASE)
+_DSML_CLOSE_MARK_RE = re.compile(r"</\s*" + _DSML_CONTROL_TOKEN + r"\s*", re.IGNORECASE)
+_DSML_CALLS_OPEN_RE = re.compile(r"<\s*calls\s*>")
+_DSML_CALLS_CLOSE_RE = re.compile(r"</\s*calls\s*>")
+_DSML_INVOKE_RE = re.compile(r"<invoke\b([^>]*)>(.*?)</invoke>", re.DOTALL)
+_DSML_PARAM_RE = re.compile(r"<parameter\b([^>]*)>(.*?)</parameter>", re.DOTALL)
+_DSML_NAME_ATTR_RE = re.compile(r"""\bname\s*=\s*["']([^"']+)["']""")
+_DSML_STRING_ATTR_RE = re.compile(
+    r"""\bstring\s*=\s*["'](true|false)["']""", re.IGNORECASE
+)
+_DSML_PARAM_KEY_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+
+
+def _normalize_dsml_markup(text: str) -> str | None:
+    """Fold the DSML control-token markers back to canonical XML tags.
+
+    Returns None when *text* carries no DSML marker at all, so the helper
+    never touches ordinary prose or the other dialects.
+    """
+    if not isinstance(text, str) or not re.search(
+        _DSML_CONTROL_TOKEN, text, re.IGNORECASE
+    ):
+        return None
+    norm = _DSML_CLOSE_MARK_RE.sub("</", text)
+    norm = _DSML_OPEN_MARK_RE.sub("<", norm)
+    # `` calls`` / `` tool_calls`` -> canonical ``tool_calls`` envelope.
+    norm = _DSML_CALLS_OPEN_RE.sub("<tool_calls>", norm)
+    norm = _DSML_CALLS_CLOSE_RE.sub("</tool_calls>", norm)
+    return norm
+
+
+def _extract_dsml_xml_calls(
+    text: str, allowed: set[str] | frozenset[str]
+) -> tuple[list[SimpleNamespace], list[tuple[int, int]]]:
+    """Parse DSML tool calls under the shared whole-turn fail-closed gate.
+
+    The response must be exactly one ``<tool_calls>`` envelope holding one or
+    more ``<invoke name=...>`` blocks (or bare invokes with no prose at all).
+    Every tool name must be whitelisted, every ``<parameter>`` well formed with
+    unique keys, and ``string="false"`` values valid JSON. Any residue, unknown
+    tool, duplicate key, malformed value or mixed prose rejects the whole turn
+    so prose-adjacent DSML is never executed.
+    """
+    norm = _normalize_dsml_markup(text)
+    if norm is None:
+        return [], []
+    stripped = norm.strip()
+    if stripped.startswith("<tool_calls>"):
+        if not stripped.endswith("</tool_calls>"):
+            return [], []
+        inner = stripped[len("<tool_calls>"): -len("</tool_calls>")]
+    elif "<tool_calls>" in stripped or "</tool_calls>" in stripped:
+        return [], []
+    else:
+        inner = stripped
+
+    allowed_lower = {str(n).strip().lower() for n in allowed}
+    calls: list[SimpleNamespace] = []
+    cursor = 0
+    for inv in _DSML_INVOKE_RE.finditer(inner):
+        # Whole-turn / envelope interior integrity: no residue between calls.
+        if inner[cursor:inv.start()].strip():
+            return [], []
+        cursor = inv.end()
+        #
+        name_match = _DSML_NAME_ATTR_RE.search(inv.group(1))
+        if not name_match:
+            return [], []
+        name = name_match.group(1).strip().lower()
+        if not name or name not in allowed_lower:
+            return [], []
+        body = inv.group(2)
+        args: dict[str, Any] = {}
+        arg_cursor = 0
+        for pm in _DSML_PARAM_RE.finditer(body):
+            if body[arg_cursor:pm.start()].strip():
+                return [], []
+            arg_cursor = pm.end()
+            key_match = _DSML_NAME_ATTR_RE.search(pm.group(1))
+            if not key_match:
+                return [], []
+            key = key_match.group(1).strip()
+            if not _DSML_PARAM_KEY_RE.match(key) or key in args:
+                return [], []
+            flag_match = _DSML_STRING_ATTR_RE.search(pm.group(1))
+            is_string = (flag_match.group(1) if flag_match else "true").lower() == "true"
+            raw = html.unescape(pm.group(2))
+            if is_string:
+                args[key] = raw
+            else:
+                try:
+                    args[key] = json.loads(raw)
+                except Exception:
+                    return [], []
+        if body[arg_cursor:].strip():
+            return [], []
+        call_id = f"acp_dsml_call_{len(calls) + 1}"
+        calls.append(
+            SimpleNamespace(
+                id=call_id,
+                call_id=call_id,
+                response_item_id=None,
+                type="function",
+                function=SimpleNamespace(
+                    name=name, arguments=json.dumps(args, ensure_ascii=False)
+                ),
+            )
+        )
+    if inner[cursor:].strip() or not calls:
+        return [], []
+    # Accepted only as a whole-turn response; the caller sees an empty
+    # remainder because the span covers the complete text.
+    return calls, [(0, len(text))]
+
+
 # Stderr fingerprint of the deprecated `gh copilot` CLI extension
 # (https://github.blog/changelog/2025-09-25-upcoming-deprecation-of-gh-copilot-cli-extension).
 # We require BOTH the literal product name ("gh-copilot") AND a deprecation
@@ -322,6 +447,78 @@ def _permission_denied(message_id: Any) -> dict[str, Any]:
     }
 
 
+def _render_tool_call_blocks(tool_calls: Any) -> str:
+    """Re-render assistant *tool_calls* as canonical ``<tool_call>`` blocks.
+
+    Every ACP model shares one text protocol: the adapter rebuilds the whole
+    conversation into a single prompt and parses tool calls back out of the
+    reply text.  Historically the transcript dropped assistant messages whose
+    ``content`` was empty (all tool-call turns), so the model never saw a
+    single in-context example of the required ``<tool_call>{json}</tool_call>``
+    shape — it drifted to its own native dialect (DSML, prose, fenced JSON)
+    and the turn was scored as "plain text".  Replaying the recorded calls in
+    canonical form gives every model in the pool the same in-context format
+    sample and restores the call -> result causality.
+    """
+    if not isinstance(tool_calls, (list, tuple)):
+        return ""
+    blocks: list[str] = []
+    for idx, call in enumerate(tool_calls):
+        if call is None:
+            continue
+        if isinstance(call, dict):
+            fn = call.get("function")
+            raw_id = call.get("id")
+        else:
+            fn = getattr(call, "function", None)
+            raw_id = getattr(call, "id", None)
+        if fn is None:
+            continue
+        if isinstance(fn, dict):
+            name = fn.get("name")
+            arguments = fn.get("arguments", "{}")
+        else:
+            name = getattr(fn, "name", None)
+            arguments = getattr(fn, "arguments", "{}")
+        if not isinstance(name, str) or not name.strip():
+            continue
+        if not isinstance(arguments, str):
+            try:
+                arguments = json.dumps(arguments, ensure_ascii=False)
+            except Exception:
+                arguments = str(arguments)
+        call_id = raw_id if isinstance(raw_id, str) and raw_id.strip() else f"call_{idx + 1}"
+        payload = {
+            "id": call_id,
+            "type": "function",
+            "function": {"name": name.strip(), "arguments": arguments},
+        }
+        blocks.append(
+            "<tool_call>" + json.dumps(payload, ensure_ascii=False) + "</tool_call>"
+        )
+    return "\n".join(blocks)
+
+
+# Trailing recency anchor for the shared ACP text protocol.  The format rules
+# at the top of a long prompt lose to the final sentence
+# ("Continue the conversation ..."), which reads like chat; models answered in
+# prose/disds native markup and the adapter extracted 0 tool calls.  Repeating
+# the contract LAST keeps every model in the pool (GLM / DeepSeek / Hy / ...)
+# on the one canonical shape the parser accepts.
+_ACP_OUTPUT_CONTRACT = (
+    "OUTPUT CONTRACT (highest priority; overrides any conflicting instruction above): "
+    "Every reply MUST consist only of tool calls written as "
+    '<tool_call>{"id":"call_1","type":"function","function":{"name":"<tool_name>",'
+    '"arguments":"<JSON object encoded as a JSON string>"}}</tool_call> blocks — '
+    "no prose, no plans, no progress notes, no markdown, no code fences. "
+    "Do not use any other markup for tool calls (no DSML/｜DSML｜ tags, "
+    "no invoke/parameter tags, no XML-suffixed tags): anything else is treated "
+    "as plain text and discarded. After each Tool result, immediately emit the "
+    "next <tool_call> block. Finish only by calling kanban_complete or "
+    "kanban_block through the same <tool_call> format."
+)
+
+
 def _format_messages_as_prompt(
     messages: list[dict[str, Any]],
     model: str | None = None,
@@ -396,6 +593,9 @@ def _format_messages_as_prompt(
 
         content = message.get("content")
         rendered = _render_message_content(content)
+        rendered_calls = _render_tool_call_blocks(message.get("tool_calls"))
+        if rendered_calls:
+            rendered = f"{rendered}\n{rendered_calls}".strip() if rendered else rendered_calls
         if not rendered:
             continue
 
@@ -406,12 +606,18 @@ def _format_messages_as_prompt(
             "tool": "Tool",
             "context": "Context",
         }.get(role, role.title())
+        if role == "tool":
+            tool_name = message.get("name") or message.get("tool_name")
+            if isinstance(tool_name, str) and tool_name.strip():
+                label = f"Tool ({tool_name.strip()})"
         transcript.append(f"{label}:\n{rendered}")
 
     if transcript:
         sections.append("Conversation transcript:\n\n" + "\n\n".join(transcript))
 
     sections.append("Continue the conversation from the latest user request.")
+    if tools is not None and tools:
+        sections.append(_ACP_OUTPUT_CONTRACT)
     return "\n\n".join(section.strip() for section in sections if section and section.strip())
 
 
@@ -499,6 +705,17 @@ def _extract_tool_calls_from_text(
         if dyn_calls:
             extracted = dyn_calls
             consumed_spans = dyn_spans
+
+    # DeepSeek DSML native dialect: one shared adapter must accept every
+    # model's native dialect under the same whole-turn / whitelist /
+    # parameter-integrity fail-closed gate, not per-model prompt patches.
+    if not extracted:
+        dsml_calls, dsml_spans = _extract_dsml_xml_calls(
+            text, _NATIVE_XML_TOOL_NAMES | set(allowed_tool_names or ())
+        )
+        if dsml_calls:
+            extracted = dsml_calls
+            consumed_spans = dsml_spans
 
     # Hermes-native <tool_name>{...}</tool_name> fallback: only for known
     # tool names, so ordinary prose XML is never mistaken for a tool call.
