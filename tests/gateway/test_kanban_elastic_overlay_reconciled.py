@@ -371,12 +371,20 @@ def test_elastic_pressure_thresholds_only_shrink_and_recover(env, monkeypatch):
         conn, ceiling=None, board="default", pressure=_healthy_pressure()
     )
     assert base == 4 and "dispatch_hold" not in detail
-    # Unapproved implicit pressure gates are not invented (baseline contract).
+    # Unconfigured memory still scales down conservatively under REAL
+    # pressure (built-in MIN reduction) and recovers on a later tick when
+    # observations improve; UNKNOWN values never manufacture a reduction.
     low, _ = kw._b05_dispatch_capacity(
         conn, ceiling=None, board="default",
         pressure={**_healthy_pressure(), "memory": {"status": "OK", "available_percent": 0.3, "used_percent": 99.7}},
     )
-    assert low == 4
+    assert low == 1
+    # UNKNOWN memory never manufactures a reduction.
+    unknown, _ = kw._b05_dispatch_capacity(
+        conn, ceiling=None, board="default",
+        pressure={**_healthy_pressure(), "memory": {"status": "UNKNOWN", "available_percent": None}},
+    )
+    assert unknown == 4
     # Explicit Owner-approved threshold shrinks (MIN-only) and recovers next read.
     monkeypatch.setenv(
         "AROVA_B05_HOST_PRESSURE",

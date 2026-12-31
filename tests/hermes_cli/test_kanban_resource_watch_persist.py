@@ -318,3 +318,49 @@ def test_watch_tick_backup_holds_previous_snapshot_bytes(isolated):
     assert second["written"] is True
     assert backup.read_bytes() == first_bytes
     assert path.read_bytes() != first_bytes
+
+
+def test_persist_archives_static_discovery_out_of_tick_path(isolated):
+    """B-1: the static freeOfferDiscovery section moves to the sibling
+    archive on the first tick, the ledger shrinks, and a steady-state
+    tick does not rewrite an unchanged archive."""
+    path = _ledger(isolated)
+    payload = {"offers": [{"id": f"o{i}", "note": "x" * 64} for i in range(32)]}
+    current = json.loads(path.read_text())
+    current["freeOfferDiscovery"] = payload
+    path.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n")
+
+    first = kb.persist_resource_watch_snapshot(_detail(), now=1_800_000_000.0)
+    assert first["written"] is True
+    after = json.loads(path.read_text())
+    # The per-tick rewrite path no longer carries the static section.
+    assert "freeOfferDiscovery" not in after
+    archive = isolated / "kanban" / "resource-discovery.json"
+    assert archive.exists()
+    assert json.loads(archive.read_text())["freeOfferDiscovery"] == payload
+
+    archive_bytes = archive.read_bytes()
+    second = kb.persist_resource_watch_snapshot(_detail(), now=1_800_000_060.0)
+    assert second["written"] is True
+    # Steady-state tick leaves the unchanged archive byte-identical.
+    assert archive.read_bytes() == archive_bytes
+    assert "freeOfferDiscovery" not in json.loads(path.read_text())
+
+
+def test_persist_owner_discovery_edit_wins_and_rearchives(isolated):
+    """B-1: a later Owner ledger edit of freeOfferDiscovery is preserved
+    (never deleted) and replaces the archived copy."""
+    path = _ledger(isolated)
+    first = kb.persist_resource_watch_snapshot(_detail(), now=1_800_000_000.0)
+    assert first["written"] is True
+    archive = isolated / "kanban" / "resource-discovery.json"
+
+    edited = {"offers": [{"id": "owner-edited"}]}
+    current = json.loads(path.read_text())
+    current["freeOfferDiscovery"] = edited
+    path.write_text(json.dumps(current, ensure_ascii=False, indent=2) + "\n")
+
+    second = kb.persist_resource_watch_snapshot(_detail(), now=1_800_000_060.0)
+    assert second["written"] is True
+    assert "freeOfferDiscovery" not in json.loads(path.read_text())
+    assert json.loads(archive.read_text())["freeOfferDiscovery"] == edited

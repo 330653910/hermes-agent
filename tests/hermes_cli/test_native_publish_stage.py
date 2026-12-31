@@ -33,6 +33,17 @@ export function publishB05Artifact(payload) {
 """
 
 
+REFUSING_STUB = r"""
+import { appendFileSync } from 'node:fs';
+export function publishB05Artifact(payload) {
+  appendFileSync(process.env.STAGE_CALL_LOG, payload.taskId + '\n');
+  const error = new Error('prior delivery is not current');
+  error.code = 'PUBLISH_PRIOR_DELIVERY_NOT_CURRENT';
+  throw error;
+}
+"""
+
+
 def git(cwd, *args):
     return subprocess.check_output(["/usr/bin/git", "-C", str(cwd), *args], text=True).strip()
 
@@ -67,6 +78,7 @@ def stage_env(tmp_path, monkeypatch):
     monkeypatch.setattr(kb, "NATIVE_ORDER_WORKSPACE_ROOT", str(root))
     monkeypatch.setattr(kb, "_NATIVE_ORDER_WORKSPACE_REL", str(root))
     monkeypatch.delenv("HERMES_NATIVE_PUBLISH_STAGE", raising=False)
+    monkeypatch.setattr(kb, "_NATIVE_PUBLISH_REFUSALS", {})
     return root
 
 
@@ -79,6 +91,19 @@ def repo(tmp_path):
     git(repo, "config", "user.email", "fixture@example.invalid")
     (repo / "scripts").mkdir()
     (repo / "scripts" / "arova-b05-publish-v0.mjs").write_text(STUB_PUBLISHER)
+    (repo / "scripts" / "note.test.mjs").write_text(
+        "import test from 'node:test';\n"
+        "import assert from 'node:assert/strict';\n"
+        "import { readFileSync } from 'node:fs';\n"
+        "test('note artifact', () => {\n"
+        "  assert.equal(readFileSync('docs/note.md', 'utf8'), 'artifact 0\\n');\n"
+        "});\n"
+    )
+    (repo / "scripts" / "fail.test.mjs").write_text(
+        "import test from 'node:test';\n"
+        "import assert from 'node:assert/strict';\n"
+        "test('always fails', () => { assert.equal(1, 0); });\n"
+    )
     (repo / "docs").mkdir()
     (repo / "docs" / "note.md").write_text("base\n")
     git(repo, "add", "-A")
@@ -93,7 +118,7 @@ def repo(tmp_path):
 def make_body(ws, base, *, publish="MAIN"):
     return "\n".join([
         "GOAL: publish stage fixture",
-        "PASS: python3 scripts/test_note.py",
+        "PASS: node --test scripts/note.test.mjs",
         "allowed_paths=" + ALLOWED,
         "publish=" + publish,
         "data_scope=ORDINARY_NON_SENSITIVE",
@@ -138,9 +163,9 @@ def publish_equivalent_on_main(repo, content="artifact 0\n"):
     return published
 
 
-def seed_blocked(conn, ws, base, *, reason=None, title="Native order publish fixture"):
+def seed_blocked(conn, ws, base, *, reason=None, title="Native order publish fixture", body=None):
     task_id = kb.create_task(
-        conn, id=TASK, title=title, body=make_body(ws, base),
+        conn, id=TASK, title=title, body=body or make_body(ws, base),
         assignee="worker-a", workspace_kind="dir", workspace_path=str(ws),
         status="blocked", max_retries=2,
     )
@@ -264,6 +289,112 @@ def test_stage_refuses_unverified_publication(conn, stage_env, repo):
     seed_blocked(conn, ws, base)
     assert kb._native_publish_requalified_stage(conn, limit=1) == []
     assert conn.execute("SELECT status FROM tasks WHERE id=?", (TASK,)).fetchone()["status"] == "blocked"
+
+
+def test_receipt_only_completion_passes_gate_without_worker(conn, stage_env, repo):
+    ws, base = create_worktree(repo, stage_env)
+    published = publish_equivalent_on_main(repo)
+    git(ws, "fetch", "-q", "origin", "main")
+    task_id, run_id = seed_blocked(conn, ws, base)
+    assert kb._native_publish_requalified_stage(conn, limit=1) == [task_id]
+    claimed = kb.claim_task(conn, task_id, ttl_seconds=60, claimer="fixture")
+    assert claimed is not None and getattr(claimed, "_receipt_only", False) is True
+
+    kb._native_receipt_only_complete(task_id)
+
+    row = conn.execute(
+        "SELECT status, result FROM tasks WHERE id=?", (task_id,)).fetchone()
+    assert row["status"] == "done"
+    latest_run = conn.execute(
+        "SELECT status, outcome FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+        (task_id,)).fetchone()
+    assert latest_run["status"] == "done" and latest_run["outcome"] == "completed"
+    kinds = [r["kind"] for r in conn.execute(
+        "SELECT kind FROM task_events WHERE task_id=? ORDER BY id", (task_id,))]
+    assert "acceptance_passed" in kinds and "completed" in kinds
+    assert "spawned" not in kinds
+    assert "publish_commit=" + published in (row["result"] or "")
+
+
+def test_receipt_only_spawn_is_deterministic_runner(
+        conn, stage_env, repo, monkeypatch):
+    ws, base = create_worktree(repo, stage_env)
+    publish_equivalent_on_main(repo)
+    git(ws, "fetch", "-q", "origin", "main")
+    task_id, _ = seed_blocked(conn, ws, base)
+    assert kb._native_publish_requalified_stage(conn, limit=1) == [task_id]
+    claimed = kb.claim_task(conn, task_id, ttl_seconds=60, claimer="fixture")
+    assert claimed is not None and getattr(claimed, "_receipt_only", False) is True
+
+    captured = {}
+
+    class FakePopen:
+        def __init__(self, cmd, **kwargs):
+            captured["cmd"] = list(cmd)
+            captured["kwargs"] = kwargs
+            self.pid = 4242
+
+    monkeypatch.setattr(kb.subprocess, "Popen", FakePopen)
+    assert kb._default_spawn(claimed, str(ws), board="default") == 4242
+    cmd = captured["cmd"]
+    assert cmd[0] == kb.sys.executable
+    assert cmd[2] == kb._RECEIPT_COMPLETION_SCRIPT
+    assert cmd[-1] == task_id and "chat" not in cmd and "-p" not in cmd
+    child_env = captured["kwargs"]["env"]
+    assert child_env["HERMES_KANBAN_TASK"] == task_id
+    assert child_env["HERMES_KANBAN_RUN_ID"] == str(claimed.current_run_id)
+    assert child_env["HERMES_KANBAN_DB"].endswith(".db")
+    assert captured["kwargs"]["start_new_session"] is True
+
+
+def test_receipt_only_completion_blocks_when_gate_refuses(conn, stage_env, repo):
+    ws, base = create_worktree(repo, stage_env)
+    publish_equivalent_on_main(repo)
+    git(ws, "fetch", "-q", "origin", "main")
+    body = make_body(ws, base).replace(
+        "PASS: node --test scripts/note.test.mjs",
+        "PASS: node --test scripts/fail.test.mjs",
+    )
+    task_id, _ = seed_blocked(conn, ws, base, body=body)
+    assert kb._native_publish_requalified_stage(conn, limit=1) == [task_id]
+    claimed = kb.claim_task(conn, task_id, ttl_seconds=60, claimer="fixture")
+    assert claimed is not None and getattr(claimed, "_receipt_only", False) is True
+
+    kb._native_receipt_only_complete(task_id)
+    row = conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()
+    assert row["status"] == "blocked"
+    blocked = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='blocked' ORDER BY id DESC LIMIT 1",
+        (task_id,)).fetchone()
+    assert "native receipt completion refused" in json.loads(blocked["payload"])["reason"]
+    kinds = [r["kind"] for r in conn.execute(
+        "SELECT kind FROM task_events WHERE task_id=? ORDER BY id", (task_id,))]
+    assert "completion_blocked_acceptance" in kinds and "acceptance_passed" not in kinds
+
+
+def test_stage_backs_off_after_publisher_refusal(conn, stage_env, repo, monkeypatch):
+    ws, base = create_worktree(repo, stage_env)
+    publish_equivalent_on_main(repo)
+    git(ws, "fetch", "-q", "origin", "main")
+    seed_blocked(conn, ws, base)
+    log = repo.parent / "stage-calls.log"
+    monkeypatch.setenv("STAGE_CALL_LOG", str(log))
+    (repo / "scripts" / "arova-b05-publish-v0.mjs").write_text(REFUSING_STUB)
+
+    assert kb._native_publish_requalified_stage(conn, limit=1) == []
+    assert log.read_text().splitlines() == [TASK]
+    assert conn.execute("SELECT status FROM tasks WHERE id=?", (TASK,)).fetchone()["status"] == "blocked"
+
+    # The next tick inside the cooldown must not call the publisher again.
+    assert kb._native_publish_requalified_stage(conn, limit=1) == []
+    assert log.read_text().splitlines() == [TASK]
+
+    # Once the cooldown expires the refusal is re-evaluated, not permanent.
+    head = git(ws, "rev-parse", "HEAD")
+    code, _ = kb._NATIVE_PUBLISH_REFUSALS[(TASK, head)]
+    kb._NATIVE_PUBLISH_REFUSALS[(TASK, head)] = (code, 0.0)
+    (repo / "scripts" / "arova-b05-publish-v0.mjs").write_text(STUB_PUBLISHER)
+    assert kb._native_publish_requalified_stage(conn, limit=1) == [TASK]
 
 
 def test_stage_can_be_disabled(conn, stage_env, repo, monkeypatch):

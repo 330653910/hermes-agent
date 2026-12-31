@@ -3670,6 +3670,12 @@ def _verify_native_main_receipt(task, acceptance):
 # ---------------------------------------------------------------------------
 _NATIVE_PUBLISH_STAGE_ENV = 'HERMES_NATIVE_PUBLISH_STAGE'
 _NATIVE_PUBLISH_STAGE_EVENT = 'publish_requalified'
+# After the authorized publisher refuses a verified artifact, the stage backs
+# off for the same (task, head) instead of retrying the publisher every tick.
+# Refusals are fail-closed and only re-evaluated after the cooldown or a
+# gateway restart, so a later repair can still requalify the order.
+_NATIVE_PUBLISH_REFUSAL_COOLDOWN = 900
+_NATIVE_PUBLISH_REFUSALS: dict = {}
 _NATIVE_PUBLISH_STAGE_NOISE = (
     'heartbeat', 'commented', 'spawned', 'reassigned', 'investigation_requested',
     'claim_preflight_deferred', 'unblock_deferred', 'publish_deferred',
@@ -3969,9 +3975,10 @@ def _native_publish_stage_publish(conn, state):
     except ValueError:
         verdict = {}
     if proc.returncode != 0 or verdict.get('ok') is not True:
+        code = str(verdict.get('error') or 'PUBLISH_FAILED')[:80]
+        _NATIVE_PUBLISH_REFUSALS[(task_id, state['head'])] = (code, time.time())
         _log.warning(
-            'native publish stage: %s publisher refused (%s)',
-            task_id, str(verdict.get('error') or 'PUBLISH_FAILED')[:80],
+            'native publish stage: %s publisher refused (%s)', task_id, code,
         )
         return None
     delivery = verdict.get('delivery') or {}
@@ -4031,6 +4038,9 @@ def _native_publish_requalified_stage(conn, *, limit: int = 1) -> list[str]:
             state = _native_publish_stage_candidate(conn, row)
             if state is None:
                 continue
+            refused = _NATIVE_PUBLISH_REFUSALS.get((state['task_id'], state['head']))
+            if refused and time.time() - refused[1] < _NATIVE_PUBLISH_REFUSAL_COOLDOWN:
+                continue
             task_id = _native_publish_stage_publish(conn, state)
         except Exception:
             _log.exception('native publish stage: %s failed', _task_field(row, 'id'))
@@ -4038,6 +4048,59 @@ def _native_publish_requalified_stage(conn, *, limit: int = 1) -> list[str]:
         if task_id:
             requalified.append(task_id)
     return requalified
+
+
+def _native_receipt_only_complete(task_id: str) -> None:
+    """Complete one receipt-only claimed order through the real gate.
+
+    Runs in a detached deterministic subprocess spawned for the claim; it
+    never invents evidence. The publication proof was consumed by
+    :func:`claim_task`. On a gate refusal the order is blocked with the
+    exact refusal code, mirroring what the receipt-only worker would do.
+    """
+    with connect_closing() as conn:
+        row = conn.execute(
+            "SELECT status, current_run_id FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if row is None or row['status'] != 'running' or row['current_run_id'] is None:
+            return
+        run_id = row['current_run_id']
+        event = conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? "
+            "ORDER BY id DESC LIMIT 1", (task_id, _NATIVE_PUBLISH_STAGE_EVENT),
+        ).fetchone()
+        payload = _contract_event_payload(event) or {}
+        published = str(payload.get('published_head') or '')
+        head = str(payload.get('head') or '')
+        summary = (
+            'Native publish stage receipt: the authorized publisher published '
+            f'{task_id} to main at {published}; the completion gate re-ran the '
+            'declared verification on that published main commit.'
+        )
+        try:
+            ok = complete_task(
+                conn, task_id, result=summary, summary=summary,
+                metadata={
+                    'native_publish_stage': True,
+                    'published_head': published,
+                    'tested_workspace_commit': head,
+                    'receipt_verification_only': True,
+                },
+                expected_run_id=run_id,
+            )
+        except Exception as exc:
+            code = getattr(exc, 'code', None) or type(exc).__name__
+            _log.warning('receipt completion %s refused (%s)', task_id, code)
+            block_task(
+                conn, task_id, expected_run_id=run_id,
+                reason=f'native receipt completion refused: {code}',
+            )
+            return
+        if not ok:
+            block_task(
+                conn, task_id, expected_run_id=run_id,
+                reason='native receipt completion refused: complete_task returned false',
+            )
 
 
 def _native_publish_requalified_proof(conn, task_id, task):
@@ -10166,6 +10229,30 @@ def heartbeat_worker(
     return True
 
 
+def _default_max_runtime_seconds() -> "Optional[int]":
+    """Default runtime bound for running tasks with no explicit limit.
+
+    A3 (2026-12-31): ``max_runtime_seconds`` used to be strictly opt-in per
+    task, so a wedged worker could hold a scarce slot indefinitely (a real
+    6h+ Run on 2026-12-31 starved the dispatcher of its only healthy pool).
+    Default 14400s (4h); a task's explicit value always wins. Set
+    ``AROVA_KANBAN_DEFAULT_MAX_RUNTIME_SECONDS`` to a positive number to
+    override, or to ``0``/a negative number to disable the default bound
+    entirely (explicit per-task limits are still enforced either way).
+    Timed-out tasks drop back to ``ready`` and re-spawn from their persisted
+    workspace — the same lossless-continuation contract as explicit limits.
+    """
+    default = 14400
+    raw = os.environ.get("AROVA_KANBAN_DEFAULT_MAX_RUNTIME_SECONDS", "").strip()
+    if raw:
+        try:
+            value = int(float(raw))
+        except (TypeError, ValueError):
+            return default
+        return value if value > 0 else None
+    return default
+
+
 def enforce_max_runtime(
     conn: sqlite3.Connection,
     *,
@@ -10182,31 +10269,53 @@ def enforce_max_runtime(
     Runs host-local: only tasks claimed by this host are candidates
     (same reasoning as ``detect_crashed_workers``). ``signal_fn`` is a
     test hook; defaults to ``os.kill`` on POSIX.
+
+    Tasks without an explicit ``max_runtime_seconds`` fall back to
+    ``_default_max_runtime_seconds()`` (4h; env-overridable, ``0``
+    disables) so a wedged worker cannot hold a slot indefinitely.
     """
     import signal
     timed_out: list[str] = []
     now = int(time.time())
     host_prefix = f"{_claimer_id().split(':', 1)[0]}:"
+    default_limit = _default_max_runtime_seconds()
 
-    rows = conn.execute(
-        "SELECT t.id, t.worker_pid, "
-        "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
-        "       t.max_runtime_seconds, t.claim_lock "
-        "FROM tasks t "
-        "LEFT JOIN task_runs r ON r.id = t.current_run_id "
-        "WHERE t.status = 'running' AND t.max_runtime_seconds IS NOT NULL "
-        "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
-        "  AND t.worker_pid IS NOT NULL"
-    ).fetchall()
+    if default_limit is not None:
+        rows = conn.execute(
+            "SELECT t.id, t.worker_pid, "
+            "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
+            "       t.max_runtime_seconds, t.claim_lock "
+            "FROM tasks t "
+            "LEFT JOIN task_runs r ON r.id = t.current_run_id "
+            "WHERE t.status = 'running' "
+            "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
+            "  AND t.worker_pid IS NOT NULL"
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            "SELECT t.id, t.worker_pid, "
+            "       COALESCE(r.started_at, t.started_at) AS active_started_at, "
+            "       t.max_runtime_seconds, t.claim_lock "
+            "FROM tasks t "
+            "LEFT JOIN task_runs r ON r.id = t.current_run_id "
+            "WHERE t.status = 'running' AND t.max_runtime_seconds IS NOT NULL "
+            "  AND COALESCE(r.started_at, t.started_at) IS NOT NULL "
+            "  AND t.worker_pid IS NOT NULL"
+        ).fetchall()
     for row in rows:
         lock = row["claim_lock"] or ""
         if not lock.startswith(host_prefix):
             continue
+        limit_seconds = row["max_runtime_seconds"]
+        if limit_seconds is None:
+            if default_limit is None:
+                continue
+            limit_seconds = default_limit
         # Runtime is per attempt, not lifetime-of-task. ``tasks.started_at``
         # intentionally records the first time a task ever started, so retries
         # must be measured from the active task_runs row when present.
         elapsed = now - int(row["active_started_at"])
-        if elapsed < int(row["max_runtime_seconds"]):
+        if elapsed < int(limit_seconds):
             continue
 
         pid = int(row["worker_pid"])
@@ -10250,13 +10359,14 @@ def enforce_max_runtime(
                 payload = {
                     "pid": pid,
                     "elapsed_seconds": int(elapsed),
-                    "limit_seconds": int(row["max_runtime_seconds"]),
+                    "limit_seconds": int(limit_seconds),
+                    "default_limit_applied": row["max_runtime_seconds"] is None,
                     "sigkill": killed,
                 }
                 run_id = _end_run(
                     conn, tid,
                     outcome="timed_out", status="timed_out",
-                    error=f"elapsed {int(elapsed)}s > limit {int(row['max_runtime_seconds'])}s",
+                    error=f"elapsed {int(elapsed)}s > limit {int(limit_seconds)}s",
                     metadata=payload,
                 )
                 _append_event(
@@ -10271,7 +10381,7 @@ def enforce_max_runtime(
         if cur.rowcount == 1:
             _record_task_failure(
                 conn, tid,
-                error=f"elapsed {int(elapsed)}s > limit {int(row['max_runtime_seconds'])}s",
+                error=f"elapsed {int(elapsed)}s > limit {int(limit_seconds)}s",
                 outcome="timed_out",
                 release_claim=False,
                 end_run=False,
@@ -12127,6 +12237,20 @@ def _ledger_path() -> Path:
     return kanban_home() / "kanban" / "resource-state.json"
 
 
+def _discovery_path() -> Path:
+    """Sibling archive for the ledger's static ``freeOfferDiscovery`` section.
+
+    B-1 (2026-12-31): that ~283KB section is static discovery data with zero
+    runtime consumers, yet the 60s observation tick re-serialized it under
+    the ledger lock on every write. The archive file is owned by the same
+    single writer (``persist_resource_watch_snapshot``) under the same
+    ``resource-state.json.lock`` — it is the same ledger's static section,
+    physically split, not a second state account. Owner ledger edits always
+    win and are re-archived on the next tick; data is never deleted.
+    """
+    return _ledger_path().with_name("resource-discovery.json")
+
+
 def record_provider_quota_wall(
     profile: str, detail: str = "", *, cooldown_seconds: int = _QUOTA_COOLDOWN_SECONDS,
 ) -> bool:
@@ -12383,6 +12507,45 @@ def persist_resource_watch_snapshot(detail: Any, *, now: Optional[float] = None)
             ledger["updated_by"] = "gateway-resource-watch-tick-v1"
             ledger["hostResourceObservation"] = watch["hostResourceObservation"]
             ledger["resourceWatch"] = watch
+            # B-1 (2026-12-31): migrate the static freeOfferDiscovery section
+            # out of the per-tick rewrite path. The archive file is rewritten
+            # only when its content actually changes, so steady-state ticks
+            # serialize ~100KB of observation lanes instead of ~380KB. If the
+            # archive write fails, put the section back rather than lose it.
+            discovery = ledger.pop("freeOfferDiscovery", None)
+            if discovery is not None:
+                discovery_text = (
+                    json.dumps(
+                        {"freeOfferDiscovery": discovery},
+                        ensure_ascii=False, indent=2,
+                    )
+                    + "\n"
+                )
+                try:
+                    discovery_path = _discovery_path()
+                    try:
+                        unchanged = (
+                            discovery_path.read_text(encoding="utf-8")
+                            == discovery_text
+                        )
+                    except (OSError, UnicodeError):
+                        unchanged = False
+                    if not unchanged:
+                        import stat as stat_module
+                        try:
+                            discovery_mode = stat_module.S_IMODE(
+                                path.stat().st_mode
+                            )
+                        except OSError:
+                            discovery_mode = 0o644
+                        dtmp = discovery_path.with_name(
+                            discovery_path.name + f".tmp.{os.getpid()}"
+                        )
+                        dtmp.write_text(discovery_text, encoding="utf-8")
+                        os.chmod(dtmp, discovery_mode)
+                        os.replace(dtmp, discovery_path)
+                except OSError:
+                    ledger["freeOfferDiscovery"] = discovery
             info = path.stat()
             text = json.dumps(ledger, ensure_ascii=False, indent=2) + "\n"
             tmp = path.with_name(path.name + f".tmp.watch.{os.getpid()}")
@@ -13186,7 +13349,37 @@ def _b05_pool_dispatch_limits(
         if profile in conflicted:
             info["available"] = 0
     _exclude_exhausted_round(limits)
+    _prefer_l1_free_capacity(limits)
     return limits
+
+
+def _prefer_l1_free_capacity(limits):
+    """Free-first dispatch: wait for free L1 instead of spilling to paid L2.
+
+    Unified resource policy (tierPolicy.freeFirst, L1 FREE = DEFAULT_PREFERRED,
+    L2 prepaid = AUTOMATIC_FALLBACK_WHEN_L1_UNAVAILABLE): as long as ANY
+    healthy L1 free pool exists this tick -- spare slot or merely busy -- the
+    L2/L3 tier is held at zero availability. Paid credits are only touched
+    when every L1 free pool is truly unavailable (cooling / red / detached),
+    i.e. the free lane is broken, not merely queued. A task that was assigned
+    (or left sticky-assigned) to an L2 profile while L1 was cooling therefore
+    stops draining paid credits the moment L1 recovers: zeroing the paid
+    tier's availability lets the existing dispatch path treat it as
+    pool-blocked and re-select the green L1 default-pool member for the same
+    card, without ever touching a running worker.
+    """
+    if not isinstance(limits, dict):
+        return
+    if any(
+        isinstance(info, dict) and int(info.get("tier_rank") or 0) == 0
+        for info in limits.values()
+    ):
+        for info in limits.values():
+            if not isinstance(info, dict):
+                continue
+            if int(info.get("tier_rank") or 0) > 0 and int(info.get("available") or 0) > 0:
+                info["available"] = 0
+                info["blocked_reason"] = "L1_FREE_POOL_HEALTHY"
 
 
 def _exclude_exhausted_round(limits):
@@ -13923,7 +14116,18 @@ def _dispatch_once_locked(
         # original id, workspace and contract are preserved.
         _blocked_reason = _blocked_profiles.get(row_assignee)
         if not _blocked_reason and not _has_slot(row_assignee):
-            _blocked_reason = "quota pool at capacity"
+            # Name the specific pool cap when that is the reason: the shared
+            # account quota of THIS pool is exhausted, which is actionable
+            # information, not a vague "quota pool at capacity". (Only
+            # profiles with a ledger limit entry can fail _has_slot.)
+            _limited = _pool_limits.get(row_assignee)
+            if _limited is not None:
+                _blocked_reason = (
+                    f"pool {_limited['pool_id']} concurrency cap "
+                    f"{_limited['cap']} reached"
+                )
+            else:
+                _blocked_reason = "quota pool at capacity"
         if _blocked_reason:
             # Only interchangeable members of the operator's default pool may
             # be re-selected. An explicit assignment outside that pool keeps
@@ -14802,6 +15006,59 @@ def _inject_worker_keychain_credentials(env: dict, hermes_home: Optional[str]) -
         _log.info("kanban worker: resolved %s from macOS Keychain", name)
 
 
+_RECEIPT_COMPLETION_SCRIPT = (
+    "import sys; sys.path.insert(0, sys.argv[1]); "
+    "from hermes_cli.kanban_db import _native_receipt_only_complete as run; "
+    "run(sys.argv[2])"
+)
+
+
+def _spawn_receipt_completion(
+    task: Task, workspace: str, *, board: Optional[str] = None,
+) -> Optional[int]:
+    """Spawn a deterministic completion runner for a receipt-only claim.
+
+    A receipt-only claim exists only to call ``kanban_complete`` once so the
+    completion gate can re-run the declared tests on the published main
+    commit. A detached subprocess does that without a model round trip or a
+    provider route, and survives a gateway restart mid-gate.
+    """
+    import subprocess
+
+    env = dict(os.environ)
+    env["HERMES_KANBAN_TASK"] = task.id
+    if task.current_run_id is not None:
+        env["HERMES_KANBAN_RUN_ID"] = str(task.current_run_id)
+    env["HERMES_KANBAN_DB"] = str(kanban_db_path(board=board))
+    env["HERMES_KANBAN_WORKSPACES_ROOT"] = str(workspaces_root(board=board))
+    env["HERMES_KANBAN_BOARD"] = _normalize_board_slug(board) or get_current_board()
+    if task.tenant:
+        env["HERMES_TENANT"] = task.tenant
+    repo_root = str(Path(__file__).resolve().parent.parent)
+    cmd = [sys.executable, "-c", _RECEIPT_COMPLETION_SCRIPT, repo_root, task.id]
+    log_dir = worker_logs_dir(board=board)
+    log_dir.mkdir(parents=True, exist_ok=True)
+    log_path = log_dir / f"{task.id}.log"
+    rotate_bytes, backup_count = worker_log_rotation_config()
+    _rotate_worker_log(log_path, rotate_bytes, backup_count)
+    log_f = open(log_path, "ab")
+    try:
+        proc = subprocess.Popen(  # noqa: S603 -- fixed argv, no model/chat command
+            cmd,
+            cwd=workspace if os.path.isdir(workspace) else None,
+            stdin=subprocess.DEVNULL,
+            stdout=log_f,
+            stderr=subprocess.STDOUT,
+            env=env,
+            start_new_session=True,
+            creationflags=subprocess.CREATE_NO_WINDOW if _IS_WINDOWS else 0,
+        )
+    except OSError:
+        log_f.close()
+        raise
+    return proc.pid
+
+
 def _default_spawn(
     task: Task,
     workspace: str,
@@ -14829,11 +15086,9 @@ def _default_spawn(
     profile_arg = normalize_profile_name(task.assignee)
 
     receipt_only = getattr(task, '_receipt_only', False) is True
-    prompt = f"work kanban task {task.id}"
     if receipt_only:
-        prompt += (". Receipt verification only. Call kanban_complete for this original task. "
-                   "If the gate refuses, use kanban_block with the exact failure. "
-                   "No edits, git operations, new tasks, assignment or implementation.")
+        return _spawn_receipt_completion(task, workspace, board=board)
+    prompt = f"work kanban task {task.id}"
     env = dict(os.environ)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml

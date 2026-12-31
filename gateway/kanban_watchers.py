@@ -646,6 +646,31 @@ def _b05_apply_shared_group_context(record: dict, info: dict) -> None:
         record["qualified"] = record["effective"] > 0
 
 
+def _b05_apply_free_first_hold(rows: "list[dict]", ranks: "dict[str, int]") -> None:
+    """Free-first projection: while ANY healthy L1 free channel projects
+    capacity, L2/L3 paid channels project zero (HELD_BY_FREE_FIRST).
+
+    Mirrors ``kanban_db._prefer_l1_free_capacity`` so the published snapshot
+    never advertises a paid seat the dispatcher is actually holding back.
+    Mutates ``rows`` in place; a paid channel is released again only when
+    no L1 free pool projects capacity (all cooling / red / detached).
+    """
+    if not rows:
+        return
+    if not any(
+        int(row.get("effective") or 0) > 0 and int(ranks.get(row.get("id"), 0)) == 0
+        for row in rows
+    ):
+        return
+    for row in rows:
+        if int(ranks.get(row.get("id"), 0)) > 0 and int(row.get("effective") or 0) > 0:
+            row["effective"] = 0
+            row["light"] = "RED"
+            row["qualified"] = False
+            row["qualification"] = "HELD_BY_FREE_FIRST"
+            row["unavailableReason"] = "L1_FREE_POOL_HEALTHY"
+
+
 def _b05_exact_channel_projections(
     ledger: "Optional[dict]", now: "Optional[float]" = None
 ) -> "list[dict]":
@@ -667,6 +692,13 @@ def _b05_exact_channel_projections(
     group_ctx = _b05_shared_group_context(ledger, current)
     rows = []
     seen = set()
+    ranks: "dict[str, int]" = {}
+    try:
+        from hermes_cli import kanban_db as _kb
+        for pool in candidates:
+            ranks[pool["id"]] = _kb._b05_pool_tier_rank(pool)
+    except Exception:
+        ranks = {}
     for pool in candidates:
         pool_id = pool["id"]
         if pool_id in seen:
@@ -679,6 +711,7 @@ def _b05_exact_channel_projections(
         if info is not None:
             _b05_apply_shared_group_context(record, info)
         rows.append(record)
+    _b05_apply_free_first_hold(rows, ranks)
     return rows
 
 
@@ -2495,6 +2528,7 @@ class GatewayKanbanWatchersMixin:
         HEALTH_WINDOW = 6
         bad_ticks = 0
         last_warn_at = 0
+        last_capacity_info_at = 0
         # Avoid hot-looping corrupt-looking board DBs, but do not suppress
         # same-fingerprint retries forever: transient WAL/open races can
         # surface as "database disk image is malformed" for one tick.
@@ -2528,6 +2562,51 @@ class GatewayKanbanWatchersMixin:
             )
 
         _last_dispatch_cap: "Optional[int]" = None
+        # A1/A2 (2026-12-31): sticky per-tick capacity picture for health
+        # telemetry. ``_last_capacity_closed`` records that this tick's
+        # effective spawn capacity was deliberately zero (all pools
+        # cooling/empty, or a fail-closed ledger hold) — zero spawn is then
+        # the designed behavior, not a dispatcher health failure.
+        _last_capacity_closed: bool = False
+        _last_capacity_note: str = ""
+
+        def _b05_capacity_note(
+            detail: "Optional[dict]", cap: int, mode: str
+        ) -> str:
+            """Compact one-line decline summary from the tick's own detail."""
+            if not isinstance(detail, dict):
+                return f"mode={mode} slots={cap}"
+            binding = detail.get("binding_cap")
+            parts: "list[str]" = [f"mode={mode}", f"slots={cap}"]
+            if isinstance(binding, dict):
+                for key in ("pool_slots", "demand", "isolation_capacity",
+                            "write_domain_capacity"):
+                    if binding.get(key) is not None:
+                        parts.append(f"{key}={binding.get(key)}")
+                if binding.get("demand_unknown"):
+                    parts.append("demand_unknown=True")
+            hold = detail.get("dispatch_hold")
+            if hold:
+                hold_reason = (
+                    hold.get("reason") if isinstance(hold, dict) else hold
+                )
+                parts.append(f"hold={hold_reason}")
+            elastic = detail.get("elastic_concurrency")
+            if isinstance(elastic, dict) and elastic:
+                bucket_bits = []
+                for key, state in sorted(elastic.items())[:4]:
+                    if isinstance(state, dict):
+                        bucket_bits.append(
+                            f"{key}:{state.get('limit', '?')}"
+                            + (
+                                f"/wall={state.get('last_wall')}"
+                                if state.get("last_wall")
+                                else ""
+                            )
+                        )
+                if bucket_bits:
+                    parts.append("elastic=[" + ",".join(bucket_bits) + "]")
+            return " ".join(parts)
 
         def _tick_once_for_board(slug: str) -> "Optional[object]":
             """Run one dispatch_once for a specific board.
@@ -2539,6 +2618,7 @@ class GatewayKanbanWatchersMixin:
             connection handle or accidentally claim across each other.
             """
             nonlocal _last_dispatch_cap
+            nonlocal _last_capacity_closed, _last_capacity_note
             conn = None
             fingerprint = _board_db_fingerprint(slug)
             disabled_entry = disabled_corrupt_boards.get(slug)
@@ -2589,6 +2669,10 @@ class GatewayKanbanWatchersMixin:
                         else "ELASTIC_ZERO_SLOTS"
                     )
                 _last_dispatch_cap = _b05_dispatch_max_spawn
+                _last_capacity_closed = _b05_dispatch_max_spawn <= 0
+                _last_capacity_note = _b05_capacity_note(
+                    _b05_detail, _b05_dispatch_max_spawn, _b05_dispatch_mode
+                )
                 _b05_detail["dispatch_mode"] = _b05_dispatch_mode
                 _b05_detail["dispatch_max_spawn"] = _b05_dispatch_max_spawn
                 _b05_detail["configured_legacy_max_spawn"] = max_spawn
@@ -2697,20 +2781,28 @@ class GatewayKanbanWatchersMixin:
             return False
 
         def _at_spawn_ceiling() -> bool:
-            """True when every board already runs at the configured cap.
+            """True when this tick legitimately spawns 0 workers.
 
-            A full board legitimately spawns 0 workers on a tick. Counting that
-            as a "stuck dispatcher" produced a false alarm every 6 minutes
-            while four siliconflow workers were healthy and the queue was
-            simply waiting for a slot.
+            Two healthy zero-spawn shapes, both must NOT count as "stuck":
+
+            * capacity closed (``cap == 0``): every pool is cooling, empty
+              or the ledger gate failed closed — waiting is the designed
+              behavior. (A2 fix 2026-12-31: the old ``cap > 0`` guard
+              skipped this case entirely, so a fully-cooled resource
+              ledger looked like a stuck dispatcher — 310 consecutive
+              false "stuck" warnings 06:07–11:34 while one long worker
+              held the only real slot and every pool was cooling/empty.)
+            * at cap (``running >= cap``): slots are full of healthy work.
             """
             cap = (
                 _last_dispatch_cap
-                if isinstance(_last_dispatch_cap, int) and _last_dispatch_cap > 0
+                if isinstance(_last_dispatch_cap, int) and _last_dispatch_cap >= 0
                 else None
             )
             if cap is None:
                 return False
+            if cap <= 0:
+                return True
             try:
                 boards = _kb.list_boards(include_archived=False)
             except Exception:
@@ -2876,11 +2968,25 @@ class GatewayKanbanWatchersMixin:
                             len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
                         )
                 # Health telemetry (aggregate across boards). A queue waiting
-                # for a free slot at the concurrency cap is healthy, not stuck.
+                # for a free slot at the concurrency cap is healthy, not stuck;
+                # the same holds when elastic capacity is deliberately closed
+                # (all pools cooling/empty or a fail-closed ledger hold).
                 ready_pending = await asyncio.to_thread(_ready_nonempty)
                 at_ceiling = await asyncio.to_thread(_at_spawn_ceiling)
-                if ready_pending and not any_spawned and not at_ceiling:
-                    bad_ticks += 1
+                if ready_pending and not any_spawned:
+                    if at_ceiling:
+                        bad_ticks = 0
+                        # A1: make the wait observable without crying stuck.
+                        now_i = int(time.time())
+                        if now_i - last_capacity_info_at >= 300:
+                            logger.info(
+                                "kanban dispatcher: ready queue waiting while "
+                                "spawn capacity is closed or full (by design): %s",
+                                _last_capacity_note or "capacity=0",
+                            )
+                            last_capacity_info_at = now_i
+                    else:
+                        bad_ticks += 1
                 else:
                     bad_ticks = 0
                 if bad_ticks >= HEALTH_WINDOW:
@@ -2888,10 +2994,12 @@ class GatewayKanbanWatchersMixin:
                     if now - last_warn_at >= 300:
                         logger.warning(
                             "kanban dispatcher stuck: ready queue non-empty for "
-                            "%d consecutive ticks but 0 workers spawned. Check "
-                            "profile health (venv, PATH, credentials) and "
-                            "`hermes kanban list --status ready`.",
+                            "%d consecutive ticks but 0 workers spawned despite "
+                            "open capacity. Check profile health (venv, PATH, "
+                            "credentials) and `hermes kanban list --status "
+                            "ready`. Capacity note: %s",
                             bad_ticks,
+                            _last_capacity_note or "n/a",
                         )
                         last_warn_at = now
             except asyncio.CancelledError:

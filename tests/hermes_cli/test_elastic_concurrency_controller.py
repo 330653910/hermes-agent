@@ -447,6 +447,27 @@ def test_channel_projection_detached_lifecycle_is_zero():
     assert rows[0]["unavailableReason"] == "lifecycle=detached"
 
 
+def test_channel_projection_holds_paid_while_free_lane_healthy():
+    """Free-first snapshot: a paid L2 channel projects 0 (HELD_BY_FREE_FIRST)
+    as long as any healthy L1 free channel exists; once every L1 pool is
+    cooling, the paid fallback projects its declared concurrency again."""
+    l1 = _l1(pool_id="acct:glm", profile=PROFILE_A, concurrency=2)
+    l2 = _l2(pool_id="acct:paid", profile="p-paid", concurrency=1)
+    rows = kw._b05_exact_channel_projections(_ledger([l1, l2]), now=1000.0)
+    by_id = {r["id"]: r for r in rows}
+    assert by_id["acct:glm"]["effective"] == 2
+    assert by_id["acct:paid"]["effective"] == 0
+    assert by_id["acct:paid"]["qualification"] == "HELD_BY_FREE_FIRST"
+    assert by_id["acct:paid"]["unavailableReason"] == "L1_FREE_POOL_HEALTHY"
+    # Free lane broken (cooling) -> paid fallback projects again
+    l1_cooling = dict(l1, cooldown_until=2000.0)
+    rows = kw._b05_exact_channel_projections(_ledger([l1_cooling, l2]), now=1000.0)
+    by_id = {r["id"]: r for r in rows}
+    assert by_id["acct:glm"]["effective"] == 0
+    assert by_id["acct:paid"]["effective"] == 1
+    assert by_id["acct:paid"].get("qualification") in (None, "ELIGIBLE")
+
+
 def _healthy_pressure():
     now = time.time()
     return {

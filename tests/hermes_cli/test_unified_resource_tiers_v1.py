@@ -92,3 +92,32 @@ def test_l1_recovery_returns_free_first(monkeypatch, tmp_path):
     path.write_text(__import__("json").dumps(ledger), encoding="utf-8")
     limits = kb._b05_pool_dispatch_limits(conn)
     assert limits["p-l1"]["tier_rank"] < limits["p-l2"]["tier_rank"]
+
+
+def test_l1_spare_capacity_holds_back_l2_paid(monkeypatch, tmp_path):
+    """Free-first: a sticky L2 (paid) assignee must not be dispatched while
+    any healthy L1 free pool exists (spare OR merely busy); paid is the
+    fallback only once every L1 free pool is unavailable (cooling/red)."""
+    import json, sqlite3, time
+    ledger = {"schema": "AROVA-B05-RESOURCE-LEDGER-V1", "pools": [_l1(), _l2()],
+              "updated_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())}
+    path = tmp_path / "resource-state.json"
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+    monkeypatch.setattr(kb, "_ledger_path", lambda: path)
+    conn = sqlite3.connect(str(tmp_path / "kanban.db"))
+    conn.execute("CREATE TABLE tasks (id TEXT, status TEXT, assignee TEXT, claim_lock TEXT)")
+    limits = kb._b05_pool_dispatch_limits(conn)
+    assert limits["p-l1"]["available"] == 1
+    assert limits["p-l2"]["available"] == 0
+    assert limits["p-l2"]["blocked_reason"] == "L1_FREE_POOL_HEALTHY"
+    # L1 busy but healthy -> still wait for free, do not spend paid credits
+    conn.execute("INSERT INTO tasks VALUES ('t1', 'running', 'p-l1', NULL)")
+    limits = kb._b05_pool_dispatch_limits(conn)
+    assert limits["p-l1"]["available"] == 0
+    assert limits["p-l2"]["available"] == 0
+    assert limits["p-l2"]["blocked_reason"] == "L1_FREE_POOL_HEALTHY"
+    # L1 unavailable (cooling) -> paid fallback is available again
+    ledger["pools"][0]["cooldown_until"] = 9999999999
+    path.write_text(json.dumps(ledger), encoding="utf-8")
+    limits = kb._b05_pool_dispatch_limits(conn)
+    assert "p-l1" not in limits and limits["p-l2"]["available"] == 1
