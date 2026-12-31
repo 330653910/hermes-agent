@@ -119,10 +119,11 @@ def test_clean_completions_gate_probe_one_step_at_a_time(tmp_path):
 def test_quota_wall_halves_and_debounces_same_incident(tmp_path):
     path = tmp_path / "resource-state.json"
     key = "quota:acct:shared"
-    _write(path, _ledger([_l1()], {
+    # Level AT the Owner base (4): a wall here halves (4 -> 2 -> 1, floor 1).
+    _write(path, _ledger([_l1(concurrency=4)], {
         key: {
             "schema": elastic.SCHEMA,
-            "base_concurrency": 1,
+            "base_concurrency": 4,
             "limit": 4,
             "clean_required": 4,
             "clean_completions": 3,
@@ -146,6 +147,87 @@ def test_quota_wall_halves_and_debounces_same_incident(tmp_path):
     assert later == {"group": key, "from": 2, "to": 1, "debounced": False}
     floor = elastic.note_quota_wall(PROFILE_A, now=2000.0, path=path)
     assert floor == {"group": key, "from": 1, "to": 1, "debounced": False}
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 1
+
+
+def test_quota_wall_returns_raised_level_to_base_in_one_step(tmp_path):
+    """A wall at a RAISED level steps straight back to the Owner base; the
+    raised part is exactly what the wall disproved (no multi-round halving
+    10 -> 5 -> 2 -> 1 across separate wall incidents)."""
+    path = tmp_path / "resource-state.json"
+    key = "quota:acct:shared"
+    _write(path, _ledger([_l1(concurrency=2)], {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 2,
+            "limit": 10,
+            "clean_required": 10,
+            "clean_completions": 0,
+            "last_promoted_at": 900.0,
+            "wall_events": 0,
+        }
+    }))
+    out = elastic.note_quota_wall(PROFILE_A, detail="HTTP 429", now=1000.0, path=path)
+    assert out == {"group": key, "from": 10, "to": 2, "debounced": False}
+    entry = _read(path)["elasticConcurrency"][key]
+    assert entry["limit"] == 2 and entry["clean_completions"] == 0
+    assert entry["history"][-1]["event"] == "wall_shrink"
+    assert entry["history"][-1]["from"] == 10 and entry["history"][-1]["to"] == 2
+    assert elastic.group_limit(_read(path), key, 2) == 2
+
+    # Once back at the base a later separate incident halves below base.
+    later = elastic.note_quota_wall(PROFILE_A, now=2000.0, path=path)
+    assert later == {"group": key, "from": 2, "to": 1, "debounced": False}
+
+
+def test_idle_decay_steps_raised_level_back_to_base(tmp_path):
+    path = tmp_path / "resource-state.json"
+    key = "quota:acct:shared"
+    _write(path, _ledger([_l1(concurrency=2)], {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 2,
+            "limit": 5,
+            "clean_required": 5,
+            "clean_completions": 2,
+            "last_promoted_at": 1000.0,
+            "wall_events": 0,
+        }
+    }))
+    # Not idle long enough: nothing changes.
+    assert elastic.decay_idle(now=1000.0 + 1799.0, path=path) is None
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 5
+
+    # One idle window: one step down toward the Owner base.
+    first = elastic.decay_idle(now=1000.0 + 1800.0, path=path)
+    assert first == {key: {"from": 5, "to": 4}}
+    entry = _read(path)["elasticConcurrency"][key]
+    assert entry["limit"] == 4 and entry["clean_completions"] == 0
+    assert entry["history"][-1]["event"] == "idle_decay"
+    assert entry["history"][-1]["from"] == 5 and entry["history"][-1]["to"] == 4
+    assert elastic.group_limit(_read(path), key, 2) == 4
+
+    # A fresh clean completion re-proves the bucket: the decay clock resets.
+    elastic.note_clean_completion(PROFILE_A, now=3000.0, path=path)
+    assert elastic.decay_idle(now=3000.0 + 1799.0, path=path) is None
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 4
+
+    # Repeated idle windows walk down to the base and stop there.
+    assert elastic.decay_idle(now=3000.0 + 1800.0, path=path) == {key: {"from": 4, "to": 3}}
+    assert elastic.decay_idle(now=3000.0 + 3600.0, path=path) == {key: {"from": 3, "to": 2}}
+    assert elastic.decay_idle(now=3000.0 + 5400.0, path=path) is None
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 2
+
+    # Wall-lowered levels below base are never decayed further.
+    _write(path, _ledger([_l1(concurrency=2)], {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 2,
+            "limit": 1,
+            "last_wall_at": 1000.0,
+        }
+    }))
+    assert elastic.decay_idle(now=100000.0, path=path) is None
     assert _read(path)["elasticConcurrency"][key]["limit"] == 1
 
 
@@ -279,14 +361,14 @@ def test_provider_quota_wall_and_clean_completion_hooks(monkeypatch, tmp_path):
     assert kb.record_provider_quota_wall(PROFILE_A, detail="HTTP 429 rate limit") is True
     written = _read(path)
     assert written["profileQuotaCooldowns"][PROFILE_A]["until"] > time.time() - 5
-    assert written["elasticConcurrency"][key]["limit"] == 2
+    # Raised level 4 over base 1: one wall returns straight to the base.
+    assert written["elasticConcurrency"][key]["limit"] == 1
     assert written["elasticConcurrency"][key]["clean_completions"] == 0
 
     # A clean completion clears the cooldown AND accrues controller evidence.
     assert kb.clear_provider_quota_cooldown(PROFILE_A) is True
     assert elastic.note_clean_completion(PROFILE_A, path=path)["clean_completions"] == 1
-    assert elastic.note_clean_completion(PROFILE_A, path=path)["clean_completions"] == 2
-    assert elastic.try_probe(key, now=time.time() + 1000, path=path) == 3
+    assert elastic.try_probe(key, now=time.time() + 1000, path=path) == 2
 
 
 def test_record_resource_failure_model_quota_feeds_controller(tmp_path):
@@ -316,7 +398,8 @@ def test_record_resource_failure_model_quota_feeds_controller(tmp_path):
     ) is True
     written = _read(path)
     assert "glm-5.3-flash" in written["skuCooldowns"]
-    assert written["elasticConcurrency"][key]["limit"] == 2
+    # Raised level 4 over base 1 returns to the base in one step.
+    assert written["elasticConcurrency"][key]["limit"] == 1
     # A provider-auth failure is not concurrency evidence.
     assert re_mod.is_concurrency_wall_failure("provider authentication required", "401") is False
     assert re_mod.is_concurrency_wall_failure("model_quota", "HTTP 429") is True
@@ -546,16 +629,15 @@ def test_controller_history_records_wall_and_probe(tmp_path):
     elastic.note_quota_wall(PROFILE_A, detail="HTTP 429", now=1000.0, path=path)
     history = _read(path)["elasticConcurrency"][key]["history"]
     assert history[-1]["event"] == "wall_shrink"
-    assert history[-1]["from"] == 4 and history[-1]["to"] == 2
+    assert history[-1]["from"] == 4 and history[-1]["to"] == 1
     assert history[-1]["profile"] == PROFILE_A
 
     elastic.note_clean_completion(PROFILE_A, now=1100.0, path=path)
-    elastic.note_clean_completion(PROFILE_A, now=1200.0, path=path)
-    assert elastic.try_probe(key, now=2000.0, path=path) == 3
+    assert elastic.try_probe(key, now=2000.0, path=path) == 2
     history = _read(path)["elasticConcurrency"][key]["history"]
     assert history[-1]["event"] == "probe_up"
-    assert history[-1]["from"] == 2 and history[-1]["to"] == 3
-    assert history[-1]["clean"] == 2
+    assert history[-1]["from"] == 1 and history[-1]["to"] == 2
+    assert history[-1]["clean"] == 1
 
     # Owner base edit keeps the trail and records the reset itself.
     ledger = _read(path)
@@ -719,3 +801,242 @@ def test_macos_swapusage_parse_is_advisory_only():
     assert parsed["advisory"] is True and parsed["gate_eligible"] is False
     assert kw._b05_parse_macos_swapusage("") is None
     assert kw._b05_parse_macos_swapusage("total = 0.00M  used = 0.00M  free = 0.00M") is None
+
+
+def test_shared_bucket_dispatch_availability_is_one_shared_counter(monkeypatch, tmp_path):
+    """Two free lanes on ONE account bucket (cap 1) must consume one shared
+    availability counter: decrementing after spawning via profile A leaves
+    profile B with zero availability in the same tick (no 2-worker overspawn)."""
+    pools = [
+        _l1(pool_id="acct:glm", profile=PROFILE_A, concurrency=1),
+        _l1(pool_id="acct:dsv", profile=PROFILE_B, concurrency=1),
+    ]
+    ledger = _ledger(pools)
+    path = tmp_path / "resource-state.json"
+    _write(path, ledger)
+    monkeypatch.setattr(kb, "_ledger_path", lambda: path)
+
+    conn = _tasks_conn([])
+    limits = kb._b05_pool_dispatch_limits(conn)
+    assert limits[PROFILE_A]["available"] == 1
+    assert limits[PROFILE_B]["available"] == 1
+    # Spawning one task through profile A decrements the bucket counter ...
+    assert limits[PROFILE_A] is limits[PROFILE_B]
+    limits[PROFILE_A]["available"] = max(0, limits[PROFILE_A]["available"] - 1)
+    # ... and profile B sees the same bucket exhausted immediately.
+    assert limits[PROFILE_B]["available"] == 0
+
+
+def test_channel_projection_overlays_elastic_level_for_single_member_group():
+    """capacity.json must publish the controller level the dispatcher grants,
+    not the stale static pool concurrency, for a single-member L1 bucket."""
+    pool = _l1(pool_id="opencode:free", profile=PROFILE_A, concurrency=2)
+    pool.pop("quotaPoolId")
+    key = "id:opencode:free"
+    raised = _ledger([pool], {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 2,
+            "limit": 3,
+            "clean_completions": 0,
+        }
+    })
+    rows = kw._b05_exact_channel_projections(raised, now=1000.0)
+    assert len(rows) == 1
+    assert rows[0]["effective"] == 3
+    assert rows[0]["concurrency"] == 2
+    assert rows[0]["elasticBase"] == 2
+    assert rows[0]["elasticLimit"] == 3
+    assert rows[0]["elasticDirection"] == "raised"
+
+    lowered = _ledger([pool], {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 2,
+            "limit": 1,
+            "clean_completions": 0,
+        }
+    })
+    rows = kw._b05_exact_channel_projections(lowered, now=1000.0)
+    assert rows[0]["effective"] == 1
+    assert rows[0]["elasticDirection"] == "lowered"
+
+
+def test_dry_run_capacity_read_never_probes_or_mutates_controller(monkeypatch, tmp_path):
+    pools = [_l1(pool_id="acct:glm", profile=PROFILE_A, concurrency=2)]
+    key = "quota:acct:shared"
+    ledger = _ledger(pools, {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 2,
+            "limit": 2,
+            "clean_required": 2,
+            "clean_completions": 2,
+            "wall_events": 0,
+        },
+    })
+    path = tmp_path / "resource-state.json"
+    _write(path, ledger)
+    monkeypatch.setattr(kb, "_ledger_path", lambda: path)
+    monkeypatch.setattr(kw, "_b05_read_ledger", lambda: _read(path))
+
+    conn = _tasks_conn([
+        ("running", PROFILE_A), ("running", PROFILE_A), ("ready", None),
+    ])
+    effective, detail = kw._b05_dispatch_capacity(
+        conn, ceiling=None, board="default", elastic=True,
+        pressure=_healthy_pressure(), thresholds={},
+        write_domain_capacity=4, allow_elastic_probe=False,
+    )
+    assert effective == 2
+    assert detail["elastic_probe"] == {}
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 2
+    assert _read(path)["elasticConcurrency"][key]["clean_completions"] == 2
+
+
+def test_dispatch_capacity_decays_idle_raised_level_even_with_empty_queue(
+    monkeypatch, tmp_path
+):
+    """A raised level left idle past IDLE_DECAY_SECONDS steps down on the next
+    gateway tick even when the queue is empty (where the probe tick never
+    fires); read-only capacity reads (CLI dry-run) must not decay anything."""
+    pools = [_l1(pool_id="acct:glm", profile=PROFILE_A, concurrency=2)]
+    key = "quota:acct:shared"
+    now = time.time()
+    ledger = _ledger(pools, {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 2,
+            "limit": 4,
+            "clean_required": 4,
+            "clean_completions": 0,
+            "last_promoted_at": now - elastic.IDLE_DECAY_SECONDS - 5.0,
+            "wall_events": 0,
+        },
+    })
+    path = tmp_path / "resource-state.json"
+    _write(path, ledger)
+    monkeypatch.setattr(kb, "_ledger_path", lambda: path)
+    monkeypatch.setattr(kw, "_b05_read_ledger", lambda: _read(path))
+
+    conn = _tasks_conn([])  # empty queue
+    effective, detail = kw._b05_dispatch_capacity(
+        conn, ceiling=None, board="default", elastic=True,
+        pressure=_healthy_pressure(), thresholds={}, allow_elastic_probe=False,
+    )
+    assert detail["elastic_decay"] == {}
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 4
+
+    effective, detail = kw._b05_dispatch_capacity(
+        conn, ceiling=None, board="default", elastic=True,
+        pressure=_healthy_pressure(), thresholds={},
+    )
+    assert detail["elastic_decay"] == {key: {"from": 4, "to": 3}}
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 3
+    assert detail["elastic_concurrency"][key]["limit"] == 3
+    assert detail["elastic_concurrency"][key]["last_decay_at"] is not None
+    channel = next(c for c in detail["channels"] if c["id"] == "acct:glm")
+    assert channel["elasticLimit"] == 3 and channel["effective"] == 3
+
+
+def test_idle_decay_skips_bucket_with_running_work(tmp_path):
+    """A bucket with work in flight is busy, not idle: a long run that has not
+    completed within the decay window must not demote a raised level."""
+    path = tmp_path / "resource-state.json"
+    key = "quota:acct:shared"
+    _write(path, _ledger([_l1(concurrency=2)], {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 2,
+            "limit": 3,
+            "clean_required": 3,
+            "clean_completions": 0,
+            "last_promoted_at": 1000.0,
+            "wall_events": 0,
+        }
+    }))
+    idle_window = 1000.0 + elastic.IDLE_DECAY_SECONDS + 60.0
+    # Running task on the bucket's profile -> skipped, level unchanged.
+    assert elastic.decay_idle(now=idle_window, path=path, busy_keys={key}) is None
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 3
+    # Another bucket being busy must not mask this bucket's idle decay.
+    assert elastic.decay_idle(now=idle_window, path=path, busy_keys={"quota:other"}) == {
+        key: {"from": 3, "to": 2}
+    }
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 2
+
+
+def test_dispatch_capacity_does_not_decay_busy_bucket(monkeypatch, tmp_path):
+    pools = [_l1(pool_id="acct:glm", profile=PROFILE_A, concurrency=2)]
+    key = "quota:acct:shared"
+    now = time.time()
+    ledger = _ledger(pools, {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 2,
+            "limit": 3,
+            "clean_required": 3,
+            "clean_completions": 0,
+            "last_promoted_at": now - elastic.IDLE_DECAY_SECONDS - 60.0,
+            "wall_events": 0,
+        },
+    })
+    path = tmp_path / "resource-state.json"
+    _write(path, ledger)
+    monkeypatch.setattr(kb, "_ledger_path", lambda: path)
+    monkeypatch.setattr(kw, "_b05_read_ledger", lambda: _read(path))
+
+    busy = _tasks_conn([("running", PROFILE_A), ("running", PROFILE_A), ("ready", None)])
+    _effective, detail = kw._b05_dispatch_capacity(
+        busy, ceiling=None, board="default", elastic=True,
+        pressure=_healthy_pressure(), thresholds={}, allow_elastic_probe=True,
+    )
+    assert detail["elastic_decay"] == {}
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 3
+
+    idle = _tasks_conn([("ready", None)])
+    _effective, detail = kw._b05_dispatch_capacity(
+        idle, ceiling=None, board="default", elastic=True,
+        pressure=_healthy_pressure(), thresholds={}, allow_elastic_probe=True,
+    )
+    assert detail["elastic_decay"] == {key: {"from": 3, "to": 2}}
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 2
+
+
+def test_record_provider_quota_wall_only_shrinks_controller_on_rate_wall(
+    monkeypatch, tmp_path
+):
+    path = tmp_path / "resource-state.json"
+    key = "quota:acct:shared"
+    ledger = _ledger([_l1()], {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 1,
+            "limit": 4,
+            "clean_required": 4,
+            "clean_completions": 4,
+            "wall_events": 0,
+        }
+    })
+    _write(path, ledger)
+    monkeypatch.setattr(kb, "_ledger_path", lambda: path)
+
+    # Credential wall from the native blocked path: cooldown applies, but it
+    # is not concurrency evidence and must not shrink the elastic level.
+    assert kb.record_provider_quota_wall(
+        PROFILE_A,
+        detail="native blocked-exception resource wall: invalid api key credential rejected",
+    ) is True
+    written = _read(path)
+    assert PROFILE_A in written["profileQuotaCooldowns"]
+    assert written["elasticConcurrency"][key]["limit"] == 4
+    assert written["elasticConcurrency"][key]["wall_events"] == 0
+
+    # A real rate wall still shrinks (raised level -> base in one step).
+    assert kb.record_provider_quota_wall(
+        PROFILE_A,
+        detail="native blocked-exception resource wall: HTTP 429 rate limit exceeded",
+    ) is True
+    written = _read(path)
+    assert written["elasticConcurrency"][key]["limit"] == 1
+    assert written["elasticConcurrency"][key]["wall_events"] == 1

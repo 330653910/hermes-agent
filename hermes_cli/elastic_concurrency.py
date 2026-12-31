@@ -14,12 +14,19 @@ Closed loop, stored in the existing Owner resource ledger under
   completions on the bucket's profiles since the last change, and only while
   the bucket is saturated with work waiting, the gateway tick may try
   ``limit + 1`` (one step at a time; each promotion resets the clean count);
-* **shrink on an observed quota wall** - a real 429/quota wall halves the
-  level (floor 1) and resets the clean evidence; walls of the same incident
-  within ``WALL_DEBOUNCE_SECONDS`` shrink only once;
+* **shrink on an observed quota wall** - a wall at a RAISED level steps the
+  level straight back to the Owner-configured base (that base is the anchor
+  the Owner authorized; the raised part is what the wall just disproved). A
+  wall at or below the base halves the level (floor 1). Walls of the same
+  incident within ``WALL_DEBOUNCE_SECONDS`` shrink only once;
 * **recover after cooldown** - the reduced level is retained; once the
   existing cooldown machinery expires and clean completions accrue again, the
   loop probes back up by itself (a later quiet period can climb to 10 again);
+* **idle decay** - a raised level is evidence about a recent time window.
+  When no clean completion, promotion, wall or decay touched the bucket for
+  ``IDLE_DECAY_SECONDS``, the level steps down by one toward the base (never
+  below it). A level won at night is not spent blindly on a later burst after
+  hours of silence;
 * **Owner reset** - editing the pool ``concurrency`` in the ledger changes
   the configured base and resets that bucket's controller state to the base;
 * **scope** - only L1_FREE quota groups are governed; L2 credits-only
@@ -49,6 +56,12 @@ MAX_LIMIT = 32
 # Walls of one shared-account incident (all concurrent workers hitting 429 at
 # once) must shrink the level only once, not once per worker.
 WALL_DEBOUNCE_SECONDS = 300.0
+# A raised level is only valid while the bucket keeps proving it (clean
+# completions) or keeps being exercised; after this long with none of
+# completion / promotion / wall / prior decay, the level steps down by one
+# toward the Owner-configured base (never below it). 30 minutes per step:
+# an overnight 10 decays to a base of 2 in ~4 idle hours.
+IDLE_DECAY_SECONDS = 1800.0
 # Bounded level-transition trail kept per bucket inside the existing ledger:
 # answers "why did the level move" without a second ledger or time-series DB.
 HISTORY_LIMIT = 32
@@ -224,6 +237,7 @@ def _fresh_entry(entry: Any, base: int, now: Optional[float] = None) -> dict:
         "last_wall_at": None,
         "last_wall_profile": None,
         "last_promoted_at": None,
+        "last_decay_at": None,
         "wall_events": 0,
         "history": history,
     }
@@ -303,6 +317,8 @@ def snapshot(ledger: Any, *, now: Optional[float] = None) -> dict:
                     "last_clean_at": entry.get("last_clean_at"),
                     "last_wall_at": entry.get("last_wall_at"),
                     "last_promoted_at": entry.get("last_promoted_at"),
+                    "last_decay_at": entry.get("last_decay_at"),
+                    "idle_decay_seconds": IDLE_DECAY_SECONDS,
                     "wall_events": int(entry.get("wall_events") or 0),
                     "history": _history_of(entry)[-16:],
                 })
@@ -348,8 +364,12 @@ def note_quota_wall(
 ) -> Optional[dict]:
     """Shrink the profile's L1 free bucket after an observed quota wall.
 
-    Halves the current level (floor 1) and resets clean evidence. Walls from
-    the same incident within ``WALL_DEBOUNCE_SECONDS`` shrink only once.
+    A wall at a RAISED level (above the Owner-configured base) proves the
+    raised part wrong: the level returns to the base in ONE step instead of
+    halving repeatedly (10 -> 5 -> 2 -> 1 across several wall incidents). A
+    wall at or below the base halves the level (floor 1). Clean evidence is
+    reset and walls of the same incident within ``WALL_DEBOUNCE_SECONDS``
+    shrink only once.
     """
     current = time.time() if now is None else float(now)
     target = Path(path) if path is not None else _default_ledger_path()
@@ -369,7 +389,12 @@ def note_quota_wall(
         if isinstance(prior_wall, (int, float)) and not isinstance(prior_wall, bool):
             age = current - float(prior_wall)
             same_incident = 0.0 <= age < WALL_DEBOUNCE_SECONDS
-        new_limit = old_limit if same_incident else max(1, old_limit // 2)  # type: ignore[operator]
+        if same_incident:
+            new_limit = old_limit
+        elif old_limit > base:
+            new_limit = base
+        else:
+            new_limit = max(1, old_limit // 2)  # type: ignore[operator]
         entry["limit"] = new_limit
         entry["clean_required"] = new_limit
         entry["clean_completions"] = 0
@@ -452,3 +477,105 @@ def try_probe(
 
     result = _locked_update(target, _mutate)
     return result if isinstance(result, int) else None
+
+
+def _last_activity(entry: dict) -> float:
+    """Most recent evidence/transition timestamp of a state entry (0 if none)."""
+    latest = 0.0
+    for field in (
+        "last_promoted_at",
+        "last_clean_at",
+        "last_wall_at",
+        "last_decay_at",
+    ):
+        value = entry.get(field)
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            continue
+        try:
+            latest = max(latest, float(value))
+        except (TypeError, ValueError, OverflowError):
+            continue
+    return latest
+
+
+def decay_idle(
+    *,
+    now: Optional[float] = None,
+    path: Optional[os.PathLike | str] = None,
+    busy_keys: Optional[set] = None,
+) -> Optional[dict]:
+    """Step raised levels down by one after an idle window (never below base).
+
+    A raised level is evidence about a recent time window (the shared-account
+    ceiling is time-varying). When a bucket has seen no clean completion, no
+    promotion, no wall and no prior decay for ``IDLE_DECAY_SECONDS``, the
+    level steps down by one toward the Owner-configured base. Levels at or
+    below the base are never decayed (walls already govern those). Returns
+    ``{group_key: {"from": old, "to": new}}`` when something changed, else
+    None. Never touches running work.
+
+    A bucket with work still in flight (``busy_keys`` from the caller's
+    running-task view) is NOT idle: long runs can exceed the decay window
+    without producing a completion, and demoting a saturated bucket mid-run
+    would shrink capacity for no observed reason. The Owner's level must be
+    disproved by a wall or by real silence, not by slow tasks.
+    """
+    current = time.time() if now is None else float(now)
+    target = Path(path) if path is not None else _default_ledger_path()
+    busy = busy_keys if isinstance(busy_keys, set) else set()
+
+    def _mutate(ledger: dict):
+        state = ledger.get(ROOT_KEY)
+        if not isinstance(state, dict) or not state:
+            return False, None
+        decayed: dict = {}
+        for key in list(state.keys()):
+            if not isinstance(key, str) or not key:
+                continue
+            if key in busy:
+                continue  # work in flight: bucket is busy, not idle
+            entry = state.get(key)
+            if not isinstance(entry, dict):
+                continue
+            base = configured_base(ledger, key)
+            if base is None or base <= 0:
+                continue
+            if entry.get("base_concurrency") != base:
+                # Stale-base entry is already treated as base by group_limit;
+                # leave the reset to the next writer (do not resurrect it).
+                continue
+            fresh = _fresh_entry(entry, base, now=current)
+            limit = int(fresh["limit"])
+            if limit <= base:
+                continue
+            last = _last_activity(fresh)
+            if current - last < IDLE_DECAY_SECONDS:
+                continue
+            new_limit = max(base, limit - 1)
+            if new_limit >= limit:
+                continue
+            fresh["limit"] = new_limit
+            fresh["clean_required"] = new_limit
+            fresh["clean_completions"] = 0
+            fresh["last_decay_at"] = current
+            history = _history_of(fresh)
+            _append_history(
+                history,
+                "idle_decay",
+                current,
+                **{
+                    "from": limit,
+                    "to": new_limit,
+                    "idle_seconds": round(max(0.0, current - last), 3),
+                },
+            )
+            fresh["history"] = history
+            fresh["updated_at"] = _iso(current)
+            state[key] = fresh
+            decayed[key] = {"from": limit, "to": new_limit}
+        if not decayed:
+            return False, None
+        return True, decayed
+
+    result = _locked_update(target, _mutate)
+    return result if isinstance(result, dict) and result else None

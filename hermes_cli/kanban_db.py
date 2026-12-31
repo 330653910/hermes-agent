@@ -12170,7 +12170,10 @@ def reconcile_retryable_blocks(
             try:
                 record_provider_quota_wall(
                     row["assignee"],
-                    detail="native blocked-exception resource wall",
+                    detail=(
+                        "native blocked-exception resource wall: "
+                        + " ".join(str(cause or "").split())[:240]
+                    ),
                 )
             except Exception:
                 pass
@@ -12380,12 +12383,18 @@ def record_provider_quota_wall(
             os.replace(tmp, path)
     except OSError:
         return False
-    # Feed the elastic controller AFTER releasing the ledger lock (flock is
-    # per open file description; re-entering the same lock in-process blocks).
+    # Feed the elastic concurrency controller AFTER releasing the ledger lock
+    # (flock is per open file description; re-entering the same lock
+    # in-process blocks). Only a real rate/quota wall is evidence about the
+    # concurrency ceiling: credential/auth or entitlement-expiry walls also
+    # cool the profile, but must not shrink the observed limit.
     try:
-        from hermes_cli import elastic_concurrency as _elastic
+        from hermes_cli.resource_eligibility import is_concurrency_wall_failure
 
-        _elastic.note_quota_wall(profile, detail=detail)
+        if is_concurrency_wall_failure("", detail):
+            from hermes_cli import elastic_concurrency as _elastic
+
+            _elastic.note_quota_wall(profile, detail=detail)
     except Exception:
         pass
     return True
@@ -13333,23 +13342,36 @@ def _b05_pool_dispatch_limits(
             profiles |= _b05_pool_profiles(pool)
         if not profiles or profiles <= active_cooldowns:
             continue
+        group_info = {
+            "pool_id": group["id"],
+            "tier_rank": min(_b05_pool_tier_rank(p) for p in group["pools"]),
+            "cap": cap,
+            "used": 0,
+            "available": cap,
+        }
         for profile in profiles:
-            info = {
-                "pool_id": group["id"],
-                "tier_rank": min(_b05_pool_tier_rank(p) for p in group["pools"]),
-                "cap": cap,
-                "used": 0,
-                "available": cap,
-            }
             existing = limits.get(profile)
             if existing is None:
-                limits[profile] = info
-            elif existing["pool_id"] != info["pool_id"]:
+                # Every profile served by one quota bucket (shared account)
+                # references the SAME mutable info object: spawning on one
+                # profile decrements the bucket's remaining availability for
+                # its siblings inside the same dispatch tick. Independent
+                # per-profile copies would let a 1-seat shared account spawn
+                # one worker per sibling profile in the same tick.
+                limits[profile] = group_info
+            elif existing["pool_id"] != group_info["pool_id"]:
                 # One profile claimed by two quota pools is ambiguous: keep
                 # the tighter cap and force zero availability for this tick.
+                # Copy-on-write: `existing` may be the shared object of
+                # another bucket's profiles, so never mutate it through this
+                # alias.
                 conflicted.add(profile)
-                existing["cap"] = min(existing["cap"], info["cap"])
-                existing["pool_id"] = f"{existing['pool_id']}+{info['pool_id']}"
+                merged = dict(existing)
+                merged["cap"] = min(merged["cap"], group_info["cap"])
+                merged["pool_id"] = (
+                    f"{merged['pool_id']}+{group_info['pool_id']}"
+                )
+                limits[profile] = merged
     if not limits:
         return {}
     if _b05_ledger_freshness(ledger, now=current)["status"] == "STALE":

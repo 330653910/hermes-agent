@@ -2818,7 +2818,8 @@ def _cmd_dispatch(args: argparse.Namespace) -> int:
         if cli_max is None:
             from gateway.kanban_watchers import _b05_dispatch_capacity
             max_spawn, _detail = _b05_dispatch_capacity(
-                conn, ceiling=None, elastic=True
+                conn, ceiling=None, elastic=True,
+                allow_elastic_probe=not bool(getattr(args, "dry_run", False)),
             )
             if _detail.get("dispatch_hold"):
                 max_spawn = 0

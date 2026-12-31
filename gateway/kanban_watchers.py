@@ -400,6 +400,46 @@ def _b05_elastic_probe_tick(
     return promoted
 
 
+def _b05_elastic_decay_tick(
+    *, now: "Optional[float]" = None, conn: "Optional[sqlite3.Connection]" = None
+) -> dict:
+    """Idle decay for raised elastic levels (runs even with an empty queue).
+
+    A level probed up under one time window's conditions must not be spent
+    blindly on a much later burst: when a raised bucket saw no clean
+    completion/promotion/wall for ``IDLE_DECAY_SECONDS`` the controller steps
+    the level down by one toward the Owner base (never below it). A bucket
+    with running tasks is busy, not idle, and is skipped (long runs can
+    exceed the decay window without a completion). Read-only when nothing
+    qualifies; never touches running tasks.
+    """
+    try:
+        from hermes_cli import elastic_concurrency as _elastic
+
+        busy: set = set()
+        if conn is not None:
+            try:
+                rows = conn.execute(
+                    "SELECT assignee, COUNT(*) FROM tasks WHERE status = 'running' "
+                    "AND assignee IS NOT NULL GROUP BY assignee"
+                ).fetchall()
+                ledger = _b05_read_ledger()
+                for row in rows:
+                    try:
+                        if int(row[1]) <= 0:
+                            continue
+                    except (TypeError, ValueError):
+                        continue
+                    key = _elastic.group_key_for_profile(ledger, str(row[0]))
+                    if key:
+                        busy.add(key)
+            except Exception:
+                busy = set()
+        return _elastic.decay_idle(now=now, busy_keys=busy) or {}
+    except Exception:
+        return {}
+
+
 def _b05_exact_channel_record(
     ledger: "Optional[dict]", pool_id: str, now: "Optional[float]" = None
 ) -> "Optional[dict]":
@@ -671,6 +711,56 @@ def _b05_apply_free_first_hold(rows: "list[dict]", ranks: "dict[str, int]") -> N
             row["unavailableReason"] = "L1_FREE_POOL_HEALTHY"
 
 
+def _b05_apply_elastic_channel_limit(
+    record: dict, ledger: "Optional[dict]", pool: dict
+) -> None:
+    """Overlay the closed-loop elastic level on a single-member L1 channel.
+
+    The dispatcher grants the controller level through the group assessment;
+    a plain exact record only knows the static ``concurrency``. Without this
+    overlay capacity.json advertises the base (e.g. 2) while the dispatcher
+    really grants the probed level (e.g. 3). Applied only when the ledger
+    carries an explicit controller entry whose configured base matches the
+    pool, so a stateless ledger keeps the historical exact record shape.
+    """
+    try:
+        from hermes_cli import kanban_db as _kb
+        from hermes_cli import elastic_concurrency as _elastic
+
+        if not isinstance(record, dict) or not isinstance(pool, dict):
+            return
+        if _kb._b05_pool_tier_rank(pool) != 0:
+            return
+        try:
+            base = int(record.get("concurrency") or 0)
+        except (TypeError, ValueError, OverflowError):
+            return
+        if base <= 0:
+            return
+        key = _kb._b05_pool_identity(pool, 0)
+        if not key:
+            return
+        state = ledger.get(_elastic.ROOT_KEY) if isinstance(ledger, dict) else None
+        entry = state.get(key) if isinstance(state, dict) else None
+        if not isinstance(entry, dict) or entry.get("base_concurrency") != base:
+            return
+        limit = _elastic.group_limit(ledger, key, base)
+        if limit <= 0:
+            return
+        record["elasticBase"] = base
+        record["elasticLimit"] = limit
+        record["elasticDirection"] = (
+            "raised" if limit > base else ("lowered" if limit < base else "base")
+        )
+        if int(record.get("effective") or 0) > 0:
+            record["effective"] = limit
+            if "light" in record:
+                record["light"] = "GREEN"
+                record["qualified"] = True
+    except Exception:
+        return
+
+
 def _b05_exact_channel_projections(
     ledger: "Optional[dict]", now: "Optional[float]" = None
 ) -> "list[dict]":
@@ -710,6 +800,8 @@ def _b05_exact_channel_projections(
         info = group_ctx.get(pool_id)
         if info is not None:
             _b05_apply_shared_group_context(record, info)
+        else:
+            _b05_apply_elastic_channel_limit(record, ledger, pool)
         rows.append(record)
     _b05_apply_free_first_hold(rows, ranks)
     return rows
@@ -1170,6 +1262,7 @@ def _b05_dispatch_capacity(
     isolation_capacity: "Optional[int]" = None,
     write_domain_capacity: "Optional[int]" = None,
     elastic: "Optional[bool]" = None,
+    allow_elastic_probe: bool = True,
 ) -> "tuple[Optional[int], dict]":
     """Effective spawn slots for this tick, plus a machine-readable rationale.
 
@@ -1232,6 +1325,23 @@ def _b05_dispatch_capacity(
                     "hold_reason": "resource ledger identity conflict",
                 })
                 return 0, detail
+            # Idle decay of raised levels: a level probed up in an earlier
+            # time window must not be spent blindly after hours of silence.
+            # Runs before the slot math (even when the queue is empty, where
+            # the probe tick below never fires) and is skipped on read-only
+            # capacity reads (CLI dry-run passes allow_elastic_probe=False).
+            elastic_decayed: dict = {}
+            if allow_elastic_probe:
+                try:
+                    elastic_decayed = _b05_elastic_decay_tick(conn=conn)
+                    if elastic_decayed:
+                        refreshed = _b05_read_ledger()
+                        if refreshed is not None:
+                            ledger = refreshed
+                            ledger_freshness = _kb._b05_ledger_freshness(ledger)
+                except Exception:
+                    elastic_decayed = {}
+
             slots = _b05_strict_pool_slots(ledger, conn=conn)
             if slots is None:
                 detail.update({
@@ -1398,7 +1508,8 @@ def _b05_dispatch_capacity(
             elastic_promoted: dict = {}
             try:
                 if (
-                    effective > 0
+                    allow_elastic_probe
+                    and effective > 0
                     and _with_pressure(_capped(slots + 1)) > effective
                 ):
                     elastic_promoted = _b05_elastic_probe_tick(conn, ledger)
@@ -1467,6 +1578,7 @@ def _b05_dispatch_capacity(
                 "elastic_controller": _b05_elastic_controller_info(ledger),
                 "elastic_concurrency": _b05_elastic_snapshot(ledger),
                 "elastic_probe": elastic_promoted,
+                "elastic_decay": elastic_decayed,
                 "effective": max(0, int(effective)),
                 "status": "OK" if queue is not None and running is not None else "OK_QUEUE_UNKNOWN",
             })
