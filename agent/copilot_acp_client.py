@@ -511,12 +511,34 @@ _ACP_OUTPUT_CONTRACT = (
     '<tool_call>{"id":"call_1","type":"function","function":{"name":"<tool_name>",'
     '"arguments":"<JSON object encoded as a JSON string>"}}</tool_call> blocks — '
     "no prose, no plans, no progress notes, no markdown, no code fences. "
-    "Do not use any other markup for tool calls (no DSML/｜DSML｜ tags, "
+    "Do not use any other markup for tool calls (no DSML/<｜place▁holder▁no▁572｜> tags, "
     "no invoke/parameter tags, no XML-suffixed tags): anything else is treated "
     "as plain text and discarded. After each Tool result, immediately emit the "
     "next <tool_call> block. Finish only by calling kanban_complete or "
     "kanban_block through the same <tool_call> format."
 )
+
+# Non-worker ACP callers (ordinary chat) still need plain-text final answers,
+# so the contract only binds the shape of tool-using turns there. Without this
+# split the kanban-worker contract would make every chat turn a tool call.
+_ACP_CHAT_OUTPUT_CONTRACT = (
+    "OUTPUT CONTRACT (highest priority; overrides any conflicting instruction above): "
+    "Whenever a reply uses a tool, it MUST consist only of tool calls written as "
+    '<tool_call>{"id":"call_1","type":"function","function":{"name":"<tool_name>",'
+    '"arguments":"<JSON object encoded as a JSON string>"}}</tool_call> blocks — '
+    "no prose, no markdown, no code fences and no other markup for tool calls "
+    "(no DSML/｜DSML｜ tags, no invoke/parameter tags, no XML-suffixed tags): anything "
+    "else is treated as plain text and discarded. After each Tool result, "
+    "immediately emit the next <tool_call> block. When no tool is needed, reply "
+    "with a normal plain-text answer."
+)
+
+
+def _acp_output_contract() -> str:
+    """Strict worker contract when inside a kanban worker; chat variant else."""
+    if (os.environ.get("HERMES_KANBAN_TASK") or "").strip():
+        return _ACP_OUTPUT_CONTRACT
+    return _ACP_CHAT_OUTPUT_CONTRACT
 
 
 def _format_messages_as_prompt(
@@ -617,7 +639,7 @@ def _format_messages_as_prompt(
 
     sections.append("Continue the conversation from the latest user request.")
     if tools is not None and tools:
-        sections.append(_ACP_OUTPUT_CONTRACT)
+        sections.append(_acp_output_contract())
     return "\n\n".join(section.strip() for section in sections if section and section.strip())
 
 

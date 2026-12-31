@@ -276,7 +276,8 @@ def test_transcript_handles_namespace_style_tool_calls():
     assert '"arguments": "{\\"task_id\\": \\"t_1\\"}"' in prompt
 
 
-def test_prompt_ends_with_output_contract_when_tools_are_present():
+def test_prompt_ends_with_output_contract_when_tools_are_present(monkeypatch):
+    monkeypatch.setenv("HERMES_KANBAN_TASK", "t_probe")
     tools = [
         {
             "type": "function",
@@ -293,8 +294,26 @@ def test_prompt_ends_with_output_contract_when_tools_are_present():
     tail = prompt.rsplit("\n\n", 1)[-1]
     assert tail.startswith("OUTPUT CONTRACT")
     assert "no prose" in tail.lower()
+    assert "kanban_complete" in tail
     assert prompt.index("Conversation transcript") < prompt.index("OUTPUT CONTRACT")
     assert "<tool_call>" in tail
+
+
+def test_chat_caller_contract_still_allows_plain_text_answer(monkeypatch):
+    monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+    tools = [
+        {
+            "type": "function",
+            "function": {"name": "terminal", "description": "", "parameters": {}},
+        }
+    ]
+    prompt = _format_messages_as_prompt(
+        [{"role": "user", "content": "hello"}], model="glm-5.3-flash", tools=tools
+    )
+    tail = prompt.rsplit("\n\n", 1)[-1]
+    assert tail.startswith("OUTPUT CONTRACT")
+    assert "plain-text answer" in tail
+    assert "kanban_complete" not in tail
 
 
 def test_no_output_contract_when_no_tools_are_present():
