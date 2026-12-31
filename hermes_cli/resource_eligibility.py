@@ -418,6 +418,50 @@ def is_concurrency_wall_failure(reason: Any, detail: Any = "") -> bool:
     )
 
 
+def _propagate_shared_bucket_cooldown(
+    ledger: dict,
+    cooldowns: dict,
+    profile: str,
+    *,
+    now: float,
+    effective: int,
+    reason: str,
+    detail: str,
+) -> None:
+    """Cool sibling L1 profiles of the same shared quota bucket.
+
+    Mirrors the wall onto every profile in the same L1 quotaPoolId group so
+    the cooldown protects the account bucket, not only the one worker that
+    happened to surface the 429. Single-member and L2/L3 groups are untouched.
+    """
+    try:
+        from hermes_cli import kanban_db as _kb
+
+        siblings = _kb._b05_shared_group_sibling_profiles(ledger, profile)
+    except Exception:
+        return
+    if not siblings:
+        return
+    stamp = _iso_or_now(now)
+    text = " ".join(str(detail or "").split())[:500]
+    for sibling in siblings:
+        existing = cooldowns.get(sibling)
+        until_ts = now + effective
+        if isinstance(existing, dict):
+            old = existing.get("until")
+            if isinstance(old, (int, float)) and not isinstance(old, bool):
+                until_ts = max(float(old), until_ts)
+        cooldowns[sibling] = {
+            "until": until_ts,
+            "cooldown_seconds": effective,
+            "at": stamp,
+            "failures": 1,
+            "reason": "shared quota/entitlement wall",
+            "detail": text,
+            "shared_account_wall_from": profile,
+        }
+
+
 def record_resource_failure(
     profile: str,
     *,
@@ -483,6 +527,11 @@ def record_resource_failure(
                     "reason": reason or "provider qualification wall",
                     "detail": " ".join(str(detail or "").split())[:500],
                 }
+                _propagate_shared_bucket_cooldown(
+                    ledger, cooldowns, profile,
+                    now=now, effective=effective,
+                    reason=reason, detail=detail,
+                )
                 ledger["profileQuotaCooldowns"] = cooldowns
                 changed = True
             elif scope == "model":
@@ -533,6 +582,11 @@ def record_resource_failure(
                         "reason": "All approved models cooling",
                         "detail": " ".join(str(detail or "").split())[:500],
                     }
+                    _propagate_shared_bucket_cooldown(
+                        ledger, cooldowns, profile,
+                        now=now, effective=effective,
+                        reason=reason, detail=detail,
+                    )
                     ledger["profileQuotaCooldowns"] = cooldowns
             else:
                 return False

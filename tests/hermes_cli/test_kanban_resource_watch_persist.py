@@ -302,3 +302,19 @@ def test_tick_helper_tolerates_unavailable_writer(isolated):
     # An unavailable writer must degrade to a no-op instead of breaking the
     # dispatch tick.
     assert kw._b05_persist_resource_watch({}, writer_module=NoWriter()) is None
+
+
+def test_watch_tick_backup_holds_previous_snapshot_bytes(isolated):
+    path = _ledger(isolated)
+    initial = path.read_bytes()
+    first = kb.persist_resource_watch_snapshot(_detail(), now=1_800_000_000.0)
+    assert first["written"] is True
+    backup = isolated / "kanban" / "resource-state.json.bak-watch-tick"
+    # The rolling backup still preserves the exact pre-write ledger bytes
+    # (hard link to the previous inode, with a byte-copy fallback).
+    assert backup.read_bytes() == initial
+    first_bytes = path.read_bytes()
+    second = kb.persist_resource_watch_snapshot(_detail(), now=1_800_000_060.0)
+    assert second["written"] is True
+    assert backup.read_bytes() == first_bytes
+    assert path.read_bytes() != first_bytes

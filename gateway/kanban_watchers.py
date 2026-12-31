@@ -305,6 +305,25 @@ def _b05_elastic_snapshot(ledger: "Optional[dict]") -> dict:
         return {}
 
 
+def _b05_elastic_controller_info(ledger: "Optional[dict]") -> dict:
+    """Whether the elastic controller module is loaded in this process.
+
+    Distinguishes "controller has no state yet" from "an old gateway process
+    is still running pre-controller code" when reading capacity.json.
+    """
+    try:
+        from hermes_cli import elastic_concurrency as _elastic
+
+        state = ledger.get(_elastic.ROOT_KEY) if isinstance(ledger, dict) else None
+        return {
+            "schema": _elastic.SCHEMA,
+            "loaded": True,
+            "state_present": isinstance(state, dict) and bool(state),
+        }
+    except Exception:
+        return {"schema": None, "loaded": False, "state_present": False}
+
+
 def _b05_elastic_probe_tick(
     conn: sqlite3.Connection,
     ledger: "Optional[dict]",
@@ -464,10 +483,19 @@ def _b05_exact_channel_record(
             window_expired = instant.timestamp() <= now
         except (ValueError, OverflowError, OSError):
             window_expired = True
+    # Resource lifecycle is part of the same ledger fact (install-tree
+    # protection): DRAINED/DETACHED/unknown pools take no new work, so their
+    # projected effective capacity is zero even while the Owner status stays
+    # green. Evaluated on every read.
+    from hermes_cli.resource_eligibility import pool_lifecycle_state
+
+    lifecycle = pool_lifecycle_state(pool)
+    lifecycle_active = lifecycle == "ACTIVE"
     effective = (
         concurrency
         if status == "green" and not cooling and not profile_cooling
         and not retired and not window_expired and not all_skus_cooling
+        and lifecycle_active
         else 0
     )
     observed_at = ledger.get("updated_at")
@@ -476,6 +504,8 @@ def _b05_exact_channel_record(
     qualification = "ELIGIBLE"
     if status != "green":
         qualification = "POOL_NOT_GREEN"
+    elif not lifecycle_active:
+        qualification = f"LIFECYCLE_{lifecycle}"
     elif cooling:
         qualification = "POOL_COOLING"
     elif profile_cooling:
@@ -507,7 +537,113 @@ def _b05_exact_channel_record(
             "usableSkus": usable_skus,
             "declaredSkus": declared_skus,
         })
+    if not lifecycle_active:
+        record["unavailableReason"] = f"lifecycle={lifecycle.lower()}"
     return record
+
+
+def _b05_shared_group_context(
+    ledger: "Optional[dict]", now: float
+) -> "dict[str, dict]":
+    """Per-pool shared-account bucket context for channel projections.
+
+    A shared ``quotaPoolId`` group is ONE account bucket: the dispatcher sizes
+    it with a single limit (min across members, overlaid with the closed-loop
+    elastic level) and refuses the whole group while any member is red,
+    cooling or lifecycle-inactive. Channel projections must present that same
+    truth instead of inventing N independent seats.
+    """
+    try:
+        from hermes_cli import kanban_db as _kb
+    except Exception:
+        return {}
+    pools = ledger.get("pools") if isinstance(ledger, dict) else None
+    if not isinstance(pools, list):
+        return {}
+    try:
+        groups = _kb._b05_pool_entries(pools)
+    except Exception:
+        return {}
+    out: "dict[str, dict]" = {}
+    for group in groups:
+        members = [
+            p for p in group.get("pools", [])
+            if isinstance(p, dict) and isinstance(p.get("id"), str) and p.get("id")
+        ]
+        ids = [p["id"] for p in members]
+        if len(ids) < 2 or any(pid in out for pid in ids):
+            continue  # single-member groups keep the legacy exact record shape
+        try:
+            reason, limit = _kb._b05_pool_group_assessment(group, now, ledger=ledger)
+        except Exception:
+            reason, limit = "group_assessment_error", 0
+        try:
+            key = _kb._b05_pool_identity(members[0], 0)
+        except Exception:
+            key = None
+        primary = str(group.get("id") or ids[0])
+        if primary not in ids:
+            primary = ids[0]
+        try:
+            limit_int = max(0, int(limit))
+        except (TypeError, ValueError, OverflowError):
+            limit_int = 0
+        info = {
+            "key": key,
+            "members": ids,
+            "primary": primary,
+            "reason": reason,
+            "limit": limit_int,
+        }
+        for pid in ids:
+            out[pid] = info
+    return out
+
+
+def _b05_apply_shared_group_context(record: dict, info: dict) -> None:
+    """Overlay shared-bucket truth onto one exact channel record (in place).
+
+    Every member carries ``quotaGroup`` / ``quotaGroupMembers`` /
+    ``quotaGroupPrimary`` / ``quotaGroupLimit``. Exactly ONE member (the group
+    primary) carries the bucket ``effective``; peers project 0 with
+    ``SHARED_GROUP_PEER`` so summing channel ``effective`` across the ledger
+    can never double count one account's quota.
+    """
+    reason = info.get("reason")
+    limit = int(info.get("limit") or 0)
+    record["quotaGroup"] = info.get("key")
+    record["quotaGroupMembers"] = list(info.get("members") or [])
+    record["quotaGroupPrimary"] = info.get("primary")
+    record["quotaGroupLimit"] = limit
+    # Bucket-level availability, identical on every member, so a lane reader
+    # can ask "can my shared bucket take work?" without summing peers.
+    record["quotaGroupEffective"] = 0 if (reason is not None or limit <= 0) else limit
+    if reason is not None or limit <= 0:
+        record["effective"] = 0
+        record["unavailableReason"] = reason or "zero_group_limit"
+        record["qualification"] = "SHARED_GROUP_UNAVAILABLE"
+        if "light" in record:
+            record["light"] = "RED"
+            record["qualified"] = False
+        return
+    if info.get("primary") == record.get("id"):
+        # The group's bucket limit (already overlaid with the closed-loop
+        # elastic level) is what the dispatcher grants, so an individually
+        # eligible primary projects that limit, never its smaller declared
+        # per-pool concurrency.
+        try:
+            own = int(record.get("effective") or 0)
+        except (TypeError, ValueError, OverflowError):
+            own = 0
+        record["effective"] = limit if own > 0 else 0
+        if record["effective"] <= 0 and record.get("qualification") in (None, "ELIGIBLE"):
+            record["qualification"] = "SHARED_GROUP_MEMBER_INELIGIBLE"
+    else:
+        record["effective"] = 0
+        record["qualification"] = "SHARED_GROUP_PEER"
+    if "light" in record:
+        record["light"] = "GREEN" if record["effective"] > 0 else "RED"
+        record["qualified"] = record["effective"] > 0
 
 
 def _b05_exact_channel_projections(
@@ -527,6 +663,8 @@ def _b05_exact_channel_projections(
          if isinstance(pool, dict) and isinstance(pool.get("id"), str) and pool.get("id")),
         key=lambda pool: pool["id"],
     )
+    current = time.time() if now is None else now
+    group_ctx = _b05_shared_group_context(ledger, current)
     rows = []
     seen = set()
     for pool in candidates:
@@ -535,8 +673,12 @@ def _b05_exact_channel_projections(
             continue
         seen.add(pool_id)
         record = _b05_exact_channel_record(ledger, pool_id, now=now)
-        if record is not None:
-            rows.append(record)
+        if record is None:
+            continue
+        info = group_ctx.get(pool_id)
+        if info is not None:
+            _b05_apply_shared_group_context(record, info)
+        rows.append(record)
     return rows
 
 
@@ -564,6 +706,43 @@ def _b05_pressure_thresholds() -> dict:
     if not isinstance(data, dict):
         return {}
     return data
+
+
+def _b05_parse_macos_swapusage(text: str) -> "Optional[dict]":
+    """Parse ``sysctl -n vm.swapusage`` into an ADVISORY-only observation.
+
+    macOS swap "used" includes compressed/inactive pages, so it is NOT the
+    Linux ``Swap: used/total`` figure and must never feed the swap shrink
+    gate. It is published alongside the real UNKNOWN gate value so an
+    operator can see swap activity instead of a silent null.
+    """
+    import re as _re
+
+    match = _re.search(
+        r"total\s*=\s*([0-9]+(?:\.[0-9]+)?)M\s+used\s*=\s*([0-9]+(?:\.[0-9]+)?)M"
+        r"\s+free\s*=\s*([0-9]+(?:\.[0-9]+)?)M",
+        text or "",
+    )
+    if match is None:
+        return None
+    try:
+        total = float(match.group(1))
+        used = float(match.group(2))
+        free = float(match.group(3))
+    except ValueError:
+        return None
+    if total <= 0:
+        return None
+    return {
+        "source": "sysctl vm.swapusage",
+        "total_mb": round(total, 1),
+        "used_mb": round(used, 1),
+        "free_mb": round(free, 1),
+        "used_percent": round(used / total * 100.0, 1),
+        "advisory": True,
+        "gate_eligible": False,
+        "reason": "macOS swap used includes compressed/inactive pages; not comparable to Linux swap pressure",
+    }
 
 
 def _b05_read_host_pressure() -> dict:
@@ -681,8 +860,23 @@ def _b05_read_host_pressure() -> dict:
                     pressure["memory"]["status"] = "OK"
             except (OSError, ValueError, IndexError):
                 pressure["sources"]["vm_stat"] = "UNKNOWN"
-        # Swap remains UNKNOWN on macOS: vm.swapusage "used" includes
-        # compressed/inactive pages and is not comparable to Linux swap pressure.
+        # Swap stays UNKNOWN for gating on macOS: vm.swapusage "used" includes
+        # compressed/inactive pages and is not comparable to Linux swap
+        # pressure. It is still read and published as an explicit advisory
+        # so the missing gate input is visible instead of a silent null.
+        try:
+            swap_out = subprocess.run(
+                ["sysctl", "-n", "vm.swapusage"], capture_output=True, text=True,
+                timeout=3,
+            )
+            if swap_out.returncode != 0:
+                raise OSError("sysctl exited %d" % swap_out.returncode)
+            parsed_swap = _b05_parse_macos_swapusage(swap_out.stdout)
+            pressure["sources"]["vm.swapusage"] = time.time()
+            if parsed_swap is not None:
+                pressure["memory"]["swap_macos_advisory"] = parsed_swap
+        except (OSError, ValueError, IndexError):
+            pressure["sources"]["vm.swapusage"] = "UNKNOWN"
     try:
         result = subprocess.run(
             ["df", "-kP", "/"], capture_output=True, text=True, timeout=3,
@@ -783,6 +977,107 @@ def _b05_queue_depth(conn: sqlite3.Connection) -> "Optional[int]":
         last_exc,
     )
     return None
+
+
+def _b05_pressure_confirmation(
+    pressure: dict, previous: "Optional[dict]", thresholds: dict
+) -> "tuple[dict, dict]":
+    """Two-sample confirmation for the built-in marginal pressure tiers.
+
+    A single marginal reading — disk or memory availability in the 5..10%
+    band (built-in -1 tier), or swap used in the 60..85% band — flips
+    capacity for just one tick when the metric dithers around the line
+    (the observed case: disk at 9.8% <-> 10.2%). Such a reading is held for
+    one tick and applies only when the previous tick's real observation was
+    also in that band. Severe tiers (disk/memory < 5%, swap > 85%) and any
+    Owner-configured threshold are never delayed; recovery is immediate;
+    with no previous observation the shrink applies at once (conservative).
+
+    Returns ``(view, notes)``. ``view`` is a bounded copy safe to pass to
+    the reduction helpers; the published ``host_pressure`` stays untouched.
+    """
+    view = dict(pressure)
+    notes: dict = {}
+    prev = previous if isinstance(previous, dict) else {}
+    prev_disk = prev.get("disk") if isinstance(prev.get("disk"), dict) else {}
+    prev_mem = prev.get("memory") if isinstance(prev.get("memory"), dict) else {}
+
+    def _num(value: Any) -> "Optional[float]":
+        if isinstance(value, bool) or not isinstance(value, (int, float)):
+            return None
+        return float(value)
+
+    disk = pressure.get("disk")
+    if (
+        isinstance(disk, dict)
+        and thresholds.get("disk_available_percent_low") is None
+        and thresholds.get("disk_available_percent_mid") is None
+    ):
+        avail = _num(disk.get("available_percent")) if disk.get("status") == "OK" else None
+        prev_avail = (
+            _num(prev_disk.get("available_percent"))
+            if prev_disk.get("status") == "OK" else None
+        )
+        if avail is not None and 5.0 <= avail < 10.0:
+            if prev_avail is not None and prev_avail >= 10.0:
+                held = dict(disk)
+                held["status"] = "UNKNOWN"
+                held["available_percent"] = None
+                view["disk"] = held
+                notes["disk"] = {
+                    "state": "confirming", "observed": avail,
+                    "previous": prev_avail, "threshold": 10.0,
+                }
+            else:
+                notes["disk"] = {"state": "low", "observed": avail}
+
+    mem = pressure.get("memory")
+    if isinstance(mem, dict):
+        mem_view = dict(mem)
+        changed = False
+        prev_swap = _num(prev_mem.get("swap_used_percent"))
+        if mem.get("status") == "OK":
+            avail = _num(mem.get("available_percent"))
+            if avail is None:
+                avail = _num(mem.get("free_percent"))
+            prev_avail = _num(prev_mem.get("available_percent"))
+            if prev_avail is None:
+                prev_avail = _num(prev_mem.get("free_percent"))
+            if (
+                avail is not None
+                and 5.0 <= avail < 10.0
+                and prev_avail is not None
+                and prev_avail >= 10.0
+            ):
+                mem_view["status"] = "UNKNOWN"
+                mem_view["available_percent"] = None
+                mem_view["free_percent"] = None
+                changed = True
+                notes["memory"] = {
+                    "state": "confirming", "observed": avail,
+                    "previous": prev_avail, "threshold": 10.0,
+                }
+            elif avail is not None and 5.0 <= avail < 10.0:
+                notes["memory"] = {"state": "low", "observed": avail}
+        swap = _num(mem.get("swap_used_percent"))
+        if (
+            thresholds.get("swap_used_percent_high") is None
+            and swap is not None
+            and 60.0 < swap <= 85.0
+            and prev_swap is not None
+            and prev_swap <= 60.0
+        ):
+            mem_view["swap_used_percent"] = None
+            changed = True
+            notes["swap"] = {
+                "state": "confirming", "observed": swap,
+                "previous": prev_swap, "threshold": 60.0,
+            }
+        elif swap is not None and 60.0 < swap <= 85.0:
+            notes["swap"] = {"state": "high", "observed": swap}
+        if changed:
+            view["memory"] = mem_view
+    return view, notes
 
 
 def _b05_default_pressure_reduction(
@@ -904,15 +1199,6 @@ def _b05_dispatch_capacity(
                     "hold_reason": "resource ledger identity conflict",
                 })
                 return 0, detail
-            elastic_promoted: dict = {}
-            try:
-                elastic_promoted = _b05_elastic_probe_tick(conn, ledger)
-                if elastic_promoted:
-                    refreshed = _b05_read_ledger()
-                    if refreshed is not None:
-                        ledger = refreshed
-            except Exception:
-                elastic_promoted = {}
             slots = _b05_strict_pool_slots(ledger, conn=conn)
             if slots is None:
                 detail.update({
@@ -1011,6 +1297,24 @@ def _b05_dispatch_capacity(
                 pressure = _b05_read_host_pressure()
             if thresholds is None:
                 thresholds = _b05_pressure_thresholds()
+            # The previous tick's real observation rides in the ledger; it is
+            # used only to confirm a marginal reading for one tick, never as a
+            # substitute for the current sample.
+            pressure_confirmation: dict = {}
+            pressure_view = pressure
+            try:
+                previous_observation = (
+                    ledger.get("hostResourceObservation")
+                    if isinstance(ledger, dict) else None
+                )
+                pressure_view, pressure_confirmation = _b05_pressure_confirmation(
+                    pressure if isinstance(pressure, dict) else {},
+                    previous_observation,
+                    thresholds,
+                )
+            except Exception:
+                pressure_confirmation = {}
+                pressure_view = pressure
             if isolation_capacity is None:
                 isolation_capacity = _b05_declared_capacity(
                     ledger, ("isolationCapacity", "isolation_capacity")
@@ -1022,37 +1326,112 @@ def _b05_dispatch_capacity(
                 if queue is not None and running is not None
                 else None
             )
-            effective = max(0, int(slots))
-            if demand is not None:
-                effective = min(effective, demand)
-            if isolation_capacity is not None:
-                effective = min(effective, max(0, int(isolation_capacity)))
-            if write_domain_capacity is not None:
-                effective = min(effective, max(0, int(write_domain_capacity)))
-            if queue is None or running is None:
-                # Cannot verify waiting work or active sessions: do not expand.
-                effective = 0
-                detail["dispatch_hold"] = True
-            if effective > 0:
+
+            def _capped(slot_value: int) -> int:
+                value = max(0, int(slot_value))
+                if demand is not None:
+                    value = min(value, demand)
+                if isolation_capacity is not None:
+                    value = min(value, max(0, int(isolation_capacity)))
+                if write_domain_capacity is not None:
+                    value = min(value, max(0, int(write_domain_capacity)))
+                return value
+
+            def _with_pressure(capped: int) -> int:
+                if queue is None or running is None:
+                    # Cannot verify waiting work or active sessions: do not expand.
+                    return 0
+                if capped <= 0:
+                    return 0
                 # Owner-configured thresholds take precedence per dimension;
                 # unconfigured disk/memory/swap dimensions still get
                 # conservative built-in MIN reductions and recover on a later
                 # tick when observations improve.
-                headroom = _b05_host_headroom(effective, pressure=pressure)
-                effective = _b05_default_pressure_reduction(
-                    headroom, pressure=pressure, thresholds=thresholds
+                headroom = _b05_host_headroom(capped, pressure=pressure_view)
+                return _b05_default_pressure_reduction(
+                    headroom, pressure=pressure_view, thresholds=thresholds
                 )
+
+            pre_pressure = _capped(slots)
+            effective = _with_pressure(pre_pressure)
+            if queue is None or running is None:
+                detail["dispatch_hold"] = True
+
+            # Elastic +1 probe runs only AFTER every real cap is known, and
+            # only when one more slot would actually become spawnable this
+            # tick. Probing earlier burned the clean-evidence counter and
+            # raised the level even while write-domain / host-pressure /
+            # demand caps made an extra worker impossible.
+            elastic_promoted: dict = {}
+            try:
+                if (
+                    effective > 0
+                    and _with_pressure(_capped(slots + 1)) > effective
+                ):
+                    elastic_promoted = _b05_elastic_probe_tick(conn, ledger)
+                    if elastic_promoted:
+                        refreshed = _b05_read_ledger()
+                        if refreshed is not None:
+                            ledger = refreshed
+                            new_slots = _b05_strict_pool_slots(ledger, conn=conn)
+                            if new_slots is not None:
+                                slots = new_slots
+                                pre_pressure = _capped(slots)
+                                effective = _with_pressure(pre_pressure)
+            except Exception:
+                elastic_promoted = {}
+
+            pressure_applied = bool(
+                queue is not None and running is not None
+                and effective < pre_pressure
+            )
+            candidates = [
+                ("pool_slots", slots),
+                ("demand", demand),
+                ("isolation_capacity", isolation_capacity),
+                ("write_domain_capacity", write_domain_capacity),
+            ]
+            present = [
+                (name, int(value)) for name, value in candidates
+                if value is not None
+            ]
+            binding_cap = None
+            if queue is None or running is None:
+                binding_cap = "demand_unknown"
+            elif present:
+                min_value = min(value for _, value in present)
+                binding_cap = next(
+                    name for name, value in present if value == min_value
+                )
+                if pressure_applied:
+                    binding_cap = "host_pressure"
+            pressure = pressure if isinstance(pressure, dict) else {}
+            sources = pressure.get("sources")
+            sources = sources if isinstance(sources, dict) else {}
+            pressure_sources_missing = sorted(
+                str(name) for name, value in sources.items()
+                if value == "UNKNOWN"
+            )
+
             detail.update({
                 "ledger_status": "VALID",
                 "ledger_freshness": ledger_freshness,
+                "facts_freshness": _kb._b05_ledger_facts_freshness(
+                    ledger, now=time.time()
+                ),
                 "pool_slots": slots,
                 "queue_depth": queue,
                 "running_count": running,
                 "demand_slots": demand,
                 "isolation_capacity": isolation_capacity,
                 "write_domain_capacity": write_domain_capacity,
+                "binding_cap": binding_cap,
+                "pressure_applied": pressure_applied,
+                "pressure_confirmation": pressure_confirmation,
+                "host_pressure_sources_missing": pressure_sources_missing,
                 "host_pressure": pressure,
                 "channels": _b05_exact_channel_projections(ledger),
+                "elastic_controller": _b05_elastic_controller_info(ledger),
                 "elastic_concurrency": _b05_elastic_snapshot(ledger),
                 "elastic_probe": elastic_promoted,
                 "effective": max(0, int(effective)),

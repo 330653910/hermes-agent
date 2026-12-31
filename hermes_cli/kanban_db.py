@@ -6086,12 +6086,17 @@ def complete_task(
     # quota-wall cooldown recorded by a prior failed attempt.
     if _done_task and _done_task.assignee:
         clear_provider_quota_cooldown(_done_task.assignee)
-        try:
-            from hermes_cli import elastic_concurrency as _elastic
+        # Elastic concurrency evidence counts ONLY dispatcher-spawned worker
+        # runs (the worker process carries HERMES_KANBAN_TASK == its task id).
+        # Administrative order closures from a bare CLI call must never look
+        # like clean capacity evidence and ratchet a bucket level up.
+        if str(os.environ.get("HERMES_KANBAN_TASK") or "").strip() == str(_done_task.id):
+            try:
+                from hermes_cli import elastic_concurrency as _elastic
 
-            _elastic.note_clean_completion(_done_task.assignee)
-        except Exception:
-            pass
+                _elastic.note_clean_completion(_done_task.assignee)
+            except Exception:
+                pass
     _fire_kanban_lifecycle_hook(
         "kanban_task_completed",
         task_id,
@@ -12169,14 +12174,40 @@ def record_provider_quota_wall(
             # 30 minutes; the first wall keeps the caller's exact cooldown.
             base = max(60, int(cooldown_seconds))
             effective = base if failures <= 1 else min(base * 2, 3600)
+            until_ts = now + effective
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+            clean_detail = " ".join(str(detail or "").split())[:500]
             cooldowns[profile] = {
-                "until": now + effective,
+                "until": until_ts,
                 "cooldown_seconds": effective,
-                "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+                "at": stamp,
                 "failures": failures,
                 "reason": "provider quota/entitlement wall",
-                "detail": " ".join(str(detail or "").split())[:500],
+                "detail": clean_detail,
             }
+            # Shared-account bucket: cool sibling L1 profiles of the same
+            # quotaPoolId so one 429 incident does not let the next profile
+            # walk straight back into the same wall.
+            try:
+                siblings = _b05_shared_group_sibling_profiles(ledger, profile)
+            except Exception:
+                siblings = []
+            for sibling in siblings:
+                prior_sib = cooldowns.get(sibling)
+                sib_until = until_ts
+                if isinstance(prior_sib, dict):
+                    old_until = prior_sib.get("until")
+                    if isinstance(old_until, (int, float)) and not isinstance(old_until, bool):
+                        sib_until = max(float(old_until), sib_until)
+                cooldowns[sibling] = {
+                    "until": sib_until,
+                    "cooldown_seconds": effective,
+                    "at": stamp,
+                    "failures": failures,
+                    "reason": "shared quota/entitlement wall",
+                    "detail": clean_detail,
+                    "shared_account_wall_from": profile,
+                }
             ledger["profileQuotaCooldowns"] = cooldowns
             tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
             tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
@@ -12272,7 +12303,9 @@ def _b05_compose_resource_watch_observation(detail: Any, *, now: float) -> dict:
             for key in (
                 "board", "effective", "pool_slots", "dispatch_mode",
                 "dispatch_max_spawn", "queue_depth", "ceiling",
-                "ledger_freshness", "ledger_status",
+                "ledger_freshness", "ledger_status", "facts_freshness",
+                "binding_cap", "pressure_applied",
+                "host_pressure_sources_missing", "elastic_controller",
             )
             if key in detail
         },
@@ -12356,11 +12389,32 @@ def persist_resource_watch_snapshot(detail: Any, *, now: Optional[float] = None)
             tmp.write_text(text, encoding="utf-8")
             os.chmod(tmp, stat_module.S_IMODE(info.st_mode))
             backup = path.with_name(path.name + ".bak-watch-tick")
-            backup.write_bytes(before_bytes)
-            os.chmod(backup, stat_module.S_IMODE(info.st_mode))
+            # The rolling backup is a hard link to the previous file's inode,
+            # not a second full-size copy: the ledger already carries ~283KB of
+            # mostly static freeOfferDiscovery data, and re-copying all 380KB
+            # every 60s doubled the per-tick write amplification under the
+            # ledger lock. Falls back to a byte copy when hard links are
+            # unavailable (e.g. a filesystem that refuses them).
+            link_tmp = path.with_name(path.name + f".bak.tmp.watch.{os.getpid()}")
+            try:
+                try:
+                    link_tmp.unlink()
+                except OSError:
+                    pass
+                os.link(path, link_tmp)
+                os.replace(link_tmp, backup)
+            except OSError:
+                try:
+                    link_tmp.unlink()
+                except OSError:
+                    pass
+                backup.write_bytes(before_bytes)
+                os.chmod(backup, stat_module.S_IMODE(info.st_mode))
             os.replace(tmp, path)
             try:
-                if json.loads(path.read_text(encoding="utf-8")) != ledger:
+                # Byte-exact readback is both stronger than a parsed compare
+                # and avoids re-parsing the whole 380KB document under lock.
+                if path.read_text(encoding="utf-8") != text:
                     raise ValueError("resource watch snapshot read-back mismatch")
             except BaseException:
                 os.replace(backup, path)
@@ -12514,6 +12568,69 @@ def _b05_ledger_validation_error(
     if observed - current > B05_LEDGER_FUTURE_SKEW_SECONDS:
         return "future_updated_at"
     return None
+
+
+def _b05_ledger_facts_freshness(
+    ledger: Any, *, now: Optional[float] = None
+) -> dict:
+    """Advisory age of the ledger's RESOURCE FACTS, separate from heartbeat.
+
+    The 60s Resource Watch tick rewrites ``updated_at`` so the ledger always
+    looks fresh while the gateway lives; that clock measures observer
+    liveness, not how recently the pool/entitlement facts were verified.
+    ``policyUpdatedAt`` is the last non-heartbeat writer time (Owner edit,
+    lifecycle change, quota wall) and per-pool ``observed_at`` values record
+    earlier live checks. This block publishes that age honestly; it is
+    advisory and never changes the existing dispatch gate.
+    """
+    current = time.time() if now is None else float(now)
+    window = _b05_ledger_freshness_seconds()
+    source = ledger.get("policyUpdatedAt") if isinstance(ledger, dict) else None
+    facts_base = "policyUpdatedAt"
+    observed = _b05_parse_utc_timestamp(source)
+    if observed is None:
+        facts_base = "updated_at"
+        observed = (
+            _b05_parse_utc_timestamp(ledger.get("updated_at"))
+            if isinstance(ledger, dict) else None
+        )
+    if observed is None:
+        status = "UNKNOWN"
+        age = None
+    else:
+        age = round(max(0.0, current - observed), 3)
+        status = "FRESH" if age <= window else "STALE"
+    pools = ledger.get("pools") if isinstance(ledger, dict) else None
+    pools = pools if isinstance(pools, list) else []
+    oldest = None
+    missing = 0
+    for pool in pools:
+        if not isinstance(pool, dict):
+            continue
+        stamp = _b05_parse_utc_timestamp(pool.get("observed_at"))
+        if stamp is None:
+            missing += 1
+            continue
+        if oldest is None or stamp < oldest:
+            oldest = stamp
+    return {
+        "status": status,
+        "facts_updated_at": source if observed is not None and facts_base == "policyUpdatedAt" else (
+            ledger.get("updated_at") if isinstance(ledger, dict) else None
+        ),
+        "age_seconds": age,
+        "freshness_window_seconds": window,
+        "basis": facts_base,
+        "oldest_pool_observed_at": (
+            time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(oldest))
+            if oldest is not None else None
+        ),
+        "oldest_pool_observation_age_seconds": (
+            round(max(0.0, current - oldest), 3) if oldest is not None else None
+        ),
+        "pools_without_observed_at": missing,
+        "advisory": True,
+    }
 
 
 def _b05_ledger_freshness(
@@ -12744,6 +12861,40 @@ def _b05_pool_entries(pools: list) -> list[dict]:
         )
         group["pools"].append(pool)
     return list(groups.values())
+
+
+def _b05_shared_group_sibling_profiles(ledger: Any, profile: str) -> list[str]:
+    """Other L1 profiles sharing one quota bucket with ``profile``.
+
+    A shared-account wall (e.g. one codebuddy account shared by several free
+    profiles) applies to the whole bucket: writing the cooldown only on the
+    profile that happened to report the 429 leaves sibling profiles free to
+    be dispatched straight into the same wall. L2/L3 groups and single-member
+    groups return an empty list so paid fallback and solo seats are untouched.
+    """
+    name = (profile or "").strip()
+    if not name or not isinstance(ledger, dict):
+        return []
+    pools = ledger.get("pools")
+    if not isinstance(pools, list):
+        return []
+    try:
+        groups = _b05_pool_entries(pools)
+    except Exception:
+        return []
+    for group in groups:
+        members = [p for p in group.get("pools", []) if isinstance(p, dict)]
+        if not members:
+            continue
+        profiles: set[str] = set()
+        for pool in members:
+            profiles |= _b05_pool_profiles(pool)
+        if name not in profiles:
+            continue
+        if any(_b05_pool_tier_rank(pool) != 0 for pool in members):
+            return []
+        return sorted(other for other in profiles if other != name)
+    return []
 
 
 def _b05_pool_paid_path_violation(pool: dict) -> Optional[str]:

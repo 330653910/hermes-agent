@@ -49,6 +49,26 @@ MAX_LIMIT = 32
 # Walls of one shared-account incident (all concurrent workers hitting 429 at
 # once) must shrink the level only once, not once per worker.
 WALL_DEBOUNCE_SECONDS = 300.0
+# Bounded level-transition trail kept per bucket inside the existing ledger:
+# answers "why did the level move" without a second ledger or time-series DB.
+HISTORY_LIMIT = 32
+
+
+def _history_of(entry: Any) -> list:
+    """Existing bounded transition trail of a stored entry (never shared)."""
+    raw = entry.get("history") if isinstance(entry, dict) else None
+    if not isinstance(raw, list):
+        return []
+    return [dict(row) for row in raw if isinstance(row, dict)][-HISTORY_LIMIT:]
+
+
+def _append_history(history: list, event: str, now: float, **fields: Any) -> None:
+    record: dict = {"at": _iso(now), "ts": round(float(now), 3), "event": event}
+    for key, value in fields.items():
+        if value is not None:
+            record[key] = value
+    history.append(record)
+    del history[:-HISTORY_LIMIT]
 
 
 def _iso(now: float) -> str:
@@ -164,7 +184,7 @@ def configured_base(ledger: Any, group_key: str) -> Optional[int]:
         return None
 
 
-def _fresh_entry(entry: Any, base: int) -> dict:
+def _fresh_entry(entry: Any, base: int, now: Optional[float] = None) -> dict:
     """Normalize a stored entry; an Owner base change resets the level."""
     if (
         isinstance(entry, dict)
@@ -183,7 +203,17 @@ def _fresh_entry(entry: Any, base: int) -> dict:
                 out["clean_completions"] = max(0, int(out.get("clean_completions") or 0))
             except (TypeError, ValueError, OverflowError):
                 out["clean_completions"] = 0
+            out["history"] = _history_of(entry)
             return out
+    history = _history_of(entry)
+    if isinstance(entry, dict) and now is not None:
+        _append_history(
+            history,
+            "owner_base_reset",
+            float(now),
+            from_base=entry.get("base_concurrency"),
+            to_base=base,
+        )
     return {
         "schema": SCHEMA,
         "base_concurrency": base,
@@ -195,6 +225,7 @@ def _fresh_entry(entry: Any, base: int) -> dict:
         "last_wall_profile": None,
         "last_promoted_at": None,
         "wall_events": 0,
+        "history": history,
     }
 
 
@@ -273,6 +304,7 @@ def snapshot(ledger: Any, *, now: Optional[float] = None) -> dict:
                     "last_wall_at": entry.get("last_wall_at"),
                     "last_promoted_at": entry.get("last_promoted_at"),
                     "wall_events": int(entry.get("wall_events") or 0),
+                    "history": _history_of(entry)[-16:],
                 })
             out[key] = row
     except Exception:
@@ -295,7 +327,7 @@ def note_clean_completion(
         if base is None or base <= 0:
             return False, None
         state = _state_map(ledger)
-        entry = _fresh_entry(state.get(key), base)
+        entry = _fresh_entry(state.get(key), base, now=current)
         limit = entry["limit"]
         entry["clean_completions"] = min(limit, int(entry["clean_completions"]) + 1)
         entry["last_clean_at"] = current
@@ -330,7 +362,7 @@ def note_quota_wall(
         if base is None or base <= 0:
             return False, None
         state = _state_map(ledger)
-        entry = _fresh_entry(state.get(key), base)
+        entry = _fresh_entry(state.get(key), base, now=current)
         old_limit = entry["limit"]
         prior_wall = entry.get("last_wall_at")
         same_incident = False
@@ -348,6 +380,19 @@ def note_quota_wall(
                 entry["wall_events"] = int(entry.get("wall_events") or 0) + 1
             except (TypeError, ValueError, OverflowError):
                 entry["wall_events"] = 1
+            history = _history_of(entry)
+            _append_history(
+                history,
+                "wall_shrink",
+                current,
+                **{
+                    "from": old_limit,
+                    "to": new_limit,
+                    "profile": str(profile)[:120],
+                    "detail": " ".join(str(detail or "").split())[:160] or None,
+                },
+            )
+            entry["history"] = history
         entry["updated_at"] = _iso(current)
         state[key] = entry
         return True, {
@@ -379,7 +424,7 @@ def try_probe(
         if base is None or base <= 0:
             return False, None
         state = _state_map(ledger)
-        entry = _fresh_entry(state.get(key), base)
+        entry = _fresh_entry(state.get(key), base, now=current)
         limit = entry["limit"]
         if limit >= MAX_LIMIT:
             return False, None
@@ -389,11 +434,18 @@ def try_probe(
         if isinstance(prior_wall, (int, float)) and not isinstance(prior_wall, bool):
             if 0.0 <= current - float(prior_wall) < WALL_DEBOUNCE_SECONDS:
                 return False, None
+        clean_used = int(entry["clean_completions"])
         new_limit = limit + 1
         entry["limit"] = new_limit
         entry["clean_required"] = new_limit
         entry["clean_completions"] = 0
         entry["last_promoted_at"] = current
+        history = _history_of(entry)
+        _append_history(
+            history, "probe_up", current,
+            **{"from": limit, "to": new_limit, "clean": clean_used},
+        )
+        entry["history"] = history
         entry["updated_at"] = _iso(current)
         state[key] = entry
         return True, new_limit

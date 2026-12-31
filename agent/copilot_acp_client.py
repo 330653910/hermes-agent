@@ -363,6 +363,24 @@ def _format_messages_as_prompt(
                 + json.dumps(tool_specs, ensure_ascii=False)
             )
 
+    # Independent ACP response-format constraint (Run2705, prose +
+    # dynamic-suffix XML): forbid prose prefixes/suffixes and require a pure
+    # tool-call block. The adapter returns an explicit structured format
+    # diagnostic for prose-adjacent XML tool-call envelopes, so a worker that
+    # emits prose + XML tool calls must instead emit a pure tool-block
+    # response. The whole-turn anti-injection gate, tool whitelist, closed
+    # tags and parameter-completeness fail-closed semantics stay unchanged.
+    if tools is not None and tools:
+        sections.append(
+            "RESPONSE FORMAT: emit ONLY a complete tool-call block for any tool "
+            "action (OpenAI function-call shape, or the Hermes-native "
+            "<tool_name>{...}</tool_name> tag shape). Do NOT wrap tool calls "
+            "in prose prefixes or prose suffixes and do NOT embed XML tool-"
+            "call tags around tool calls (prose-adjacent XML is rejected by the "
+            "adapter with an explicit structured format diagnostic). Return a "
+            "pure tool-block response to be accepted."
+        )
+
     if tool_choice is not None:
         sections.append(f"Tool choice hint: {json.dumps(tool_choice, ensure_ascii=False)}")
 
@@ -562,6 +580,60 @@ def _extract_tool_calls_from_text(
     cleaned = "\n".join(p.strip() for p in parts if p and p.strip()).strip()
     return extracted, cleaned
 
+
+
+# ---- Independent ACP response-format constraint (Run2705) -------------------
+# Run2705-style real Worker last messages emitted prose prefix + dynamic-suffix
+# XML tool-call envelopes that the whole-turn anti-injection gate refuses (0
+# tool calls), letting the worker exit its turn without
+# kanban_complete/kanban_block. This constraint keeps the fail-closed
+# extraction semantics unchanged and instead surfaces an explicit structured
+# format diagnostic for prose-adjacent XML so the worker can recognise it
+# and retry a compliant pure tool-block response.
+_PROSE_XML_WRAPPER_RE = re.compile(
+    r"<(?:tool_calls(?::[0-9a-fA-F]{6,16})?)(?:[^>]*)>(.*?)</tool_calls(?::[0-9a-fA-F]{6,16})?>",
+    re.DOTALL,
+)
+
+
+def _prose_xml_format_diagnostic(text: str) -> dict[str, Any] | None:
+    """Return an explicit structured format diagnostic when *the text* contains
+    XML tool-call-shaped tags mixed with prose (prose prefix/suffix or prose
+    inside a tool-call XML tag). Returns None for pure tool-call blocks or for
+    plain prose — those are handled by the normal extraction path.
+
+    The extraction gate, tool whitelist, closed tags and
+    parameter-completeness fail-closed semantics are NOT changed by this
+    helper; it only classifies the response format for the ACP worker to
+    recognise and retry.
+    """
+    if not isinstance(text, str):
+        return None
+    if not (
+        _PROSE_XML_WRAPPER_RE.search(text)
+        or _NATIVE_XML_TOOL_RE.search(text)
+    ):
+        return None
+    leftover = text
+    for _m in list(_PROSE_XML_WRAPPER_RE.finditer(text)):
+        leftover = leftover.replace(_m.group(0), "", 1)
+    for _m in list(_NATIVE_XML_TOOL_RE.finditer(text)):
+        leftover = leftover.replace(_m.group(0), "", 1)
+    if leftover.strip():
+        return {
+            "kind": "prose_mixed_with_tool_call_xml",
+            "message": (
+                "ACP response contains XML tool-call-shaped tags with prose "
+                "around or inside them (prose prefix/suffix or prose embedded in "
+                "a tool-call XML tag)."
+            ),
+            "required_action": (
+                "Return a pure tool-call block response: no prose prefix or "
+                "suffix, and no XML tool-call tags around tool calls. The adapter "
+                "fails closed on any prose-adjacent XML and will not execute it."
+            ),
+        }
+    return None
 
 
 def _ensure_path_within_cwd(path_text: str, cwd: str) -> Path:
@@ -800,6 +872,11 @@ class CopilotACPClient:
             reasoning=reasoning_text or None,
             reasoning_content=reasoning_text or None,
             reasoning_details=None,
+            # Independent ACP response-format constraint (Run2705): explicit
+            # structured format diagnostic for prose-adjacent XML tool-
+            # call envelopes, so the worker can recognise the malformed format
+            # and retry a compliant pure tool-block response.
+            format_diagnostic=_prose_xml_format_diagnostic(response_text),
         )
         finish_reason = "tool_calls" if tool_calls else "stop"
         choice = SimpleNamespace(message=assistant_message, finish_reason=finish_reason)

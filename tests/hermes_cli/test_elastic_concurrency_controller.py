@@ -361,3 +361,340 @@ def test_gateway_probe_tick_promotes_only_saturated_queued_clean_bucket(
     ])
     promoted2 = kw._b05_elastic_probe_tick(conn2, _read(path), now=now)
     assert promoted2 == {key: {"from": 2, "to": 3}}
+
+
+def test_admin_completion_without_worker_env_is_not_clean_evidence(
+    monkeypatch, tmp_path
+):
+    """Order closures from a bare CLI call must never look like clean capacity
+    evidence; only dispatcher-spawned workers (HERMES_KANBAN_TASK == task id)
+    accrue completion evidence."""
+    from pathlib import Path as _Path
+
+    home = tmp_path / ".hermes"
+    home.mkdir()
+    monkeypatch.setenv("HERMES_HOME", str(home))
+    monkeypatch.setattr(_Path, "home", lambda: tmp_path)
+    kb.init_db()
+    conn = kb.connect()
+    try:
+        path = home / "kanban" / "resource-state.json"
+        path.parent.mkdir(parents=True, exist_ok=True)
+        _write(path, _ledger([_l1()]))
+        key = "quota:acct:shared"
+
+        admin = kb.create_task(conn, title="admin close", assignee=PROFILE_A,
+                               created_by="test", initial_status="running")
+        monkeypatch.delenv("HERMES_KANBAN_TASK", raising=False)
+        assert kb.complete_task(conn, admin, result="closed by operator") is True
+        assert _read(path).get("elasticConcurrency", {}).get(key, {}).get(
+            "clean_completions", 0
+        ) == 0
+
+        worker = kb.create_task(conn, title="worker run", assignee=PROFILE_A,
+                                created_by="test", initial_status="running")
+        monkeypatch.setenv("HERMES_KANBAN_TASK", worker)
+        assert kb.complete_task(conn, worker, result="real run delivered") is True
+        assert _read(path)["elasticConcurrency"][key]["clean_completions"] == 1
+    finally:
+        conn.close()
+
+
+def test_channel_projection_shared_bucket_counted_once():
+    pools = [
+        _l1(pool_id="tencent:account-a", profile=PROFILE_A, concurrency=1),
+        _l1(pool_id="tencent:account-b", profile=PROFILE_B, concurrency=1),
+    ]
+    key = "quota:acct:shared"
+    ledger = _ledger(pools, {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 1,
+            "limit": 4,
+            "clean_completions": 0,
+        }
+    })
+    rows = kw._b05_exact_channel_projections(ledger, now=1000.0)
+    assert [r["id"] for r in rows] == ["tencent:account-a", "tencent:account-b"]
+    # ONE shared bucket of 4 - never 4 + 4.
+    assert sum(r["effective"] for r in rows) == 4
+    primary = rows[0]
+    peer = rows[1]
+    assert primary["effective"] == 4
+    assert primary["quotaGroup"] == key
+    assert primary["quotaGroupLimit"] == 4
+    assert primary["quotaGroupPrimary"] == "tencent:account-a"
+    assert peer["effective"] == 0
+    assert peer["qualification"] == "SHARED_GROUP_PEER"
+    assert peer["quotaGroupLimit"] == 4
+    assert peer["quotaGroupMembers"] == ["tencent:account-a", "tencent:account-b"]
+
+    # A cooling member blocks the whole shared bucket in the projection too.
+    cooling = [dict(p) for p in pools]
+    cooling[1]["cooldown_until"] = 2000.0
+    rows2 = kw._b05_exact_channel_projections(_ledger(cooling), now=1000.0)
+    assert [r["effective"] for r in rows2] == [0, 0]
+    assert all(r["qualification"] == "SHARED_GROUP_UNAVAILABLE" for r in rows2)
+    assert all(r["unavailableReason"] == "cooldown_active" for r in rows2)
+
+
+def test_channel_projection_detached_lifecycle_is_zero():
+    pool = {"id": "qiniu:free", "status": "green", "concurrency": 1,
+            "lifecycle": "DETACHED"}
+    rows = kw._b05_exact_channel_projections(_ledger([pool]), now=1000.0)
+    assert len(rows) == 1
+    assert rows[0]["effective"] == 0
+    assert rows[0]["unavailableReason"] == "lifecycle=detached"
+
+
+def _healthy_pressure():
+    now = time.time()
+    return {
+        "ts": now,
+        "sources": {"free": now, "df": now},
+        "disk": {"status": "OK", "available_percent": 100.0, "used_percent": 0.0},
+        "memory": {
+            "status": "OK",
+            "available_percent": 50.0,
+            "used_percent": 50.0,
+            "swap_used_percent": 0.0,
+        },
+    }
+
+
+def test_dispatch_probe_waits_for_spawnable_room(monkeypatch, tmp_path):
+    pools = [_l1(pool_id="acct:glm", profile=PROFILE_A, concurrency=2)]
+    key = "quota:acct:shared"
+    ledger = _ledger(pools, {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 2,
+            "limit": 2,
+            "clean_required": 2,
+            "clean_completions": 2,
+            "wall_events": 0,
+        },
+    })
+    path = tmp_path / "resource-state.json"
+    _write(path, ledger)
+    monkeypatch.setattr(kb, "_ledger_path", lambda: path)
+    monkeypatch.setattr(kw, "_b05_read_ledger", lambda: _read(path))
+
+    conn = _tasks_conn([
+        ("running", PROFILE_A), ("running", PROFILE_A), ("ready", None),
+    ])
+    # write_domain_capacity=1 caps this tick at 1: a +1 probe could not spawn
+    # anything, so clean evidence must stay intact and the level unchanged.
+    effective, detail = kw._b05_dispatch_capacity(
+        conn, ceiling=None, board="default", elastic=True,
+        pressure=_healthy_pressure(), thresholds={},
+        write_domain_capacity=1,
+    )
+    assert effective == 1
+    assert detail["elastic_probe"] == {}
+    assert detail["binding_cap"] == "write_domain_capacity"
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 2
+    assert _read(path)["elasticConcurrency"][key]["clean_completions"] == 2
+
+    # With the write-domain cap lifted, the extra slot is real: probe fires.
+    effective, detail = kw._b05_dispatch_capacity(
+        conn, ceiling=None, board="default", elastic=True,
+        pressure=_healthy_pressure(), thresholds={},
+        write_domain_capacity=4,
+    )
+    assert detail["elastic_probe"] == {key: {"from": 2, "to": 3}}
+    assert _read(path)["elasticConcurrency"][key]["limit"] == 3
+    assert effective == 3
+    assert detail["binding_cap"] in ("pool_slots", "demand")
+
+
+def test_controller_history_records_wall_and_probe(tmp_path):
+    path = tmp_path / "resource-state.json"
+    key = "quota:acct:shared"
+    _write(path, _ledger([_l1()], {
+        key: {
+            "schema": elastic.SCHEMA,
+            "base_concurrency": 1,
+            "limit": 4,
+            "clean_required": 4,
+            "clean_completions": 4,
+            "wall_events": 0,
+        },
+    }))
+
+    elastic.note_quota_wall(PROFILE_A, detail="HTTP 429", now=1000.0, path=path)
+    history = _read(path)["elasticConcurrency"][key]["history"]
+    assert history[-1]["event"] == "wall_shrink"
+    assert history[-1]["from"] == 4 and history[-1]["to"] == 2
+    assert history[-1]["profile"] == PROFILE_A
+
+    elastic.note_clean_completion(PROFILE_A, now=1100.0, path=path)
+    elastic.note_clean_completion(PROFILE_A, now=1200.0, path=path)
+    assert elastic.try_probe(key, now=2000.0, path=path) == 3
+    history = _read(path)["elasticConcurrency"][key]["history"]
+    assert history[-1]["event"] == "probe_up"
+    assert history[-1]["from"] == 2 and history[-1]["to"] == 3
+    assert history[-1]["clean"] == 2
+
+    # Owner base edit keeps the trail and records the reset itself.
+    ledger = _read(path)
+    fresh = elastic._fresh_entry(
+        ledger["elasticConcurrency"][key], 3, now=2500.0
+    )
+    assert fresh["limit"] == 3 and fresh["base_concurrency"] == 3
+    assert [e["event"] for e in fresh["history"][-2:]] == [
+        "probe_up", "owner_base_reset",
+    ]
+
+
+def test_facts_freshness_is_not_masked_by_heartbeat():
+    now = time.time()
+    iso = lambda offset: time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now + offset)
+    )
+    ledger = {
+        "updated_at": iso(-5),
+        "policyUpdatedAt": iso(-7200),
+        "pools": [
+            {"id": "a", "observed_at": iso(-7 * 86400)},
+            {"id": "b"},
+        ],
+    }
+    heartbeat = kb._b05_ledger_freshness(ledger, now=now)
+    assert heartbeat["status"] == "FRESH"
+    facts = kb._b05_ledger_facts_freshness(ledger, now=now)
+    assert facts["status"] == "STALE"
+    assert facts["age_seconds"] >= 7195
+    assert facts["oldest_pool_observation_age_seconds"] >= 7 * 86400 - 5
+    assert facts["pools_without_observed_at"] == 1
+    assert facts["advisory"] is True
+    unknown = kb._b05_ledger_facts_freshness({"pools": []}, now=now)
+    assert unknown["status"] == "UNKNOWN"
+
+
+def test_shared_bucket_wall_cools_sibling_l1_profiles(monkeypatch, tmp_path):
+    pools = [
+        _l1(pool_id="acct:glm", profile=PROFILE_A, concurrency=1),
+        _l1(pool_id="acct:hy", profile=PROFILE_B, concurrency=1),
+    ]
+    path = tmp_path / "resource-state.json"
+    _write(path, _ledger(pools))
+    monkeypatch.setattr(kb, "_ledger_path", lambda: path)
+
+    assert kb.record_provider_quota_wall(PROFILE_A, detail="HTTP 429") is True
+    cooldowns = _read(path)["profileQuotaCooldowns"]
+    assert PROFILE_A in cooldowns and PROFILE_B in cooldowns
+    assert cooldowns[PROFILE_B]["shared_account_wall_from"] == PROFILE_A
+    assert cooldowns[PROFILE_B]["until"] > time.time()
+
+    assert kb.clear_provider_quota_cooldown(PROFILE_A) is True
+    cooldowns = _read(path)["profileQuotaCooldowns"]
+    assert PROFILE_A not in cooldowns and PROFILE_B in cooldowns
+
+
+def test_shared_bucket_resource_failure_cools_sibling_profiles(tmp_path):
+    from hermes_cli import resource_eligibility as re_mod
+
+    pools = [
+        _l1(pool_id="acct:glm", profile=PROFILE_A, concurrency=1),
+        _l1(pool_id="acct:hy", profile=PROFILE_B, concurrency=1),
+    ]
+    path = tmp_path / "resource-state.json"
+    _write(path, _ledger(pools))
+    assert re_mod.record_resource_failure(
+        PROFILE_A,
+        scope="profile",
+        reason="provider_auth",
+        detail="HTTP 401",
+        path=path,
+    ) is True
+    cooldowns = _read(path)["profileQuotaCooldowns"]
+    assert PROFILE_A in cooldowns and PROFILE_B in cooldowns
+    assert cooldowns[PROFILE_B]["reason"] == "shared quota/entitlement wall"
+
+
+def _pressure(disk=None, mem=None, swap=None):
+    return {
+        "ts": 1000.0,
+        "sources": {"df": 1000.0, "memory_pressure": 1000.0},
+        "disk": disk if disk is not None else {
+            "status": "OK", "available_percent": 50.0, "used_percent": 50.0,
+        },
+        "memory": mem if mem is not None else {
+            "status": "OK", "available_percent": 50.0, "used_percent": 50.0,
+            "swap_used_percent": swap,
+        },
+    }
+
+
+def test_pressure_confirmation_holds_single_marginal_disk_dip():
+    threshold_10 = {"status": "OK", "available_percent": 9.8}  # dithers around 10%
+    previous = _pressure(disk={"status": "OK", "available_percent": 10.2})
+    view, notes = kw._b05_pressure_confirmation(
+        _pressure(disk=threshold_10), previous, {}
+    )
+    assert notes["disk"]["state"] == "confirming"
+    # Held: the view no longer reports the marginal reading to the reducer.
+    assert kw._b05_default_pressure_reduction(4, pressure=view, thresholds={}) == 4
+    # Unheld: the single dip would have shrunk by one slot.
+    assert kw._b05_default_pressure_reduction(
+        4, pressure=_pressure(disk=threshold_10), thresholds={}
+    ) == 3
+    # Two consecutive low readings confirm the shrink.
+    confirmed, notes2 = kw._b05_pressure_confirmation(
+        _pressure(disk=threshold_10), _pressure(disk={"status": "OK", "available_percent": 9.9}), {}
+    )
+    assert notes2["disk"]["state"] == "low"
+    assert kw._b05_default_pressure_reduction(4, pressure=confirmed, thresholds={}) == 3
+    # No previous observation behaves exactly as before (conservative shrink).
+    first, notes3 = kw._b05_pressure_confirmation(_pressure(disk=threshold_10), None, {})
+    assert notes3["disk"]["state"] == "low"
+    assert kw._b05_default_pressure_reduction(4, pressure=first, thresholds={}) == 3
+
+
+def test_pressure_confirmation_never_delays_severe_or_owner_tiers():
+    severe = _pressure(
+        disk={"status": "OK", "available_percent": 4.5},
+        mem={"status": "OK", "available_percent": 4.0, "used_percent": 96.0},
+    )
+    view, notes = kw._b05_pressure_confirmation(severe, _pressure(), {})
+    assert notes == {}
+    # disk<5 halves 4->2, then memory<5 halves 2->1: both applied immediately.
+    assert kw._b05_default_pressure_reduction(4, pressure=view, thresholds={}) == 1
+    # Owner-configured disk/swap thresholds are applied untouched.
+    owner = {"disk_available_percent_mid": 20.0, "swap_used_percent_high": 80.0}
+    dip = _pressure(disk={"status": "OK", "available_percent": 18.0}, swap=0.0)
+    view2, notes2 = kw._b05_pressure_confirmation(dip, _pressure(), owner)
+    assert notes2 == {}
+    assert view2["disk"]["available_percent"] == 18.0
+
+
+def test_pressure_confirmation_holds_marginal_swap_and_memory_dips():
+    mem = {"status": "OK", "available_percent": 8.0, "used_percent": 92.0,
+           "swap_used_percent": 70.0}
+    view, notes = kw._b05_pressure_confirmation(
+        _pressure(mem=mem),
+        _pressure(mem={"status": "OK", "available_percent": 50.0, "used_percent": 50.0,
+                       "swap_used_percent": 10.0}),
+        {},
+    )
+    assert notes["memory"]["state"] == "confirming"
+    assert notes["swap"]["state"] == "confirming"
+    assert kw._b05_default_pressure_reduction(4, pressure=view, thresholds={}) == 4
+    # Previous tick also under pressure -> both reductions apply.
+    view2, notes2 = kw._b05_pressure_confirmation(
+        _pressure(mem=mem), _pressure(mem=dict(mem)), {}
+    )
+    assert notes2["memory"]["state"] == "low"
+    assert notes2["swap"]["state"] == "high"
+    assert kw._b05_default_pressure_reduction(4, pressure=view2, thresholds={}) == 2
+
+
+def test_macos_swapusage_parse_is_advisory_only():
+    parsed = kw._b05_parse_macos_swapusage(
+        "total = 2048.00M  used = 512.00M  free = 1536.00M  (encrypted)"
+    )
+    assert parsed["used_percent"] == 25.0
+    assert parsed["advisory"] is True and parsed["gate_eligible"] is False
+    assert kw._b05_parse_macos_swapusage("") is None
+    assert kw._b05_parse_macos_swapusage("total = 0.00M  used = 0.00M  free = 0.00M") is None
