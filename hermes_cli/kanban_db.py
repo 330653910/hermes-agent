@@ -3875,8 +3875,12 @@ def _native_publish_stage_candidate(conn, row):
             return None
     except (TypeError, ValueError):
         return None
+    status = _task_field(row, 'status')
+    if status not in ('blocked', 'ready'):
+        return None
     lfe = _task_field(row, 'last_failure_error')
-    if lfe and lfe != 'provider quota/entitlement wall; requeued without counting a failure':
+    crash_error = status == 'ready' and bool(re.fullmatch(r'pid \d+ not alive', lfe or ''))
+    if lfe and not crash_error and lfe != 'provider quota/entitlement wall; requeued without counting a failure':
         return None
     if conn.execute(
         "SELECT 1 FROM task_runs WHERE task_id=? AND ended_at IS NULL LIMIT 1", (task_id,)
@@ -3886,26 +3890,53 @@ def _native_publish_stage_candidate(conn, row):
         "SELECT id, outcome, ended_at FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
-    if latest_run is None or latest_run['outcome'] != 'blocked' or latest_run['ended_at'] is None:
+    if latest_run is None or latest_run['ended_at'] is None:
         return None
-    blocked = conn.execute(
-        "SELECT id, run_id, payload FROM task_events WHERE task_id=? AND kind='blocked' "
-        "ORDER BY id DESC LIMIT 1", (task_id,),
-    ).fetchone()
-    if blocked is None or blocked['run_id'] not in (None, latest_run['id']):
-        return None
-    reason = (_contract_event_payload(blocked) or {}).get('reason')
-    if not isinstance(reason, str) or not _NATIVE_PUBLISH_GATE_REASON.search(reason):
-        return None
-    if _NATIVE_PUBLISH_PROTECTED_REASON.search(reason):
-        return None
+    if status == 'blocked':
+        if latest_run['outcome'] != 'blocked':
+            return None
+        blocked = conn.execute(
+            "SELECT id, run_id, payload FROM task_events WHERE task_id=? AND kind='blocked' "
+            "ORDER BY id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        if blocked is None or blocked['run_id'] not in (None, latest_run['id']):
+            return None
+        reason = (_contract_event_payload(blocked) or {}).get('reason')
+        if not isinstance(reason, str) or not _NATIVE_PUBLISH_GATE_REASON.search(reason):
+            return None
+        if _NATIVE_PUBLISH_PROTECTED_REASON.search(reason):
+            return None
+        failure_event = blocked['id']
+        last_allowed = ('blocked', 'exception_classified', 'completion_blocked_acceptance')
+    else:
+        # A worker that committed, was refused by its own publication gate
+        # (not_published) and then crashed leaves the same verified artifact
+        # without a ``blocked`` event. The refusal receipt must bind the
+        # exact contract bytes and the crashed run must be the terminal run.
+        if latest_run['outcome'] != 'crashed' or not crash_error:
+            return None
+        receipt = conn.execute(
+            "SELECT id, run_id, payload FROM task_events WHERE task_id=? "
+            "AND kind='completion_blocked_acceptance' ORDER BY id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        receipt_payload = _contract_event_payload(receipt) if receipt is not None else None
+        if (receipt is None or receipt['run_id'] != latest_run['id']
+                or not isinstance(receipt_payload, dict)
+                or receipt_payload.get('code') != 'not_published'
+                or receipt_payload.get('body_sha256')
+                != hashlib.sha256(body.encode()).hexdigest()):
+            return None
+        failure_event = receipt['id']
+        last_allowed = ('crashed',)
     noise = ','.join("'%s'" % kind for kind in _NATIVE_PUBLISH_STAGE_NOISE if kind != _NATIVE_PUBLISH_STAGE_EVENT)
     noise += ",'%s'" % _NATIVE_PUBLISH_STAGE_EVENT
     last = conn.execute(
-        "SELECT kind FROM task_events WHERE task_id=? AND kind NOT IN (" + noise + ") "
+        "SELECT kind, run_id FROM task_events WHERE task_id=? AND kind NOT IN (" + noise + ") "
         "ORDER BY id DESC LIMIT 1", (task_id,),
     ).fetchone()
-    if last is None or last['kind'] not in ('blocked', 'exception_classified', 'completion_blocked_acceptance'):
+    if last is None or last['kind'] not in last_allowed:
+        return None
+    if status == 'ready' and last['run_id'] != latest_run['id']:
         return None
     allowed = set(_native_allowed_paths(body))
     if not allowed:
@@ -3930,8 +3961,9 @@ def _native_publish_stage_candidate(conn, row):
         return None
     if not changed or not set(changed) <= allowed:
         return None
-    return {'task_id': task_id, 'body': body, 'order': order, 'base': base, 'root': root,
-            'run_id': latest_run['id'], 'blocked_event': blocked['id'],
+    return {'task_id': task_id, 'status': status, 'prior_outcome': latest_run['outcome'],
+            'body': body, 'order': order, 'base': base, 'root': root,
+            'run_id': latest_run['id'], 'blocked_event': failure_event,
             'head': head, 'changed': changed}
 
 
@@ -3996,9 +4028,11 @@ def _native_publish_stage_publish(conn, state):
     if not proof or proof[0] != state['head'] or proof[1] != published:
         return None
     with write_txn(conn):
+        clear_error = ', last_failure_error = NULL' if state['prior_outcome'] == 'crashed' else ''
         upd = conn.execute(
             "UPDATE tasks SET status = 'ready', claim_lock = NULL, claim_expires = NULL, "
-            "worker_pid = NULL WHERE id = ? AND status = 'blocked'", (task_id,))
+            "worker_pid = NULL" + clear_error + " WHERE id = ? AND status = ?",
+            (task_id, state['status']))
         if upd.rowcount != 1:
             return None
         _append_event(conn, task_id, _NATIVE_PUBLISH_STAGE_EVENT, {
@@ -4008,6 +4042,7 @@ def _native_publish_stage_publish(conn, state):
             'head': state['head'],
             'published_head': published,
             'prior_run': state['run_id'],
+            'prior_outcome': state['prior_outcome'],
             'blocked_event': state['blocked_event'],
             'publisher': 'scripts/arova-b05-publish-v0.mjs',
             'at': int(time.time()),
@@ -4027,7 +4062,7 @@ def _native_publish_requalified_stage(conn, *, limit: int = 1) -> list[str]:
     rows = conn.execute(
         "SELECT id, title, status, body, workspace_kind, workspace_path, assignee, "
         "consecutive_failures, max_retries, last_failure_error, claim_lock, claim_expires, "
-        "current_run_id, worker_pid FROM tasks WHERE status = 'blocked' "
+        "current_run_id, worker_pid FROM tasks WHERE status IN ('blocked', 'ready') "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
     requalified: list[str] = []
@@ -4141,8 +4176,10 @@ def _native_publish_requalified_proof(conn, task_id, task):
         "SELECT id, outcome, ended_at FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
+    prior_outcome = payload.get('prior_outcome') or 'blocked'
     if (run is None or run['id'] != payload.get('prior_run')
-            or run['outcome'] != 'blocked' or run['ended_at'] is None):
+            or prior_outcome not in ('blocked', 'crashed')
+            or run['outcome'] != prior_outcome or run['ended_at'] is None):
         return None
     root = Path(NATIVE_ORDER_WORKSPACE_ROOT) / order
     if (str(root) != str(_task_field(task, 'workspace_path') or '')

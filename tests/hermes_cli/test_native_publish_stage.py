@@ -9,6 +9,7 @@ The completion gate itself is not stubbed.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import subprocess
@@ -404,3 +405,98 @@ def test_stage_can_be_disabled(conn, stage_env, repo, monkeypatch):
     seed_blocked(conn, ws, base)
     monkeypatch.setenv("HERMES_NATIVE_PUBLISH_STAGE", "off")
     assert kb._native_publish_requalified_stage(conn, limit=1) == []
+
+
+def seed_crashed_after_gate(
+        conn, ws, base, *, code="not_published", body=None, last_error="pid 12345 not alive",
+        receipt_sha=None,
+):
+    """A ready card whose latest run committed, was refused by its own
+    publication gate, then crashed before it could write a blocked event."""
+    body = body or make_body(ws, base)
+    task_id = kb.create_task(
+        conn, id=TASK, title="Native order crash fixture", body=body,
+        assignee="worker-a", workspace_kind="dir", workspace_path=str(ws),
+        status="ready", max_retries=2,
+    )
+    sha = receipt_sha if receipt_sha is not None else hashlib.sha256(body.encode()).hexdigest()
+    with kb.write_txn(conn):
+        conn.execute(
+            "UPDATE tasks SET status='ready', workspace_kind='dir', workspace_path=?, "
+            "last_failure_error=?, consecutive_failures=1 WHERE id=?",
+            (str(ws), last_error, task_id),
+        )
+        cur = conn.execute(
+            "INSERT INTO task_runs (task_id, profile, status, outcome, started_at, ended_at) "
+            "VALUES (?, 'worker-a', 'crashed', 'crashed', ?, ?)",
+            (task_id, 1000, 1010),
+        )
+        run_id = cur.lastrowid
+        kb._append_event(conn, task_id, "claimed",
+                         {"lock": "fixture", "expires": 9999999999, "run_id": run_id}, run_id=run_id)
+        kb._append_event(conn, task_id, "completion_blocked_acceptance",
+                         {"code": code, "body_sha256": sha}, run_id=run_id)
+        kb._append_event(conn, task_id, "crashed", {"pid": 12345, "claimer": "fixture"}, run_id=run_id)
+    return task_id, run_id
+
+
+def test_stage_requalifies_crash_after_not_published_gate(conn, stage_env, repo):
+    """Crash between the not_published refusal and any blocked event must not
+    strand a verified MAIN artifact: the same native publish stage requalifies
+    it, binds prior_outcome=crashed, and the receipt-only completion runs."""
+    ws, base = create_worktree(repo, stage_env)
+    publish_equivalent_on_main(repo)
+    git(ws, "fetch", "-q", "origin", "main")
+    task_id, run_id = seed_crashed_after_gate(conn, ws, base)
+
+    assert kb._native_publish_requalified_stage(conn, limit=1) == [task_id]
+    row = conn.execute(
+        "SELECT status, last_failure_error FROM tasks WHERE id=?", (task_id,)).fetchone()
+    assert row["status"] == "ready" and row["last_failure_error"] is None
+    payload = json.loads(conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind='publish_requalified' "
+        "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()["payload"])
+    assert payload["prior_run"] == run_id and payload["prior_outcome"] == "crashed"
+    assert payload["head"] == git(ws, "rev-parse", "HEAD")
+
+    claimed = kb.claim_task(conn, task_id, ttl_seconds=60, claimer="fixture")
+    assert claimed is not None and getattr(claimed, "_receipt_only", False) is True
+    kb._native_receipt_only_complete(task_id)
+    assert conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()["status"] == "done"
+
+
+def test_stage_rejects_crash_with_unbound_gate_receipt(conn, stage_env, repo):
+    ws, base = create_worktree(repo, stage_env)
+    publish_equivalent_on_main(repo)
+    git(ws, "fetch", "-q", "origin", "main")
+    task_id, _ = seed_crashed_after_gate(conn, ws, base, receipt_sha="0" * 64)
+    assert kb._native_publish_requalified_stage(conn, limit=1) == []
+    assert conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()["status"] == "ready"
+
+
+def test_stage_rejects_crash_when_gate_code_is_not_not_published(conn, stage_env, repo):
+    ws, base = create_worktree(repo, stage_env)
+    publish_equivalent_on_main(repo)
+    git(ws, "fetch", "-q", "origin", "main")
+    task_id, _ = seed_crashed_after_gate(conn, ws, base, code="verification_failed")
+    assert kb._native_publish_requalified_stage(conn, limit=1) == []
+    assert conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()["status"] == "ready"
+
+
+def test_stage_rejects_crash_without_crash_failure_marker(conn, stage_env, repo):
+    ws, base = create_worktree(repo, stage_env)
+    publish_equivalent_on_main(repo)
+    git(ws, "fetch", "-q", "origin", "main")
+    task_id, _ = seed_crashed_after_gate(conn, ws, base, last_error="tests failed")
+    assert kb._native_publish_requalified_stage(conn, limit=1) == []
+
+
+def test_stage_rejects_crash_when_later_event_breaks_chain(conn, stage_env, repo):
+    ws, base = create_worktree(repo, stage_env)
+    publish_equivalent_on_main(repo)
+    git(ws, "fetch", "-q", "origin", "main")
+    task_id, run_id = seed_crashed_after_gate(conn, ws, base)
+    with kb.write_txn(conn):
+        kb._append_event(conn, task_id, "blocked", {"reason": "tests failed"}, run_id=run_id)
+    assert kb._native_publish_requalified_stage(conn, limit=1) == []
+    assert conn.execute("SELECT status FROM tasks WHERE id=?", (task_id,)).fetchone()["status"] == "ready"
