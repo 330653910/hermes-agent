@@ -12378,6 +12378,19 @@ def record_provider_quota_wall(
                     "shared_account_wall_from": profile,
                 }
             ledger["profileQuotaCooldowns"] = cooldowns
+            # A wall hit is also a REAL pool observation (the pool's state
+            # was just actively checked) — stamp pools owning this profile
+            # inside the same lock/throttle semantics.
+            for pool in ledger.get("pools") or []:
+                if not isinstance(pool, dict):
+                    continue
+                profiles = pool.get("profiles")
+                if not isinstance(profiles, list) or profile not in profiles:
+                    continue
+                prior = _b05_parse_utc_timestamp(pool.get("observed_at"))
+                if prior is not None and (now - prior) < _POOL_OBSERVATION_THROTTLE_SECONDS:
+                    continue
+                pool["observed_at"] = stamp
             tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
             tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, path)
@@ -12397,6 +12410,68 @@ def record_provider_quota_wall(
             _elastic.note_quota_wall(profile, detail=detail)
     except Exception:
         pass
+    return True
+
+
+_POOL_OBSERVATION_THROTTLE_SECONDS = 600
+
+
+def stamp_pool_observation(profile: str, *, reason: str = "dispatch") -> bool:
+    """Stamp ``observed_at`` on every ledger pool that owns ``profile``.
+
+    The dispatcher performs REAL pool observations every tick — a successful
+    spawn proves the pool is usable right now, a recorded quota wall proves
+    its state was just checked. Until this function existed, pool-level
+    ``observed_at`` had NO automated writer at all, so
+    ``facts_freshness.pools_without_observed_at`` / ``oldest_pool_observation_age``
+    depended on ad-hoc manual ledger edits and reported honest but useless
+    staleness for pools that were demonstrably alive.
+
+    Throttled per pool (10 minutes) so a busy dispatch day does not turn
+    into a ledger write storm; 10min still keeps any active pool's stamp
+    far fresher than the manual-edit reality it replaces. A fresher
+    existing stamp (e.g. a recent Owner edit) wins via the throttle skip.
+    """
+    profile = (profile or "").strip()
+    if not profile:
+        return False
+    path = _ledger_path()
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lockf:
+            try:
+                import fcntl
+                fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+            try:
+                ledger = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError, TypeError):
+                return False
+            if not isinstance(ledger, dict):
+                return False
+            now = time.time()
+            stamp = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+            touched = 0
+            for pool in ledger.get("pools") or []:
+                if not isinstance(pool, dict):
+                    continue
+                profiles = pool.get("profiles")
+                if not isinstance(profiles, list) or profile not in profiles:
+                    continue
+                prior = _b05_parse_utc_timestamp(pool.get("observed_at"))
+                if prior is not None and (now - prior) < _POOL_OBSERVATION_THROTTLE_SECONDS:
+                    continue
+                pool["observed_at"] = stamp
+                touched += 1
+            if not touched:
+                return False
+            tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+            tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+            os.replace(tmp, path)
+    except OSError:
+        return False
     return True
 
 
@@ -14515,6 +14590,14 @@ def _dispatch_once_locked(
             _spawned_total += 1
             if is_meta_work_title(claimed.title):
                 _spawned_meta += 1
+            # A successful spawn is a REAL pool observation: the pool just
+            # proved usable. Stamp its ledger pools (throttled internally).
+            try:
+                stamp_pool_observation(
+                    claimed.assignee or "", reason="dispatch-spawn"
+                )
+            except Exception:
+                pass
             # Track the new in-flight count for this profile so later
             # iterations in this same tick respect the per-profile cap
             # (#21582). Subsequent ticks re-query from the DB.
@@ -14651,6 +14734,13 @@ def _dispatch_once_locked(
                 _set_worker_pid(conn, claimed.id, int(pid))
             result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
             spawned += 1
+            # Same real-observation stamping as the main dispatch loop.
+            try:
+                stamp_pool_observation(
+                    claimed.assignee or "", reason="review-spawn"
+                )
+            except Exception:
+                pass
             if _review_pool_limit is not None:
                 _review_pool_limit["available"] = max(
                     0, _review_pool_limit["available"] - 1
