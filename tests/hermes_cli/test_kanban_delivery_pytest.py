@@ -171,3 +171,67 @@ def test_completion_gate_accepts_pytest_contract(tmp_path):
     result = delivery.evaluate_completion(body, str(ws))
     assert result["gate"] == "passed"
     assert result["command"] == ["python3", "-m", "pytest", "-q", "tests/test_ok.py"]
+
+
+def test_pytest_hyphenated_filename_runs_with_importlib(tmp_path):
+    # pytest's default "prepend" import mode cannot import a module whose
+    # basename contains a hyphen: the declared command dies at collection
+    # with ModuleNotFoundError regardless of test content. The gate must
+    # inject --import-mode=importlib so hyphenated script-path declarations
+    # stay executable instead of being a permanent false FAIL.
+    ws = _pytest_workspace(tmp_path, {
+        "scripts/arova-b05-acp-prose-xml-format-gate-v0.test.py":
+            "def test_ok():\n    assert 1 + 1 == 2\n",
+    })
+    ok, code, _ = delivery.run_declared_tests(
+        ws,
+        ["python3", "-m", "pytest", "-q",
+         "scripts/arova-b05-acp-prose-xml-format-gate-v0.test.py"],
+        timeout_seconds=120,
+    )
+    assert ok and code == "passed"
+
+
+def test_pytest_declared_importlib_flag_is_not_duplicated(tmp_path):
+    ws = _pytest_workspace(tmp_path, {
+        "scripts/hyphen-name.test.py": "def test_ok():\n    assert True\n",
+    })
+    ok, code, _ = delivery.run_declared_tests(
+        ws,
+        ["python3", "-m", "pytest", "--import-mode=importlib", "-q",
+         "scripts/hyphen-name.test.py"],
+        timeout_seconds=120,
+    )
+    assert ok and code == "passed"
+
+
+def test_pytest_real_failure_still_fails_with_importlib(tmp_path):
+    # The injection must not turn a genuinely failing test into a pass.
+    ws = _pytest_workspace(tmp_path, {
+        "scripts/hyphen-name.test.py": "def test_bad():\n    assert 1 + 1 == 3\n",
+    })
+    ok, code, _ = delivery.run_declared_tests(
+        ws,
+        ["python3", "-m", "pytest", "-q", "scripts/hyphen-name.test.py"],
+        timeout_seconds=120,
+    )
+    assert not ok and code == "tests_failed"
+
+
+def test_unittest_module_mode_stays_verbatim(tmp_path):
+    # unittest declarations keep their module-mode execution untouched:
+    # no --import-mode flag is injected for python3 -m unittest.
+    ws = _pytest_workspace(tmp_path, {
+        "tests/test_ok.py": (
+            "import unittest\n\n"
+            "class TestOk(unittest.TestCase):\n"
+            "    def test_ok(self):\n"
+            "        self.assertTrue(True)\n"
+        ),
+    })
+    body = (
+        "PASS: python3 -m unittest tests.test_ok\n"
+        "allowed_paths=tests/test_ok.py\n"
+    )
+    result = delivery.evaluate_completion(body, str(ws))
+    assert result["gate"] == "passed"
