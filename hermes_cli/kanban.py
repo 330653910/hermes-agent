@@ -2619,9 +2619,22 @@ def _cmd_unblock(args: argparse.Namespace) -> int:
         for tid in ids:
             if reason:
                 kb.add_comment(conn, tid, author, f"UNBLOCK: {reason}")
-            if not kb.unblock_task(conn, tid):
+            barrier: dict = {}
+            if not kb.unblock_task(conn, tid, barrier_out=barrier):
                 failed.append(tid)
-                print(f"cannot unblock {tid} (not blocked/scheduled?)", file=sys.stderr)
+                if barrier.get("task_id") == tid and barrier.get("barrier"):
+                    # The task IS blocked; the native claim preflight refused
+                    # and the unblock was rolled back (defer-once keeps the
+                    # event quiet). Report the structured barrier, not a
+                    # misleading "not blocked/scheduled?".
+                    print(
+                        f"unblock deferred for {tid}: native preflight barrier "
+                        f"{barrier['barrier']} (task stays blocked; resolve the "
+                        f"barrier or use a native continuation entry)",
+                        file=sys.stderr,
+                    )
+                else:
+                    print(f"cannot unblock {tid} (not blocked/scheduled?)", file=sys.stderr)
             else:
                 print(f"Unblocked {tid}" + (f": {reason}" if reason else ""))
     return 0 if not failed else 1

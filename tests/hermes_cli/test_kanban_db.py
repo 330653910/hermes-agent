@@ -5018,3 +5018,46 @@ def test_bare_connect_does_not_close_on_context_exit(tmp_path):
     # Still usable after with-block exit (the leak).
     conn.execute("SELECT 1").fetchone()
     conn.close()  # explicit close to avoid leaking THIS test
+
+
+def test_unblock_barrier_out_reports_preflight_refusal(kanban_home, monkeypatch):
+    """A barrier-deferred unblock must be distinguishable from "not blocked".
+
+    The task IS blocked; the native claim preflight refused and the unblock
+    rolled back (defer-once keeps task_events quiet). barrier_out is the only
+    reliable signal — without it the CLI reports a misleading "not blocked/
+    scheduled?" for a task that is plainly blocked.
+    """
+    with kb.connect() as conn:
+        body = (
+            "test native order\n"
+            "order_id=b0-direct-" + "a" * 32 + "\n"
+            "workspace=" + kb.NATIVE_ORDER_WORKSPACE_ROOT + "/b0-direct-" + "a" * 32 + "\n"
+        )
+        t = kb.create_task(conn, title="Native order barrier-out-test", body=body)
+        kb.claim_task(conn, t)
+        assert kb.block_task(conn, t, reason="need input")
+        monkeypatch.setattr(
+            kb, "_native_claim_preflight",
+            lambda conn, task_id, task, deferred=None: ("WORKSPACE_HEAD_MISMATCH", None),
+        )
+        barrier: dict = {}
+        assert kb.unblock_task(conn, t, barrier_out=barrier) is False
+        assert barrier.get("task_id") == t
+        assert barrier.get("barrier") == "WORKSPACE_HEAD_MISMATCH"
+        assert kb.get_task(conn, t).status == "blocked"
+
+
+def test_unblock_barrier_out_untouched_on_plain_paths(kanban_home):
+    """Non-barrier False paths and success must not populate barrier_out."""
+    with kb.connect() as conn:
+        barrier: dict = {}
+        # Not blocked at all -> False without barrier info.
+        t = kb.create_task(conn, title="plain")
+        assert kb.unblock_task(conn, t, barrier_out=barrier) is False
+        assert barrier == {}
+        # Success path -> True, barrier_out untouched.
+        kb.claim_task(conn, t)
+        assert kb.block_task(conn, t, reason="need input")
+        assert kb.unblock_task(conn, t, barrier_out=barrier) is True
+        assert barrier == {}

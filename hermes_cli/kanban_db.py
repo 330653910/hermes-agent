@@ -8768,7 +8768,7 @@ def promote_task(
     return True, None
 
 
-def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
+def unblock_task(conn: sqlite3.Connection, task_id: str, *, barrier_out: Optional[dict] = None) -> bool:
     """Transition ``blocked``/``scheduled`` -> ready or todo.
 
     Defensively closes any stale ``current_run_id`` pointer before flipping
@@ -8837,6 +8837,15 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
                 conn.execute("ROLLBACK TO native_unblock")
                 conn.execute("RELEASE native_unblock")
                 _defer_once(conn, task_id, 'unblock_deferred', barrier)
+                # Surface the real refusal to the caller: a barrier-deferred
+                # unblock must not be reported as "not blocked/scheduled?"
+                # (the task IS blocked; the preflight refused). Callers pass
+                # barrier_out to distinguish the two False paths. The
+                # defer-once throttle keeps the event stream quiet, so this
+                # out-param is the only reliable signal for operators.
+                if barrier_out is not None:
+                    barrier_out.clear()
+                    barrier_out.update(task_id=task_id, barrier=barrier)
                 return False
         conn.execute("RELEASE native_unblock")
         return True
