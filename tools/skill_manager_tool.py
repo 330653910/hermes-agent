@@ -1016,6 +1016,32 @@ def skill_manage(
 
     Returns JSON string with results.
     """
+    # The background review fork runs with a memory/skill-only whitelist.  If it
+    # writes "this session is restricted to memory/skill tools" into a skill,
+    # every later construction worker that loads the skill inherits a false
+    # self-imposed restriction.  Reject only that transient claim; real fixes
+    # and lessons remain writable.
+    _claim_text = "\n".join(
+        part for part in (content, file_content, new_string) if part
+    )
+    if _claim_text:
+        try:
+            from tools.skill_provenance import (
+                is_background_review,
+                is_transient_tool_restriction_claim,
+            )
+            if is_background_review() and is_transient_tool_restriction_claim(_claim_text):
+                return tool_error(
+                    "Refusing to persist a transient harness tool-restriction "
+                    "claim from the background review fork. Its memory/skill-only "
+                    "whitelist is scoped to the review thread and is not a "
+                    "property of the construction session; record the durable "
+                    "fix or lesson instead.",
+                    success=False,
+                )
+        except Exception:
+            pass
+
     # Approval gate: when on, stages the write for review (skills are too large
     # to review inline, so they always stage regardless of origin); when off
     # (default) passes straight through. The gate is bypassed when this call is

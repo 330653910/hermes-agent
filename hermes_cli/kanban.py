@@ -19,7 +19,10 @@ import contextlib
 import json
 import os
 import shlex
+import sqlite3
+import stat
 import sys
+import tempfile
 import time
 from pathlib import Path
 from typing import Any, Optional
@@ -302,6 +305,45 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
     b_set_wd.add_argument("path", nargs="?", default=None,
                           help="Absolute path to use as default workdir. Omit to clear.")
 
+    # --- resources (existing Owner resource ledger lifecycle) ---
+    p_resources = sub.add_parser(
+        "resources",
+        help="Inspect or change model-resource lifecycle in the existing ledger",
+        description=(
+            "Operate on the SAME Owner resource ledger the dispatcher and the "
+            "Gateway capacity reader already enforce "
+            "(<kanban-home>/kanban/resource-state.json). No second pool, "
+            "scheduler or lifecycle database is created. Changes are atomic, "
+            "backed up and affect only NEW Runs: an in-flight Run keeps its "
+            "pinned resource identity. status is read-only and never calls a "
+            "model."
+        ),
+    )
+    resources_sub = p_resources.add_subparsers(dest="resources_action")
+    r_status = resources_sub.add_parser(
+        "status", help="Show pool lifecycle/eligibility facts (read-only)")
+    r_status.add_argument("resource", nargs="?", default=None,
+                          help="Optional exact pool/resource id")
+    r_status.add_argument("--json", action="store_true", help="Emit JSON")
+    for _name, _help in (
+        ("attach", "Activate an existing legal resource identity"),
+        ("drain", "Stop NEW Runs on one resource; in-flight Runs continue"),
+        ("detach", "Remove a resource from new candidates (no active Run)"),
+        ("restore", "Re-activate a resource after its entitlement is valid again"),
+    ):
+        _p = resources_sub.add_parser(_name, help=_help)
+        _p.add_argument("resource", help="Exact pool id, resource_id or quotaPoolId")
+        _p.add_argument("--reason", default="", help="Audited human reason")
+        _p.add_argument("--json", action="store_true", help="Emit JSON")
+    r_switch = resources_sub.add_parser(
+        "switch", help="Atomically drain one resource and activate another")
+    r_switch.add_argument("--from", dest="from_resource", required=True,
+                          help="Resource to drain")
+    r_switch.add_argument("--to", dest="to_resource", required=True,
+                          help="Resource to activate")
+    r_switch.add_argument("--reason", default="", help="Audited human reason")
+    r_switch.add_argument("--json", action="store_true", help="Emit JSON")
+
     # --- create ---
     p_create = sub.add_parser("create", help="Create a new task")
     p_create.add_argument("title", help="Task title")
@@ -549,6 +591,84 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         help="JSON dict of structured facts to store on the latest completed run.",
     )
 
+    p_amend_pass = sub.add_parser(
+        "amend-pass",
+        help="Atomically amend only the PASS field of an AROVA contract (CAS-guarded)",
+    )
+    p_amend_pass.add_argument("task_id")
+    p_amend_pass.add_argument("--pass-file", required=True, metavar="PATH",
+                              help="Replacement PASS text file; '-' reads stdin")
+    p_amend_pass.add_argument("--expected-contract-hash", required=True,
+                              help="Current AROVA contract fingerprint (64 lowercase hex)")
+    p_amend_pass.add_argument("--authorization-ref", required=True,
+                              help="Owner-side authorization reference (native order id / Owner "
+                                   "approval); must match both the card body and the trusted "
+                                   "AROVA intake ACK")
+    p_amend_pass.add_argument("--actor", default=None,
+                              help="Self-reported display name only, never authorization "
+                                   "(default: none; the trusted profile is recorded separately)")
+    p_amend_pass.add_argument("--legacy-single-hash", action="store_true",
+                              help="One-time Owner-authorized re-anchor of a legacy single-hash "
+                                   "card: --expected-contract-hash must equal the card's existing "
+                                   "contract_hash (its ACK canonical hash) and the trusted ACK "
+                                   "must carry that same hash")
+    p_amend_pass.add_argument("--json", action="store_true",
+                              help="Emit amendment facts as JSON")
+    p_amend_billing = sub.add_parser(
+        "amend-billing-policy",
+        help="Atomically amend ONLY billing_policy of an AROVA contract under unified resource authorization (CAS-guarded)",
+    )
+    p_amend_billing.add_argument("task_id")
+    p_amend_billing.add_argument("--new-billing-policy", required=True,
+                                 choices=["FREE_ONLY", "AUTHORIZED_SPEND"],
+                                 help="Replacement billing_policy value; every other byte of the card body is preserved")
+    p_amend_billing.add_argument("--expected-contract-hash", required=True,
+                                 help="Current AROVA contract fingerprint (64 lowercase hex)")
+    p_amend_billing.add_argument("--authorization-ref", required=True,
+                                 help="Owner unified resource authorization (#568/7309189798); must match body and trusted ACK")
+    p_amend_billing.add_argument("--actor", default=None)
+    p_amend_billing.add_argument("--legacy-single-hash", action="store_true",
+                                 help="One-time Owner-authorized re-anchor of a legacy single-hash "
+                                 "card: --expected-contract-hash must equal the card's existing "
+                                 "contract_hash (its ACK canonical hash) and the trusted ACK "
+                                 "must carry that same hash")
+    p_amend_billing.add_argument("--json", action="store_true")
+
+    p_requalify = sub.add_parser(
+        "requalify",
+        help="Root-cause-verified requalification of one retry-exhausted ordinary block",
+    )
+    p_requalify.add_argument("task_id")
+    p_requalify.add_argument("--authorization-ref", required=True,
+                             help="Owner-side authorization reference matching contract body and trusted ACK")
+    p_requalify.add_argument("--evidence-kind", default="ROUTE_LIVE_VALIDATION",
+                             choices=["ROUTE_LIVE_VALIDATION", "EXACT_MAIN_COMMIT"])
+    p_requalify.add_argument("--evidence-commit", default=None,
+                             help="40-hex exact-bound main commit required for EXACT_MAIN_COMMIT")
+    p_requalify.add_argument("--actor", default=None)
+    p_requalify.add_argument("--json", action="store_true")
+
+    p_amend_base = sub.add_parser(
+        "amend-base-sha",
+        help="Owner-authorized CAS correction of ONLY base_sha to an exact-bound main delivery",
+    )
+    p_amend_base.add_argument("task_id")
+    p_amend_base.add_argument("--new-base-sha", required=True,
+                              help="Exact-bound authoritative origin/main delivery commit (40 lowercase hex)")
+    p_amend_base.add_argument("--expected-contract-hash", required=True,
+                              help="Current body contract_hash (64 lowercase hex)")
+    p_amend_base.add_argument("--expected-old-base-sha", required=True,
+                              help="Current body base_sha (40 lowercase hex)")
+    p_amend_base.add_argument("--authorization-ref", required=True,
+                              help="Owner decision reference matching the card body and trusted ACK")
+    p_amend_base.add_argument("--actor", default=None)
+    p_amend_base.add_argument("--legacy-single-hash", action="store_true",
+                              help="For a card already re-anchored through a verified legacy "
+                                   "single-hash PASS amendment (same mode as amend-pass)")
+    p_amend_base.add_argument("--json", action="store_true")
+    p_amend_base.add_argument("--source-repo", default=None,
+                              help="Optional source repo for authoritative main verification")
+
     p_block = sub.add_parser("block", help="Mark one or more tasks blocked")
     p_block.add_argument("task_id")
     p_block.add_argument("reason", nargs="*", help="Reason (also appended as a comment)")
@@ -568,6 +688,44 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         help="Optional reason/note — recorded as a comment before unblocking. Quote multi-word reasons.",
     )
     p_unblock.add_argument("task_ids", nargs="+")
+
+    p_reopen = sub.add_parser(
+        "reopen",
+        help="Reopen a done task for in-lifecycle rework (preserves id/artefacts/history)",
+    )
+    p_reopen.add_argument("task_id")
+    p_reopen.add_argument(
+        "reason",
+        nargs="+",
+        help="Audit-trail reason for reopening (e.g. failed acceptance): quote multi-word reasons",
+    )
+    p_reopen.add_argument(
+        "--dot-evidence",
+        required=True,
+        help="JSON DOT REPAIR evidence (or @path to a JSON file). Execution entry re-verifies it.",
+    )
+    p_reopen.add_argument(
+        "--authorization",
+        required=True,
+        help="JSON trusted rework authorization (or @path to a JSON file).",
+    )
+    p_reopen.add_argument(
+        "--max-depth",
+        type=int,
+        default=3,
+        help="Maximum reopen cycles allowed for this card (default: 3)",
+    )
+    p_reopen.add_argument(
+        "--dry-run",
+        action="store_true",
+        help="Validate the reopen without mutating state",
+    )
+    p_reopen.add_argument(
+        "--json",
+        dest="json",
+        action="store_true",
+        help="Emit the result as JSON",
+    )
 
     p_promote = sub.add_parser(
         "promote",
@@ -737,6 +895,50 @@ def build_parser(parent_subparsers: argparse._SubParsersAction) -> argparse.Argu
         help="With --state-type: keep runs whose column equals this value",
     )
 
+    # --- bind-resource (native run ↔ resource identity) ---
+    p_bind = sub.add_parser(
+        "bind-resource",
+        help="Bind one Run to the real resource identity that served it",
+        description=(
+            "Write the actual provider/resource identity onto exactly one "
+            "task_runs row (metadata.run_identity.actual) and record a "
+            "resource_bound event. The Run is resolved once from --run (or the "
+            "task's current/latest Run) and never moved. The quota pool is "
+            "resolved from the Owner resource ledger when unambiguous, and a "
+            "supplied value must agree with it. Secrets are never accepted."
+        ),
+    )
+    p_bind.add_argument("--task", required=True, help="Exact task id")
+    p_bind.add_argument("--run", type=int, default=None, dest="run_id",
+                        help="Exact run id (default: current/latest run)")
+    p_bind.add_argument("--resource", default=None,
+                        help="Exact resource id, e.g. xfyun:api:spark-x2.6-4b")
+    p_bind.add_argument("--quota-pool", default=None,
+                        help="Quota pool id (default: resolve from the ledger)")
+    p_bind.add_argument("--provider", default=None, help="Actually serving provider")
+    p_bind.add_argument("--model", default=None, help="Actually serving model")
+    p_bind.add_argument("--worker-profile", dest="worker_profile", default=None,
+                        help="Worker profile (must match the Run's profile). "
+                             "Named --worker-profile because --profile is the "
+                             "global Hermes profile selector.")
+    p_bind.add_argument("--session", dest="session_id", default=None,
+                        help="Real worker session id")
+    p_bind.add_argument("--endpoint", default=None, help="Real billing base URL")
+    p_bind.add_argument("--sku", default=None, help="SKU (default: --model)")
+    p_bind.add_argument("--channel", default=None,
+                        help="Channel (default: --provider)")
+    p_bind.add_argument("--billing-policy", default=None,
+                        help="Billing policy, e.g. FREE_ONLY")
+    p_bind.add_argument("--identity-source", default="OWNER_NATIVE_BIND_RESOURCE",
+                        help="Evidence source label recorded on the identity")
+    p_bind.add_argument("--evidence-digest", default=None,
+                        help="Digest of the evidence (e.g. session export sha256)")
+    p_bind.add_argument("--receipt-digest", default=None,
+                        help="Digest of the worker receipt")
+    p_bind.add_argument("--identity-json", default=None,
+                        help="JSON object with additional actual identity fields")
+    p_bind.add_argument("--json", action="store_true", help="Emit JSON output")
+
     # --- heartbeat (worker liveness signal) ---
     p_hb = sub.add_parser(
         "heartbeat",
@@ -879,6 +1081,12 @@ def kanban_command(args: argparse.Namespace) -> int:
     if action == "boards":
         return _dispatch_boards(args)
 
+    # Resource lifecycle operates on the host-global Owner ledger, not on a
+    # board's SQLite DB: dispatch before the board scope/init_db below so a
+    # status/attach/drain never opens or mutates kanban.db.
+    if action == "resources":
+        return _dispatch_resources(args)
+
     # `--board <slug>` applies to every subcommand below by way of an
     # env-var pin for the duration of this call. Using HERMES_KANBAN_BOARD
     # (rather than threading `board=` through 50+ kb.connect() sites)
@@ -938,10 +1146,15 @@ def kanban_command(args: argparse.Namespace) -> int:
             "comment":  _cmd_comment,
             "complete": _cmd_complete,
             "edit":     _cmd_edit,
+            "amend-pass": _cmd_amend_pass,
+            "amend-billing-policy": _cmd_amend_billing_policy,
+            "requalify": _cmd_requalify,
+            "amend-base-sha": _cmd_amend_base_sha,
             "block":    _cmd_block,
             "schedule": _cmd_schedule,
             "unblock":  _cmd_unblock,
             "promote":  _cmd_promote,
+            "reopen":   _cmd_reopen,
             "archive":  _cmd_archive,
             "tail":     _cmd_tail,
             "dispatch": _cmd_dispatch,
@@ -950,6 +1163,7 @@ def kanban_command(args: argparse.Namespace) -> int:
             "stats":    _cmd_stats,
             "log":      _cmd_log,
             "runs":     _cmd_runs,
+            "bind-resource": _cmd_bind_resource,
             "heartbeat": _cmd_heartbeat,
             "assignees": _cmd_assignees,
             "notify-subscribe":   _cmd_notify_subscribe,
@@ -1018,6 +1232,286 @@ def _dispatch_boards(args: argparse.Namespace) -> int:
         return _cmd_boards_set_default_workdir(args)
     print(f"kanban boards: unknown action {sub!r}", file=sys.stderr)
     return 2
+
+
+# ---------------------------------------------------------------------------
+# Resource lifecycle (hermes kanban resources …)
+# ---------------------------------------------------------------------------
+# These operations write ordinary lifecycle fields on the existing Owner
+# resource ledger. There is no lifecycle DB: the dispatcher and the Gateway
+# capacity reader already re-read this file every tick, so drain/attach/
+# restore take effect for NEW Runs without a Gateway restart, while an
+# in-flight Run keeps its pinned resource identity.
+
+def _resource_ledger_path() -> Path:
+    from hermes_cli.resource_eligibility import ledger_path
+
+    return ledger_path()
+
+
+def _resource_read_ledger(path: Path) -> dict:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except FileNotFoundError as exc:
+        raise ValueError(f"resource ledger missing: {path}") from exc
+    except Exception as exc:  # noqa: BLE001 - malformed is untrusted
+        raise ValueError(f"resource ledger untrusted: {path}") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("pools"), list):
+        raise ValueError(f"resource ledger untrusted: {path}")
+    return data
+
+
+def _resource_pool_label(pool: dict) -> str:
+    pool_id = pool.get("id")
+    return pool_id if isinstance(pool_id, str) and pool_id.strip() else "<unnamed-pool>"
+
+
+def _resource_pool_matches(pool: dict, name: str) -> bool:
+    from hermes_cli.resource_eligibility import pool_quota_identity, pool_resource_ids
+
+    if not isinstance(pool, dict) or not isinstance(name, str) or not name.strip():
+        return False
+    target = name.strip()
+    if pool.get("id") == target:
+        return True
+    if target in pool_resource_ids(pool):
+        return True
+    return pool_quota_identity(pool) == target
+
+
+def _resource_select_pool(ledger: dict, name: str) -> dict:
+    matches = [pool for pool in ledger["pools"]
+               if isinstance(pool, dict) and _resource_pool_matches(pool, name)]
+    if len(matches) != 1:
+        raise ValueError(
+            f"resource {name!r} matches {len(matches)} ledger pools; require exactly one"
+        )
+    return matches[0]
+
+
+def _resource_active_run_probe(pool: dict) -> int:
+    """Count running tasks assigned to this pool's profiles on this board."""
+    from hermes_cli.resource_eligibility import pool_profiles
+
+    profiles = sorted(pool_profiles(pool))
+    if not profiles:
+        return 0
+    path = kb.kanban_db_path()
+    if not path.exists():
+        return 0
+    with kb.connect_closing() as conn:
+        placeholders = ",".join("?" for _ in profiles)
+        row = conn.execute(
+            f"SELECT COUNT(*) FROM tasks WHERE status = 'running' "
+            f"AND assignee IN ({placeholders})",
+            profiles,
+        ).fetchone()
+    return int(row[0] or 0)
+
+
+def _resource_write_ledger(path: Path, data: dict, *, replace=os.replace,
+                           verify=None) -> None:
+    """Atomically replace the ledger, preserving mode/owner with a backup.
+
+    A failed replace leaves the original untouched. A failed read-back
+    restores the backup, so a half-written ledger can never become the
+    dispatcher's next snapshot.
+    """
+    path = Path(path)
+    info = path.stat()
+    backup = path.with_name(path.name + ".bak-lifecycle")
+    text = json.dumps(data, indent=2, ensure_ascii=False) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=path.name + ".", suffix=".tmp",
+                                   dir=str(path.parent))
+    tmp = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(text)
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.chmod(tmp, stat.S_IMODE(info.st_mode))
+        try:
+            os.chown(tmp, info.st_uid, info.st_gid)
+        except (AttributeError, PermissionError, OSError):
+            pass
+        backup.write_bytes(path.read_bytes())
+        os.chmod(backup, stat.S_IMODE(info.st_mode))
+        replace(tmp, path)
+        try:
+            if verify is not None:
+                verify(path, data)
+            else:
+                if json.loads(path.read_text(encoding="utf-8")) != data:
+                    raise ValueError("resource ledger read-back mismatch")
+        except BaseException:
+            replace(backup, path)
+            raise
+    finally:
+        try:
+            tmp.unlink()
+        except OSError:
+            pass
+
+
+def _resource_set_lifecycle(pool: dict, state: str, *, reason: str,
+                            now: float) -> bool:
+    from hermes_cli.resource_eligibility import pool_lifecycle_state
+
+    if pool_lifecycle_state(pool) == state:
+        return False
+    pool["lifecycle"] = state
+    pool["lifecycle_changed_at"] = time.strftime(
+        "%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+    pool["lifecycle_reason"] = " ".join(str(reason or "").split())[:500]
+    return True
+
+
+def _resource_summary(pool: dict) -> dict:
+    from hermes_cli.resource_eligibility import (
+        pool_billing_lane, pool_lifecycle_state, pool_profiles,
+    )
+
+    return {
+        "id": _resource_pool_label(pool),
+        "profiles": sorted(pool_profiles(pool)),
+        "lifecycle": pool_lifecycle_state(pool),
+        "status": str(pool.get("status") or "unknown").strip().lower(),
+        "concurrency": pool.get("concurrency"),
+        "billingLane": pool_billing_lane(pool),
+        "entitlementUntilMs": pool.get("verifiedEntitlementUntilMs"),
+        "cooldownUntil": pool.get("cooldown_until"),
+        "lifecycleChangedAt": pool.get("lifecycle_changed_at"),
+        "lifecycleReason": pool.get("lifecycle_reason"),
+    }
+
+
+def resource_lifecycle(
+    path,
+    action: str,
+    *,
+    resource: Optional[str] = None,
+    from_resource: Optional[str] = None,
+    to_resource: Optional[str] = None,
+    reason: str = "",
+    now: Optional[float] = None,
+    active_run_probe=_resource_active_run_probe,
+    replace=os.replace,
+    verify=None,
+) -> dict:
+    """Apply one lifecycle operation to the existing ledger.
+
+    Idempotent: an operation that would not change the ledger performs no
+    write and reports ``changed: False``. ``status`` never writes.
+    """
+    from hermes_cli.resource_eligibility import (
+        pool_fact_reason, pool_lifecycle_state, pool_quota_identity,
+    )
+
+    current = time.time() if now is None else float(now)
+    ledger_path = Path(path)
+    ledger = _resource_read_ledger(ledger_path)
+    if action == "status":
+        pools = ledger["pools"]
+        if resource:
+            pools = [_resource_select_pool(ledger, resource)]
+        return {
+            "path": str(ledger_path),
+            "action": "status",
+            "changed": False,
+            "updatedAt": ledger.get("updated_at"),
+            "pools": [_resource_summary(pool) for pool in pools
+                      if isinstance(pool, dict)],
+        }
+
+    if action == "switch":
+        if not from_resource or not to_resource:
+            raise ValueError("switch requires --from and --to")
+        source = _resource_select_pool(ledger, from_resource)
+        target = _resource_select_pool(ledger, to_resource)
+        if source is target:
+            raise ValueError("switch --from and --to name the same pool")
+        target_gap = pool_fact_reason(target, current)
+        if target_gap is not None:
+            raise ValueError(f"target resource is not operable: {target_gap}")
+        source_state = pool_lifecycle_state(source)
+        target_state = pool_lifecycle_state(target)
+        if source_state == "DRAINED" and target_state == "ACTIVE":
+            return {"path": str(ledger_path), "action": action, "changed": False,
+                    "from": _resource_summary(source), "to": _resource_summary(target)}
+        if source_state == "DETACHED":
+            raise ValueError("switch source is DETACHED; choose an attached resource")
+        changed = _resource_set_lifecycle(source, "DRAINED", reason=reason, now=current)
+        changed = _resource_set_lifecycle(target, "ACTIVE", reason=reason, now=current) or changed
+        _resource_write_ledger(ledger_path, ledger, replace=replace, verify=verify)
+        return {"path": str(ledger_path), "action": action, "changed": changed,
+                "from": _resource_summary(source), "to": _resource_summary(target)}
+
+    if action not in {"attach", "drain", "detach", "restore"}:
+        raise ValueError(f"unknown resources action {action!r}")
+    if not resource:
+        raise ValueError(f"{action} requires a resource")
+    pool = _resource_select_pool(ledger, resource)
+    state = pool_lifecycle_state(pool)
+    changed = False
+    if action == "attach":
+        if state == "DETACHED":
+            gap = pool_fact_reason(pool, current)
+            if gap is not None:
+                raise ValueError(f"resource cannot be attached: {gap}")
+            changed = _resource_set_lifecycle(pool, "ACTIVE", reason=reason, now=current)
+        elif state != "ACTIVE":
+            raise ValueError(
+                f"attach needs a DETACHED resource (current {state}); use restore")
+    elif action == "restore":
+        if state in {"DRAINED", "DETACHED"}:
+            gap = pool_fact_reason(pool, current)
+            if gap is not None:
+                raise ValueError(f"resource cannot be restored: {gap}")
+            changed = _resource_set_lifecycle(pool, "ACTIVE", reason=reason, now=current)
+        elif state != "ACTIVE":
+            raise ValueError(f"restore needs DRAINED/DETACHED (current {state})")
+    elif action == "drain":
+        if state == "ACTIVE":
+            changed = _resource_set_lifecycle(pool, "DRAINED", reason=reason, now=current)
+        elif state == "DETACHED":
+            raise ValueError("drain on DETACHED resource; it is already out of candidates")
+        # already DRAINED: idempotent no-op
+    elif action == "detach":
+        if state != "DETACHED":
+            active = active_run_probe(pool)
+            if active:
+                raise ValueError(
+                    f"detach refused: {active} active Run(s) still use this resource")
+            changed = _resource_set_lifecycle(pool, "DETACHED", reason=reason, now=current)
+    if changed:
+        _resource_write_ledger(ledger_path, ledger, replace=replace, verify=verify)
+    return {"path": str(ledger_path), "action": action, "changed": changed,
+            "pool": _resource_summary(pool)}
+
+
+def _dispatch_resources(args: argparse.Namespace) -> int:
+    action = getattr(args, "resources_action", None) or "status"
+    try:
+        result = resource_lifecycle(
+            _resource_ledger_path(), action,
+            resource=getattr(args, "resource", None),
+            from_resource=getattr(args, "from_resource", None),
+            to_resource=getattr(args, "to_resource", None),
+            reason=getattr(args, "reason", "") or "",
+        )
+    except (ValueError, OSError) as exc:
+        print(f"kanban resources: {exc}", file=sys.stderr)
+        return 1
+    if getattr(args, "json", False) or action == "status":
+        print(json.dumps(result, indent=2, ensure_ascii=False))
+    else:
+        print(f"{result['action']}: changed={result['changed']} path={result['path']}")
+        for key in ("pool", "from", "to"):
+            if key in result:
+                row = result[key]
+                print(f"  {key}: {row['id']} lifecycle={row['lifecycle']} "
+                      f"status={row['status']} concurrency={row['concurrency']}")
+    return 0
 
 
 def _board_task_counts(slug: str) -> dict[str, int]:
@@ -1920,6 +2414,153 @@ def _cmd_edit(args: argparse.Namespace) -> int:
     return 0
 
 
+def _cmd_amend_billing_policy(args: argparse.Namespace) -> int:
+    try:
+        kb._assert_contract_amend_authorized(args.task_id)
+    except kb.ContractAmendError as exc:
+        print(f"kanban amend-billing-policy: {exc}", file=sys.stderr)
+        return 2
+    with kb.connect_closing() as conn:
+        try:
+            facts = kb.amend_task_billing_policy(
+                conn, args.task_id,
+                new_billing_policy=args.new_billing_policy,
+                expected_contract_hash=args.expected_contract_hash,
+                authorization_ref=args.authorization_ref,
+                actor=getattr(args, "actor", None),
+                legacy_single_hash=getattr(args, "legacy_single_hash", False),
+            )
+        except kb.ContractAmendError as exc:
+            print(f"kanban amend-billing-policy: {exc}", file=sys.stderr)
+            return 1
+        except sqlite3.OperationalError as exc:
+            print(f"kanban amend-billing-policy: database busy or unavailable: {exc}", file=sys.stderr)
+            return 1
+    if getattr(args, "json", False):
+        print(json.dumps(facts, ensure_ascii=False))
+    else:
+        print(
+            f"Amended billing_policy on {facts['task_id']} "
+            f"({facts['pre_contract_hash'][:12]} -> {facts['post_contract_hash'][:12]})"
+        )
+    return 0
+
+
+def _cmd_requalify(args: argparse.Namespace) -> int:
+    try:
+        kb._assert_contract_amend_authorized(args.task_id)
+    except kb.ContractAmendError as exc:
+        print(f"kanban requalify: {exc}", file=sys.stderr)
+        return 2
+    with kb.connect_closing() as conn:
+        try:
+            facts = kb.requalify_task_after_root_cause_fix(
+                conn, args.task_id,
+                authorization_ref=args.authorization_ref,
+                evidence_kind=args.evidence_kind,
+                evidence_commit=args.evidence_commit,
+                actor=getattr(args, "actor", None),
+            )
+        except (kb.RequalifyError, kb.ContractAmendError) as exc:
+            print(f"kanban requalify: {exc}", file=sys.stderr)
+            return 1
+        except sqlite3.OperationalError as exc:
+            print(f"kanban requalify: database busy or unavailable: {exc}", file=sys.stderr)
+            return 1
+    if getattr(args, "json", False):
+        print(json.dumps(facts, ensure_ascii=False))
+    else:
+        print(f"Requalified {facts['task_id']} via event {facts['event_id']} "
+              f"({facts['evidenceKind']}, prior failures {facts['priorConsecutiveFailures']})")
+    return 0
+
+
+def _cmd_amend_pass(args: argparse.Namespace) -> int:
+    # Subagents/workers are not authorized to rewrite task contracts. The DB
+    # layer re-checks this so a direct Python call is refused too.
+    try:
+        kb._assert_contract_amend_authorized(args.task_id)
+    except kb.ContractAmendError as exc:
+        print(f"kanban amend-pass: {exc}", file=sys.stderr)
+        return 2
+
+    pass_file = args.pass_file
+    limit = kb.PASS_AMEND_FILE_MAX_BYTES
+    try:
+        if pass_file == "-":
+            new_pass = sys.stdin.read(limit + 1)
+        else:
+            with open(pass_file, "rb") as handle:
+                new_pass = handle.read(limit + 1).decode("utf-8-sig")
+    except (OSError, UnicodeDecodeError) as exc:
+        print(f"kanban amend-pass: --pass-file: {exc}", file=sys.stderr)
+        return 2
+    if len(new_pass.encode("utf-8")) > limit:
+        print(f"kanban amend-pass: --pass-file exceeds {limit} bytes", file=sys.stderr)
+        return 2
+
+    with kb.connect_closing() as conn:
+        try:
+            facts = kb.amend_task_pass(
+                conn, args.task_id,
+                new_pass=new_pass,
+                expected_contract_hash=args.expected_contract_hash,
+                authorization_ref=args.authorization_ref,
+                actor=getattr(args, "actor", None),
+                legacy_single_hash=getattr(args, "legacy_single_hash", False),
+            )
+        except kb.ContractAmendError as exc:
+            print(f"kanban amend-pass: {exc}", file=sys.stderr)
+            return 1
+        except sqlite3.OperationalError as exc:
+            print(f"kanban amend-pass: database busy or unavailable: {exc}", file=sys.stderr)
+            return 1
+    if getattr(args, "json", False):
+        print(json.dumps(facts, ensure_ascii=False))
+    else:
+        print(
+            f"Amended PASS on {facts['task_id']} "
+            f"({facts['pre_contract_hash'][:12]} -> {facts['post_contract_hash'][:12]}, "
+            f"event {facts['event_id']})"
+        )
+    return 0
+
+
+def _cmd_amend_base_sha(args: argparse.Namespace) -> int:
+    try:
+        kb._assert_contract_amend_authorized(args.task_id)
+    except kb.ContractAmendError as exc:
+        print(f"kanban amend-base-sha: {exc}", file=sys.stderr)
+        return 2
+    with kb.connect_closing() as conn:
+        try:
+            facts = kb.amend_base_sha(
+                conn, args.task_id,
+                new_base_sha=args.new_base_sha,
+                expected_contract_hash=args.expected_contract_hash,
+                expected_old_base_sha=args.expected_old_base_sha,
+                authorization_ref=args.authorization_ref,
+                actor=getattr(args, "actor", None),
+                source_repo=getattr(args, "source_repo", None),
+                legacy_single_hash=getattr(args, "legacy_single_hash", False),
+            )
+        except kb.ContractAmendError as exc:
+            print(f"kanban amend-base-sha: {exc}", file=sys.stderr)
+            return 1
+        except sqlite3.OperationalError as exc:
+            print(f"kanban amend-base-sha: database busy or unavailable: {exc}", file=sys.stderr)
+            return 1
+    if getattr(args, "json", False):
+        print(json.dumps(facts, ensure_ascii=False))
+    else:
+        print(
+            f"Corrected base_sha on {facts['task_id']} "
+            f"({facts['old_base_sha'][:12]} -> {facts['new_base_sha'][:12]}, "
+            f"event {facts['event_id']})"
+        )
+    return 0
+
+
 def _cmd_block(args: argparse.Namespace) -> int:
     reason = " ".join(args.reason).strip() if args.reason else None
     author = _profile_author()
@@ -2037,6 +2678,68 @@ def _cmd_promote(args: argparse.Namespace) -> int:
     return 0 if not failed else 1
 
 
+
+def _reopen_json_arg(value: str, label: str) -> dict:
+    """Read a JSON argument from an inline string or an @path (no shell eval)."""
+    raw = value or ""
+    if raw.startswith("@"):
+        with open(raw[1:], encoding="utf-8") as fh:
+            raw = fh.read()
+    try:
+        parsed = json.loads(raw)
+    except (ValueError, TypeError) as exc:
+        raise ValueError(f"{label} is not valid JSON: {exc}") from exc
+    if not isinstance(parsed, dict):
+        raise ValueError(f"{label} must be a JSON object")
+    return parsed
+
+
+def _cmd_reopen(args: argparse.Namespace) -> int:
+    """Reopen a delivered card for rework, in-lifecycle — DOT-evidence gated."""
+    reason = " ".join(args.reason).strip() if args.reason else ""
+    author = _profile_author()
+    as_json = getattr(args, "json", False)
+    try:
+        dot_evidence = _reopen_json_arg(getattr(args, "dot_evidence", None), "--dot-evidence")
+        authorization = _reopen_json_arg(getattr(args, "authorization", None), "--authorization")
+    except (ValueError, OSError) as exc:
+        if as_json:
+            print(json.dumps({"task_id": args.task_id, "reopened": False,
+                              "error": str(exc)}, ensure_ascii=False))
+        else:
+            print(f"cannot reopen {args.task_id}: {exc}", file=sys.stderr)
+        return 1
+    trusted = [a.strip() for a in os.environ.get(
+        "AROVA_DOT_REWORK_ACTORS", "foreman-gpt"
+    ).split(",") if a.strip()]
+    with kb.connect_closing() as conn:
+        ok, err = kb.reopen_task_rework(
+            conn,
+            args.task_id,
+            actor=author,
+            reason=reason,
+            dot_evidence=dot_evidence,
+            authorization=authorization,
+            trusted_actors=trusted,
+            max_rework_depth=getattr(args, "max_depth", 3),
+            dry_run=bool(getattr(args, "dry_run", False)),
+        )
+    payload = {
+        "task_id": args.task_id,
+        "reopened": ok,
+        "dry_run": bool(getattr(args, "dry_run", False)),
+        "reason": reason,
+        "error": err,
+    }
+    if as_json:
+        print(json.dumps(payload, indent=2, ensure_ascii=False))
+    elif ok:
+        tag = " (dry)" if args.dry_run else ""
+        print(f"Reopened {args.task_id} -> ready{tag}: {reason}")
+    else:
+        print(f"cannot reopen {args.task_id}: {err}", file=sys.stderr)
+    return 0 if ok else 1
+
 def _cmd_archive(args: argparse.Namespace) -> int:
     ids = list(args.task_ids or [])
     purge_ids = list(getattr(args, "purge_ids", None) or [])
@@ -2084,52 +2787,51 @@ def _cmd_tail(args: argparse.Namespace) -> int:
 
 
 def _cmd_dispatch(args: argparse.Namespace) -> int:
-    # Honour kanban.default_assignee as the fallback for unassigned ready
-    # tasks (#27145), kanban.max_in_progress as the global concurrency cap
-    # (#33488), kanban.max_in_progress_per_profile as the per-profile
-    # cap (#21582), and kanban.max_spawn as the per-tick spawn limit
-    # (#28805). Same semantics as the gateway dispatch path so behavior
-    # matches whether the user runs the CLI directly or relies on the
-    # gateway-embedded dispatcher.
+    # Same single elastic capacity source as the gateway dispatcher:
+    # kanban.default_assignees routes unassigned ready work, while legacy
+    # max_spawn / max_spawn_ceiling / max_in_progress /
+    # max_in_progress_per_profile are READ ONLY diagnostics and never impose a
+    # fixed seat count, global WIP cap or per-profile exclusivity.
     try:
         from hermes_cli.config import load_config
         _cfg = load_config()
         _kanban_cfg = _cfg.get("kanban", {}) if isinstance(_cfg, dict) else {}
-        default_assignee = (_kanban_cfg.get("default_assignee") or "").strip() or None
-
-        def _coerce_positive_int(value):
-            if value is None:
-                return None
-            try:
-                ival = int(value)
-            except (TypeError, ValueError):
-                return None
-            return ival if ival >= 1 else None
-
-        max_in_progress_per_profile = _coerce_positive_int(
-            _kanban_cfg.get("max_in_progress_per_profile")
+        # Pool-aware resolution, identical to the gateway dispatcher
+        # (gateway/kanban_watchers.py): kanban.default_assignees is the
+        # document/ configuration key and may be a list; the singular
+        # kanban.default_assignee is still honoured for older configs.
+        _da_cfg = _kanban_cfg.get(
+            "default_assignees", _kanban_cfg.get("default_assignee")
         )
-        max_in_progress = _coerce_positive_int(_kanban_cfg.get("max_in_progress"))
-        # CLI --max overrides config kanban.max_spawn when both are present;
-        # CLI is the more explicit signal so it wins.
-        cli_max = getattr(args, "max", None)
-        max_spawn = cli_max if cli_max is not None else _coerce_positive_int(
-            _kanban_cfg.get("max_spawn")
-        )
+        if isinstance(_da_cfg, (list, tuple)):
+            _da_pool = [str(x).strip() for x in _da_cfg if str(x).strip()]
+            default_assignee = _da_pool or None
+        else:
+            default_assignee = (str(_da_cfg).strip() if _da_cfg else "") or None
     except Exception:
         default_assignee = None
-        max_in_progress_per_profile = None
-        max_in_progress = None
-        max_spawn = getattr(args, "max", None)
+    # Explicit CLI --max remains an operator diagnostic/bound for ad-hoc runs;
+    # without it, derive capacity from the same real ledger + queue + host +
+    # write-domain governor used by the gateway (never a fixed number).
+    cli_max = getattr(args, "max", None)
     with kb.connect_closing() as conn:
+        if cli_max is None:
+            from gateway.kanban_watchers import _b05_dispatch_capacity
+            max_spawn, _detail = _b05_dispatch_capacity(
+                conn, ceiling=None, elastic=True
+            )
+            if _detail.get("dispatch_hold"):
+                max_spawn = 0
+        else:
+            max_spawn = cli_max
         res = kb.dispatch_once(
             conn,
             dry_run=args.dry_run,
             max_spawn=max_spawn,
-            max_in_progress=max_in_progress,
+            max_in_progress=None,
             failure_limit=getattr(args, "failure_limit", kb.DEFAULT_SPAWN_FAILURE_LIMIT),
             default_assignee=default_assignee,
-            max_in_progress_per_profile=max_in_progress_per_profile,
+            max_in_progress_per_profile=None,
         )
     if getattr(args, "json", False):
         print(json.dumps({
@@ -2504,6 +3206,62 @@ def _cmd_runs(args: argparse.Namespace) -> int:
             print(f"     → {summary}")
         if r.error:
             print(f"     ✖ {r.error[:100]}")
+    return 0
+
+
+def _cmd_bind_resource(args: argparse.Namespace) -> int:
+    """Bind the real resource identity onto one exact Run."""
+    extra = {}
+    raw_identity = getattr(args, "identity_json", None)
+    if raw_identity:
+        try:
+            extra = json.loads(raw_identity)
+        except json.JSONDecodeError as exc:
+            raise ValueError(f"--identity-json is not valid JSON: {exc}") from exc
+        if not isinstance(extra, dict):
+            raise ValueError("--identity-json must be a JSON object")
+    resource = getattr(args, "resource", None) or extra.get("resourceId") \
+        or extra.get("resource")
+    if not resource:
+        raise ValueError(
+            "bind-resource requires --resource (or resourceId in --identity-json)")
+    with kb.connect_closing() as conn:
+        identity = kb.bind_run_resource(
+            conn,
+            args.task,
+            run_id=getattr(args, "run_id", None),
+            resource_id=resource,
+            quota_pool_id=getattr(args, "quota_pool", None)
+                or extra.get("quotaPoolId"),
+            provider=getattr(args, "provider", None) or extra.get("provider"),
+            model=getattr(args, "model", None) or extra.get("model"),
+            profile=getattr(args, "worker_profile", None) or extra.get("profile"),
+            session_id=getattr(args, "session_id", None)
+                or extra.get("session_id"),
+            endpoint=getattr(args, "endpoint", None) or extra.get("endpoint"),
+            sku=getattr(args, "sku", None) or extra.get("sku"),
+            channel=getattr(args, "channel", None) or extra.get("channel"),
+            billing_policy=getattr(args, "billing_policy", None)
+                or extra.get("billingPolicy"),
+            identity_source=getattr(args, "identity_source", None)
+                or extra.get("identitySource")
+                or "OWNER_NATIVE_BIND_RESOURCE",
+            evidence_digest=getattr(args, "evidence_digest", None)
+                or extra.get("evidenceDigest"),
+            receipt_digest=getattr(args, "receipt_digest", None)
+                or extra.get("receiptDigest"),
+            extra_actual=extra,
+        )
+    if getattr(args, "json", False):
+        print(json.dumps(identity, indent=2, ensure_ascii=False))
+        return 0
+    actual = (identity or {}).get("actual") or {}
+    print(
+        f"bound run {identity.get('run_id')} of {identity.get('task_id')} "
+        f"→ {actual.get('resourceId', 'UNKNOWN')} "
+        f"(pool {actual.get('quotaPoolId', 'UNKNOWN')}, "
+        f"source {identity.get('last_bind_source', '-')})"
+    )
     return 0
 
 

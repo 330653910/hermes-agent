@@ -111,3 +111,29 @@ def test_genuine_crash_still_reclaims(conn):
     assert tid in crashed
     final = conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()
     assert final["status"] in ("ready", "blocked", "todo")
+
+
+def test_hostname_change_keeps_same_dispatcher_local(monkeypatch):
+    import socket
+    import os
+    monkeypatch.setattr(os, "getpid", lambda: 59814)
+    monkeypatch.setattr(socket, "gethostname", lambda: "localhost")
+    assert kb._claimer_id() == "localhost:59814"
+    monkeypatch.setattr(socket, "gethostname", lambda: "bogon")
+    assert kb._claimer_id() == "localhost:59814"
+    monkeypatch.setattr(os, "getpid", lambda: 59815)
+    assert kb._claimer_id() == "bogon:59815"
+
+def test_live_worker_survives_gateway_hostname_change(conn, monkeypatch):
+    import os
+    tid = kb.create_task(conn, title="lease drift", assignee="w")
+    kb.claim_task(conn, tid, claimer="previous-host:100")
+    kb._set_worker_pid(conn, tid, os.getpid())
+    conn.execute("UPDATE tasks SET claim_expires=1 WHERE id=?", (tid,))
+    conn.commit()
+    monkeypatch.setattr(kb, "_pid_alive", lambda pid: True)
+    monkeypatch.setattr(subprocess, "check_output",
+        lambda *a, **kw: "/bin/hermes -p w chat -q work kanban task " + tid)
+    assert not kb._matching_local_worker(os.getpid(), tid+"other")
+    assert kb.release_stale_claims(conn) == 0
+    assert conn.execute("SELECT status FROM tasks WHERE id=?", (tid,)).fetchone()[0] == "running"

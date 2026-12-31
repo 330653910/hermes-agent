@@ -1067,6 +1067,32 @@ def remove_job(job_id: str) -> bool:
     return False
 
 
+def _remember_supply_reset(job, error, now):
+    """Retain only this job's explicit Go reset over successful alternate runs."""
+    if job.get('id')!='63412bffaf4e' or job.get('script')!='b05-supply-with-autonomous.sh':
+        return
+    import re
+    key = 'b05_go_retry_at'
+    current = _ensure_aware(datetime.fromisoformat(now)).timestamp()
+    last = job.get(key)
+    until = last if type(last) in (float,int) and current < last <= current + 86400 else 0
+    for text, observed in ((job.get('last_error'),job.get('last_run_at')), (error,now)):
+        match = re.search(r'OpenCode Go usage limit reached [^\n]{0,80}?resets in\s+(?:(\d{1,2})h\s*)?(?:(\d{1,2})m\s*)?(?:(\d{1,2})s)?\s*\)',str(text),re.I)
+        if not match or not observed:
+            continue
+        duration = sum(int(n or 0)*k for n,k in zip(match.groups(), (3600,60,1)))
+        try:
+            start = _ensure_aware(datetime.fromisoformat(observed)).timestamp()
+        except (ValueError, TypeError, OverflowError):
+            continue
+        if 0 < duration <= 86400 and start <= current:
+            until = max(until,start+duration)
+    if until > current:
+        job[key] = until
+    else:
+        job.pop(key,None)
+
+
 def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                  delivery_error: Optional[str] = None):
     """
@@ -1083,6 +1109,7 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
         for i, job in enumerate(jobs):
             if job["id"] == job_id:
                 now = _hermes_now().isoformat()
+                _remember_supply_reset(job, error, now)
                 job["last_run_at"] = now
                 job["last_status"] = "ok" if success else "error"
                 job["last_error"] = error if not success else None
@@ -1106,7 +1133,17 @@ def mark_job_run(job_id: str, success: bool, error: Optional[str] = None,
                         return
                 
                 # Compute next run
-                job["next_run_at"] = compute_next_run(job["schedule"], now)
+                # Preserve the already advanced supply tick across a long planner run.
+                scheduled = job.get("next_run_at")
+                keep_tick = False
+                if (job_id == "63412bffaf4e" and job.get("script") == "b05-supply-with-autonomous.sh"
+                        and job.get("schedule", {}).get("kind") == "interval" and scheduled):
+                    try:
+                        keep_tick = _ensure_aware(datetime.fromisoformat(scheduled)) > _ensure_aware(datetime.fromisoformat(now))
+                    except (TypeError, ValueError):
+                        pass
+                if not keep_tick:
+                    job["next_run_at"] = compute_next_run(job["schedule"], now)
 
                 # If no next run, decide whether this is terminal completion
                 # (one-shot) or a transient failure (recurring schedule couldn't

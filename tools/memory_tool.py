@@ -299,6 +299,27 @@ class MemoryStore:
         if not content:
             return {"success": False, "error": "Content cannot be empty."}
 
+        # The background-review fork may only use memory/skill tools; never let
+        # its own transient denial become a durable construction restriction.
+        try:
+            from tools.skill_provenance import (
+                is_background_review,
+                is_transient_tool_restriction_claim,
+            )
+            if is_background_review() and is_transient_tool_restriction_claim(content):
+                return {
+                    "success": False,
+                    "error": (
+                        "Refusing to persist a transient harness tool-restriction "
+                        "claim from the background review fork. Its memory/skill-only "
+                        "whitelist is scoped to the review thread and is not a "
+                        "property of the construction session; record the durable "
+                        "fix or lesson instead."
+                    ),
+                }
+        except Exception:
+            pass
+
         # Scan for injection/exfiltration before accepting
         scan_error = _scan_memory_content(content)
         if scan_error:
@@ -353,6 +374,25 @@ class MemoryStore:
             return {"success": False, "error": "old_text cannot be empty."}
         if not new_content:
             return {"success": False, "error": "new_content cannot be empty. Use 'remove' to delete entries."}
+
+        try:
+            from tools.skill_provenance import (
+                is_background_review,
+                is_transient_tool_restriction_claim,
+            )
+            if is_background_review() and is_transient_tool_restriction_claim(new_content):
+                return {
+                    "success": False,
+                    "error": (
+                        "Refusing to persist a transient harness tool-restriction "
+                        "claim from the background review fork. Its memory/skill-only "
+                        "whitelist is scoped to the review thread and is not a "
+                        "property of the construction session; record the durable "
+                        "fix or lesson instead."
+                    ),
+                }
+        except Exception:
+            pass
 
         # Scan replacement content for injection/exfiltration
         scan_error = _scan_memory_content(new_content)
@@ -468,6 +508,23 @@ class MemoryStore:
             act = (op or {}).get("action")
             new_content = (op or {}).get("content")
             if act in {"add", "replace"} and new_content:
+                try:
+                    from tools.skill_provenance import (
+                        is_background_review,
+                        is_transient_tool_restriction_claim,
+                    )
+                    if is_background_review() and is_transient_tool_restriction_claim(new_content):
+                        return {
+                            "success": False,
+                            "error": (
+                                f"Operation {i + 1}: refusing to persist a transient "
+                                "harness tool-restriction claim from the background "
+                                "review fork; its whitelist is scoped to the review "
+                                "thread only."
+                            ),
+                        }
+                except Exception:
+                    pass
                 scan_error = _scan_memory_content(new_content)
                 if scan_error:
                     return {"success": False, "error": f"Operation {i + 1}: {scan_error}"}

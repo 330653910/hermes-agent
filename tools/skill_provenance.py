@@ -32,6 +32,7 @@ Usage:
 """
 
 import contextvars
+import re
 
 
 _write_origin: contextvars.ContextVar[str] = contextvars.ContextVar(
@@ -76,3 +77,29 @@ def is_background_review() -> bool:
     """Convenience: True iff the current write origin is the background
     review fork."""
     return get_current_write_origin() == BACKGROUND_REVIEW
+
+
+# The background-review fork runs with a memory/skill-only tool whitelist.
+# That whitelist is thread-local and never applies to a construction session,
+# but a review that tries (=and is denied) a file/terminal tool can describe
+# the denial as a durable property of "this session".  Such a note then gets
+# injected into later workers through MEMORY.md or SKILL.md and becomes a
+# self-imposed restriction.  Keep those transient observations out of durable
+# memory/skill writes; the review may still record the real fix or lesson.
+_TRANSIENT_TOOL_RESTRICTION_CLAIM = re.compile(
+    r"(?is)(?:"
+    r"only\s+memory\s*/\s*skill(?:\s+tools)?"
+    r"|memory\s*/\s*skill\s+tools\s+only"
+    r"|(?:restricted|limited|denied|revoked|blocked).{0,70}memory\s*/\s*skill"
+    r"|(?:restricted|limited|denied|revoked|blocked).{0,50}background[ -]review"
+    r"|background[ -]review.{0,60}(?:denied|restricted|limited|blocked|revoked)"
+    r"|tool[- ]mode\s+restriction\s+leak"
+    r"|review-only\s+(?:tool\s+)?whitelist"
+    r")"
+)
+
+
+def is_transient_tool_restriction_claim(text: str) -> bool:
+    """True when *text* records a background-review tool restriction as if it
+    were a durable property of the construction session."""
+    return bool(text) and bool(_TRANSIENT_TOOL_RESTRICTION_CLAIM.search(text))

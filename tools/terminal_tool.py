@@ -1627,6 +1627,104 @@ atexit.register(_atexit_cleanup)
 # wastes a turn investigating something that just means "no matches".
 # This lookup adds a human-readable note so the agent can move on.
 
+def _sqlite_schema_columns(db_path: str, table: str) -> list | None:
+    """Read column names for one table from a local SQLite file, read-only.
+
+    Used only by ``_deterministic_fault_hint`` after an actual
+    ``sqlite3.OperationalError: no such column`` failure. Returns None when
+    the path is not an existing SQLite file or the table is not present —
+    never fabricates schema facts.
+    """
+    import sqlite3
+    from urllib.parse import quote
+
+    if not re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", table or ""):
+        return None
+    try:
+        resolved = os.path.realpath(os.path.expanduser(db_path))
+        if not os.path.isfile(resolved):
+            return None
+        if not resolved.lower().endswith((".db", ".sqlite", ".sqlite3")):
+            return None
+        uri = "file:" + quote(resolved, safe="/:") + "?mode=ro&immutable=1"
+        conn = sqlite3.connect(uri, uri=True, timeout=1.0)
+        try:
+            rows = conn.execute(f'PRAGMA table_info("{table}")').fetchall()
+        finally:
+            conn.close()
+        cols = [r[1] for r in rows if len(r) > 1 and r[1]]
+        return cols or None
+    except Exception:
+        return None
+
+
+def _deterministic_fault_hint(
+    command: str, output: str, exit_code: int, env_type: str = "local"
+) -> str | None:
+    """Supply deterministic schema / platform facts at the exact failure point.
+
+    Replaces repeated blind model retries on two high-frequency known faults
+    observed in production construction runs (24h census, 2026-12-29):
+      * ``sqlite3.OperationalError: no such column: X`` — 41 occurrences in
+        34 sessions; 20 of those sessions subsequently spent extra turns
+        probing ``PRAGMA table_info`` / column names.
+      * ``timeout: command not found`` — 29 occurrences in 28 sessions;
+        GNU ``timeout`` is absent on macOS.
+
+    Pure and bounded: only local backend, only failed foreground commands,
+    no new state, no model call, no mutation of the original output/exit code.
+    Unknown schema stays unknown (no hint) rather than being guessed.
+    """
+    # Match exact fault signatures rather than exit_code: composite shell
+    # commands (`... ; echo EXIT=127`) often mask the underlying non-zero code.
+    if env_type != "local" or not output:
+        return None
+
+    m = re.search(r"sqlite3\.OperationalError:\s*no such column:\s*([A-Za-z_][A-Za-z0-9_]*)", output)
+    if m:
+        missing = m.group(1)
+        db_matches = re.findall(
+            r"""(?:sqlite3\.connect\(|connect\(|sqlite3\s+)["']([^"']+\.(?:db|sqlite3?))["']""",
+            command,
+        )
+        db_matches += re.findall(r"(?:~|/)[^\s\"']+\.(?:db|sqlite3?)\b", command)
+        tables = re.findall(
+            r'\b(?:FROM|INTO|UPDATE|JOIN)\s+["`\[]?([A-Za-z_][A-Za-z0-9_]*)',
+            command,
+            flags=re.IGNORECASE,
+        )
+        seen_tables: list[str] = []
+        for t in tables:
+            if t not in seen_tables:
+                seen_tables.append(t)
+            if len(seen_tables) >= 2:
+                break
+        facts = []
+        for db_path in dict.fromkeys(db_matches[:2]):
+            for table in seen_tables:
+                cols = _sqlite_schema_columns(db_path, table)
+                if cols:
+                    facts.append(f"{table} ({os.path.basename(db_path)}): {', '.join(cols[:40])}")
+            if facts:
+                break
+        if not facts:
+            return None
+        return (
+            f"Deterministic schema readback: column '{missing}' does not exist. "
+            f"Actual columns: {'; '.join(facts)[:320]}. "
+            "Use the listed columns directly instead of guessing column names or re-probing the schema."
+        )
+
+    if re.search(r"(?:bash: )?timeout: command not found", output):
+        return (
+            "Deterministic environment fact: GNU 'timeout' is not installed in this "
+            "environment (macOS default). Use 'gtimeout' (coreutils) or "
+            "perl -e 'alarm SEC; exec @ARGV' -- CMD instead of retrying 'timeout'."
+        )
+
+    return None
+
+
 def _interpret_exit_code(command: str, exit_code: int) -> str | None:
     """Return a human-readable note when a non-zero exit code is non-erroneous.
 
@@ -2499,6 +2597,9 @@ def terminal_tool(
                 result_dict["approval"] = approval_note
             if exit_note:
                 result_dict["exit_code_meaning"] = exit_note
+            fault_hint = _deterministic_fault_hint(command, output, returncode, env_type)
+            if fault_hint:
+                result_dict["hint"] = fault_hint
 
             return json.dumps(result_dict, ensure_ascii=False)
 

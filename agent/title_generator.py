@@ -5,6 +5,7 @@ adds latency to the user-facing reply.
 """
 
 import logging
+import os
 import threading
 from typing import Callable, Optional
 
@@ -66,6 +67,13 @@ def generate_title(
     ``AIAgent._emit_auxiliary_failure`` so the user sees a warning instead
     of silently accumulating untitled sessions.
     """
+    # Deterministic de-modeling for headless kanban workers: the board and
+    # notifier show the order title, not the private worker session title,
+    # so a title-generation model round trip per dispatched session has no
+    # consumer. Interactive sessions (HERMES_KANBAN_TASK unset) keep titles.
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        return None
+
     # Truncate long messages to keep the request small
     user_snippet = user_message[:500] if user_message else ""
     assistant_snippet = assistant_response[:500] if assistant_response else ""

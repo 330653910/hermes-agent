@@ -8,6 +8,7 @@ back into the minimal shape Hermes expects from an OpenAI client.
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import queue
@@ -28,8 +29,141 @@ ACP_MARKER_BASE_URL = "acp://copilot"
 ACP_OPENCODE_BASE_URL = "acp://opencode"
 _DEFAULT_TIMEOUT_SECONDS = 900.0
 
+
+def _strict_model_pin_enabled() -> bool:
+    """Fail-closed model identity pin for local ACP backends (CodeBuddy/Hy4.1).
+
+    Enabled per-profile via ``HERMES_ACP_STRICT_MODEL_PIN=1``. When on, a
+    session that does not confirm the requested model (or that rejects the
+    request with a quota/rate-limit wall) is refused instead of silently
+    falling through to the CLI's default model (which may be a paid SKU).
+    """
+    return os.getenv("HERMES_ACP_STRICT_MODEL_PIN", "").strip().lower() in {
+        "1", "true", "yes", "on",
+    }
+
 _TOOL_CALL_BLOCK_RE = re.compile(r"<tool_call>\s*(\{.*?\})\s*</tool_call>", re.DOTALL)
+# Hermes system prompts instruct native XML tool calls such as
+# ``<terminal>{"command": "..."}</terminal>``. ACP backends that follow the
+# system prompt rather than the OpenAI-shape hint emit those tags; without
+# parsing them the adapter sees prose-only stop and the kanban worker blocks
+# exactly when the model actually did try to call a tool.
+_NATIVE_XML_TOOL_RE = re.compile(
+    r"<([a-z][a-z0-9_]{1,40})\b[^>]*>(.*?)</\1>", re.DOTALL
+)
+_NATIVE_XML_TOOL_NAMES = frozenset({
+    "terminal", "read_file", "write_file", "search_files", "patch",
+    "kanban_show", "kanban_complete", "kanban_block", "kanban_heartbeat",
+    "kanban_link", "kanban_comment", "kanban_list", "kanban_runs",
+})
 _TOOL_CALL_JSON_RE = re.compile(r"\{\s*\"id\"\s*:\s*\"[^\"]+\"\s*,\s*\"type\"\s*:\s*\"function\"\s*,\s*\"function\"\s*:\s*\{.*?\}\s*\}", re.DOTALL)
+
+# CodeBuddy/Hy4.1 Flash ACP also emits dynamic-suffix XML envelopes where the
+# tool name and each argument key are wrapped in per-turn hex-suffixed tags.
+# Only known tool names and whole-turn tool-call blocks may be executed, so
+# ordinary prose XML is never mistaken for a tool call.
+_DYNAMIC_XML_SUFFIX = r":[0-9a-fA-F]{6,16}"
+_DYNAMIC_TOOL_CALLS_RE = re.compile(
+    rf"<tool_calls({_DYNAMIC_XML_SUFFIX})>(.*?)</tool_calls\1>", re.DOTALL
+)
+_DYNAMIC_TOOL_CALL_ITEM_RE = re.compile(
+    rf"<tool_call({_DYNAMIC_XML_SUFFIX})>(.*?)</tool_call\1>", re.DOTALL
+)
+_DYNAMIC_ARG_RE = re.compile(
+    rf"<arg_key({_DYNAMIC_XML_SUFFIX})>\s*([A-Za-z_][A-Za-z0-9_]*)\s*</arg_key\1>\s*"
+    rf"<arg_value\1>(.*?)</arg_value\1>",
+    re.DOTALL,
+)
+
+
+def _extract_dynamic_suffix_xml_calls(
+    text: str, allowed: set[str] | frozenset[str]
+) -> tuple[list[SimpleNamespace], list[tuple[int, int]]]:
+    """Parse dynamic-suffix ``<tool_calls:SUF>`` XML into ACP tool calls.
+
+    Returns ([], []) unless the entire turn consists of parseable tool-call
+    blocks (plus whitespace), every tool name is whitelisted, each envelope
+    and call body has no residual content, and no argument key repeats.
+    Fail closed on any structural ambiguity or mixed known/unknown tool.
+    """
+    envelopes: list[tuple[int, int, str]] = []
+    for env in _DYNAMIC_TOOL_CALLS_RE.finditer(text):
+        envelopes.append((env.start(), env.end(), env.group(2)))
+    if not envelopes:
+        for bare_item in _DYNAMIC_TOOL_CALL_ITEM_RE.finditer(text):
+            envelopes.append((bare_item.start(), bare_item.end(), bare_item.group(2)))
+    if not envelopes:
+        return [], []
+
+    calls: list[SimpleNamespace] = []
+    spans: list[tuple[int, int]] = []
+    for env_start, env_end, body in envelopes:
+        envelope_calls: list[SimpleNamespace] = []
+        cursor = 0
+        for item in _DYNAMIC_TOOL_CALL_ITEM_RE.finditer(body):
+            # Envelope interior integrity: no residue between tool calls.
+            if body[cursor:item.start()].strip():
+                return [], []
+            cursor = item.end()
+            item_body = item.group(2)
+            arg_matches = list(_DYNAMIC_ARG_RE.finditer(item_body))
+            name_src = item_body[:arg_matches[0].start()] if arg_matches else item_body
+            name = name_src.strip().lower()
+            # Whole-turn rejection on any unknown or empty tool name: never
+            # partially execute a mixed known/unknown envelope.
+            if not name or name not in allowed:
+                return [], []
+            args: dict[str, str] = {}
+            arg_cursor = len(name_src)
+            for arg in arg_matches:
+                # Call interior integrity: argument pairs must be contiguous.
+                if arg.start() != arg_cursor:
+                    return [], []
+                arg_cursor = arg.end()
+                key = arg.group(2)
+                # Duplicate argument keys are ambiguous; fail closed.
+                if key in args:
+                    return [], []
+                args[key] = html.unescape(arg.group(3))
+            if item_body[arg_cursor:].strip():
+                return [], []
+            call_id = f"acp_dynamic_call_{len(calls) + len(envelope_calls) + 1}"
+            envelope_calls.append(
+                SimpleNamespace(
+                    id=call_id,
+                    call_id=call_id,
+                    response_item_id=None,
+                    type="function",
+                    function=SimpleNamespace(
+                        name=name,
+                        arguments=json.dumps(args, ensure_ascii=False),
+                    ),
+                )
+            )
+        # Envelope interior integrity: no trailing residue after last call.
+        if body[cursor:].strip():
+            return [], []
+        if not envelope_calls:
+            return [], []
+        calls.extend(envelope_calls)
+        # Consume the whole envelope so wrapper tags never leak into prose.
+        spans.append((env_start, env_end))
+
+    if not calls:
+        return [], []
+    # Whole-turn gate: any prose outside consumed spans refuses execution.
+    remainder: list[str] = []
+    cursor = 0
+    for start, end in sorted(spans):
+        if start < cursor:
+            continue
+        remainder.append(text[cursor:start])
+        cursor = end
+    remainder.append(text[cursor:])
+    if "".join(remainder).strip():
+        return [], []
+    return calls, spans
+
 
 # Stderr fingerprint of the deprecated `gh copilot` CLI extension
 # (https://github.blog/changelog/2025-09-25-upcoming-deprecation-of-gh-copilot-cli-extension).
@@ -130,6 +264,39 @@ def _build_subprocess_env() -> dict[str, str]:
     from hermes_constants import apply_subprocess_home_env
     apply_subprocess_home_env(env)
     return env
+
+
+def _task_scoped_acp_mcp_servers() -> list[dict[str, Any]]:
+    """Return ACP session/new mcpServers for a task-scoped kanban worker.
+
+    Non-task callers keep the original empty list. A dispatched kanban worker
+    gets one local stdio MCP callback named ``hermes-tools``; that server
+    itself exposes only the four task-scoped kanban lifecycle tools when
+    ``HERMES_KANBAN_TASK`` is set, so the ACP agent (OpenCode, etc.) can
+    submit a real kanban_complete/kanban_block terminal receipt.
+    """
+    task = (os.environ.get("HERMES_KANBAN_TASK") or "").strip()
+    if not task:
+        return []
+    import sys as _sys
+    root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    env_pairs: list[tuple[str, str]] = [
+        ("HERMES_HOME", os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")),
+        ("HERMES_KANBAN_TASK", task),
+        ("HERMES_QUIET", "1"),
+        ("HERMES_REDACT_SECRETS", "true"),
+        ("PYTHONPATH", root + (os.pathsep + os.environ["PYTHONPATH"] if os.environ.get("PYTHONPATH") else "")),
+    ]
+    for key in ("HERMES_KANBAN_RUN_ID", "HERMES_KANBAN_DB", "HERMES_KANBAN_BOARD", "HERMES_PROFILE"):
+        value = (os.environ.get(key) or "").strip()
+        if value:
+            env_pairs.append((key, value))
+    return [{
+        "name": "hermes-tools",
+        "command": _sys.executable,
+        "args": ["-m", "agent.transports.hermes_tools_mcp_server"],
+        "env": [{"name": k, "value": v} for k, v in env_pairs],
+    }]
 
 
 def _jsonrpc_error(message_id: Any, code: int, message: str) -> dict[str, Any]:
@@ -254,7 +421,9 @@ def _render_message_content(content: Any) -> str:
     return str(content).strip()
 
 
-def _extract_tool_calls_from_text(text: str) -> tuple[list[SimpleNamespace], str]:
+def _extract_tool_calls_from_text(
+    text: str, *, allowed_tool_names: set[str] | frozenset[str] | None = None
+) -> tuple[list[SimpleNamespace], str]:
     if not isinstance(text, str) or not text.strip():
         return [], ""
 
@@ -302,6 +471,73 @@ def _extract_tool_calls_from_text(text: str) -> tuple[list[SimpleNamespace], str
             raw = m.group(0)
             _try_add_tool_call(raw)
             consumed_spans.append((m.start(), m.end()))
+
+    # CodeBuddy/Hy4.1 Flash dynamic-suffix XML envelope. Same whitelist and
+    # whole-turn gate as the flat native XML path below.
+    if not extracted:
+        dyn_calls, dyn_spans = _extract_dynamic_suffix_xml_calls(
+            text, _NATIVE_XML_TOOL_NAMES | set(allowed_tool_names or ())
+        )
+        if dyn_calls:
+            extracted = dyn_calls
+            consumed_spans = dyn_spans
+
+    # Hermes-native <tool_name>{...}</tool_name> fallback: only for known
+    # tool names, so ordinary prose XML is never mistaken for a tool call.
+    if not extracted:
+        allowed = _NATIVE_XML_TOOL_NAMES
+        if allowed_tool_names:
+            allowed = allowed | set(allowed_tool_names)
+        native_calls: list[SimpleNamespace] = []
+        native_spans: list[tuple[int, int]] = []
+        for m in _NATIVE_XML_TOOL_RE.finditer(text):
+            name = m.group(1).lower()
+            if name not in allowed:
+                continue
+            body = m.group(2).strip()
+            try:
+                obj = json.loads(body)
+            except Exception:
+                # Hermes <terminal> payloads are raw command strings, not JSON.
+                if name == "terminal":
+                    obj = {"command": body}
+                elif name in ("read_file", "write_file"):
+                    obj = {"path": body}
+                elif name == "search_files":
+                    obj = {"pattern": body}
+                elif name == "kanban_show" and not body:
+                    obj = {}
+                else:
+                    continue
+            if not isinstance(obj, dict):
+                continue
+            call_id = f"acp_native_call_{len(native_calls)+1}"
+            native_calls.append(
+                SimpleNamespace(
+                    id=call_id,
+                    call_id=call_id,
+                    response_item_id=None,
+                    type="function",
+                    function=SimpleNamespace(
+                        name=name,
+                        arguments=json.dumps(obj, ensure_ascii=False),
+                    ),
+                )
+            )
+            native_spans.append((m.start(), m.end()))
+        # Security: only treat native XML as tool calls when the whole turn is
+        # tool-call blocks (plus whitespace). XML embedded in prose is ordinary
+        # text and must never be auto-executed as a shell command.
+        if native_calls and native_spans:
+            remainder = []
+            cursor = 0
+            for start, end in native_spans:
+                remainder.append(text[cursor:start])
+                cursor = end
+            remainder.append(text[cursor:])
+            if not "".join(remainder).strip():
+                extracted = native_calls
+                consumed_spans = native_spans
 
     if not consumed_spans:
         return extracted, text.strip()
@@ -398,6 +634,88 @@ class CopilotACPClient:
             except Exception:
                 pass
 
+    def _run_managed_resource_route(
+        self,
+        prompt_text: str,
+        *,
+        model: str | None,
+        timeout_seconds: float,
+        route: dict,
+    ) -> tuple[str, str, str]:
+        """Execute one managed worker call through the ledger route.
+
+        Re-reads the ONE ledger for every attempt so a cooling SKU is skipped
+        immediately and recovery is picked up without process restart. A
+        provider-auth wall cools the seat; a model wall cools only that SKU.
+        """
+        from hermes_cli.resource_eligibility import (
+            classify_resource_failure,
+            record_resource_failure,
+            resolve_profile_route,
+        )
+
+        profile = str(route.get("profile") or os.getenv("HERMES_PROFILE") or "").strip()
+        if not profile:
+            raise RuntimeError("B05_RESOURCE_ROUTE_PROFILE_MISSING")
+        deadline = time.monotonic() + max(1.0, float(timeout_seconds))
+        tried: set[str] = set()
+        while True:
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                raise TimeoutError("Managed resource route deadline elapsed")
+            current = resolve_profile_route(profile)
+            if not current.get("eligible"):
+                raise RuntimeError(
+                    "Managed resource route ineligible: "
+                    + str(current.get("reason") or "UNKNOWN")
+                )
+            choices = [
+                sku for sku in (current.get("models") or [])
+                if isinstance(sku, str) and sku not in tried
+            ]
+            if not choices:
+                raise RuntimeError("No available approved model for managed route")
+            if model in choices:
+                chosen = model
+            elif current.get("model") in choices:
+                chosen = current["model"]
+            else:
+                chosen = choices[0]
+            try:
+                return self._run_prompt(
+                    prompt_text,
+                    timeout_seconds=remaining,
+                    model=chosen,
+                    free_worker=True,
+                )
+            except Exception as exc:
+                kind = classify_resource_failure(str(exc))
+                if kind is None and type(exc).__name__ == "ModelLimit":
+                    kind = "model_quota"
+                if kind == "provider_auth":
+                    record_resource_failure(
+                        profile,
+                        pool_id=current.get("poolId"),
+                        scope="profile",
+                        reason="provider authentication required",
+                        detail=str(exc),
+                    )
+                    raise RuntimeError(
+                        f"provider authentication required: {exc}"
+                    ) from exc
+                if kind in {"model_unavailable", "model_quota"}:
+                    record_resource_failure(
+                        profile,
+                        model=chosen,
+                        pool_id=current.get("poolId"),
+                        scope="model",
+                        reason=kind,
+                        detail=str(exc),
+                    )
+                    tried.add(chosen)
+                    continue
+                raise
+
     def _create_chat_completion(
         self,
         *,
@@ -430,13 +748,45 @@ class CopilotACPClient:
             _numeric = [float(v) for v in _candidates if isinstance(v, (int, float))]
             _effective_timeout = max(_numeric) if _numeric else _DEFAULT_TIMEOUT_SECONDS
 
-        response_text, reasoning_text, actual_model = self._run_prompt(
-            prompt_text,
-            timeout_seconds=_effective_timeout,
-            model=model,
-        )
+        _raw_route = os.environ.get("HERMES_KANBAN_RESOURCE_ROUTE")
+        if str(self.base_url).startswith(ACP_OPENCODE_BASE_URL) and _raw_route:
+            try:
+                _route = json.loads(_raw_route)
+            except Exception as exc:
+                raise RuntimeError("B05_RESOURCE_ROUTE_INVALID_JSON") from exc
+            if not isinstance(_route, dict) or not _route.get("eligible"):
+                raise RuntimeError("B05_RESOURCE_ROUTE_INELIGIBLE")
+            response_text, reasoning_text, actual_model = self._run_managed_resource_route(
+                prompt_text,
+                model=model,
+                timeout_seconds=_effective_timeout,
+                route=_route,
+            )
+        elif str(self.base_url).startswith(ACP_OPENCODE_BASE_URL):
+            from agent import arova_opencode_free as free
+            if free.applies():
+                from hermes_cli.kanban_db import _ledger_path
+                response_text, reasoning_text, actual_model = free.route(
+                    lambda sku, remaining: self._run_prompt(
+                        prompt_text, timeout_seconds=remaining, model=sku, free_worker=True),
+                    model, _effective_timeout, _ledger_path())
+            else:
+                response_text, reasoning_text, actual_model = self._run_prompt(
+                    prompt_text, timeout_seconds=_effective_timeout, model=model)
+        else:
+            response_text, reasoning_text, actual_model = self._run_prompt(
+                prompt_text, timeout_seconds=_effective_timeout, model=model)
 
-        tool_calls, cleaned_text = _extract_tool_calls_from_text(response_text)
+        _known_names = set()
+        for _t in (tools or []):
+            if not isinstance(_t, dict):
+                continue
+            _fn = _t.get("function")
+            if isinstance(_fn, dict) and isinstance(_fn.get("name"), str):
+                _known_names.add(_fn["name"].strip().lower())
+        tool_calls, cleaned_text = _extract_tool_calls_from_text(
+            response_text, allowed_tool_names=_known_names
+        )
 
         usage = SimpleNamespace(
             prompt_tokens=0,
@@ -460,9 +810,45 @@ class CopilotACPClient:
             model=reported_model,
         )
 
-    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None) -> tuple[str, str]:
+    def _run_prompt(self, prompt_text: str, *, timeout_seconds: float, model: str | None = None, free_worker: bool = False) -> tuple[str, str, str]:
         if str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL) and not model:
             raise RuntimeError("OpenCode ACP requires an explicit model; refusing to run with ambiguous model identity")
+        # Task-level hard credit budget: reserve worst-case credits before
+        # every model call and reconcile actual CodeBuddy deductions. Fails
+        # closed before the request when the cap would be exceeded.
+        _since_raw = os.environ.get("HERMES_TASK_START_TS", "").strip()
+        _since_ts = float(_since_raw) if _since_raw else None
+        _worker_cwd = os.environ.get("HERMES_KANBAN_WORKSPACE") or self._acp_cwd
+        # Round-wide cumulative cap: one Owner authorization covers concurrent/
+        # retried/in-flight calls on the L2 paid CodeBuddy SKU only. The free
+        # hy4.1-flash lane is x0.00 credits and must not consume/reserve paid
+        # round credits or be blocked by an exhausted paid cap.
+        if (not str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL)
+                and str(model or "").strip().lower() == "hy4.1-flash-paid"):
+            from hermes_cli.task_credit_budget import reserve_round_call
+
+            reserve_round_call(cwd=_worker_cwd, since_ts=_since_ts)
+        _credit_cap_raw = os.environ.get("HERMES_TASK_CREDIT_CAP", "").strip()
+        if _credit_cap_raw:
+            from hermes_cli.task_credit_budget import reserve_call
+
+            _budget_file = os.environ.get(
+                "HERMES_TASK_CREDIT_BUDGET_FILE", ""
+            ).strip()
+            if not _budget_file:
+                raise RuntimeError("TASK_CREDIT_BUDGET_STATE_MISSING")
+            reserve_call(
+                cap=float(_credit_cap_raw),
+                worst_case=float(
+                    os.environ.get(
+                        "HERMES_TASK_CREDIT_WORST_CASE_PER_CALL", "1.0"
+                    )
+                ),
+                state_path=_budget_file,
+                cwd=_worker_cwd,
+                since_ts=_since_ts,
+            )
+
         staged_opencode_dir: Path | None = None
         try:
             # Thin execution boundary: for OpenCode ACP, stage a restrictive
@@ -539,6 +925,7 @@ class CopilotACPClient:
             nonlocal next_id
             next_id += 1
             request_id = next_id
+            activity = False
             payload = {
                 "jsonrpc": "2.0",
                 "id": request_id,
@@ -557,6 +944,8 @@ class CopilotACPClient:
                 except queue.Empty:
                     continue
 
+                if method == "session/prompt" and msg.get("method"):
+                    activity = True
                 if self._handle_server_message(
                     msg,
                     process=proc,
@@ -570,6 +959,29 @@ class CopilotACPClient:
                     continue
                 if "error" in msg:
                     err = msg.get("error") or {}
+                    if free_worker and method == "session/prompt":
+                        from agent.arova_opencode_free import wall_kind, ModelLimit
+                        kind = wall_kind(err.get("message") or err)
+                        if kind == "model" and not activity:
+                            raise ModelLimit("ACP rejected selected model before output")
+                        if kind == "shared":
+                            raise RuntimeError("OpenCode account quota exhausted")
+                        if kind == "model":
+                            raise RuntimeError("OpenCode partial response; reconcile before resuming")
+                    if (
+                        method == "session/prompt"
+                        and not free_worker
+                        and _strict_model_pin_enabled()
+                    ):
+                        err_text = str(err.get("message") or err)
+                        if re.search(
+                            r"429|频率限制|使用量已超出|rate[ _-]?limit|too many requests|quota",
+                            err_text,
+                            re.IGNORECASE,
+                        ):
+                            # Recognised by cli._KANBAN_PROVIDER_WALL_MARKERS so
+                            # the worker requeues and pauses this profile.
+                            raise RuntimeError(f"usage limit reached: {err_text}")
                     raise RuntimeError(
                         f"Copilot ACP {method} failed: {err.get('message') or err}"
                     )
@@ -617,7 +1029,7 @@ class CopilotACPClient:
                 "session/new",
                 {
                     "cwd": self._acp_cwd,
-                    "mcpServers": [],
+                    "mcpServers": _task_scoped_acp_mcp_servers(),
                 },
             ) or {}
             session_id = str(session.get("sessionId") or "").strip()
@@ -627,6 +1039,7 @@ class CopilotACPClient:
             # Model selection: request the intended model, but allow
             # qualified OpenCode Free platform auto-switch. Do not silently
             # impersonate the requested model — record/report the actual model.
+            strict_pin = _strict_model_pin_enabled()
             actual_model = model
             if model:
                 try:
@@ -644,7 +1057,13 @@ class CopilotACPClient:
                             if isinstance(opt, dict) and opt.get("id") == "model":
                                 current = str(opt.get("currentValue") or "")
                                 break
+                    if strict_pin and current != model:
+                        raise RuntimeError(
+                            f"ACP strict model pin mismatch: requested {model!r}, session reported {current!r}"
+                        )
                     if str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL):
+                        if free_worker and current != model:
+                            raise RuntimeError("OpenCode did not confirm the requested free model")
                         if current:
                             actual_model = current
                             # Allow same-platform OpenCode model switches (qualified
@@ -657,17 +1076,19 @@ class CopilotACPClient:
                         # If current is empty/unreported, keep requested model as
                         # best-known identity; do not block legitimate execution.
                 except Exception as exc:
+                    if strict_pin:
+                        raise RuntimeError(
+                            f"ACP model selection failed for requested {model!r}: {exc}"
+                        ) from exc
                     if str(self.base_url or "").startswith(ACP_OPENCODE_BASE_URL):
-                        # Fail closed on platform/identity errors we raised; allow
-                        # config-option unsupported/transient errors only when they
-                        # were not platform mismatches.
-                        if "platform mismatch" in str(exc):
-                            raise
-                        # For other errors, keep requested model but do not silently
-                        # claim certainty beyond request; execution may proceed.
-                        actual_model = model
-                    else:
-                        pass
+                        # Fail closed: if the requested model cannot be selected
+                        # (invalid/stale SKU, model not found, identity mismatch),
+                        # never proceed on the session default while reporting the
+                        # requested model as if it ran.
+                        raise RuntimeError(
+                            f"OpenCode ACP model selection failed for requested {model!r}: {exc}"
+                        ) from exc
+                    pass
 
             text_parts: list[str] = []
             reasoning_parts: list[str] = []
@@ -685,7 +1106,7 @@ class CopilotACPClient:
                 text_parts=text_parts,
                 reasoning_parts=reasoning_parts,
             )
-            return "".join(text_parts), "".join(reasoning_parts)
+            return "".join(text_parts), "".join(reasoning_parts), actual_model
         finally:
             if staged_opencode_dir is not None:
                 try:
@@ -694,6 +1115,10 @@ class CopilotACPClient:
                 except Exception:
                     pass
             self.close()
+            if free_worker and proc.poll() is not None:
+                for stream in (proc.stdin, proc.stdout, proc.stderr):
+                    if stream:
+                        stream.close()
 
     def _handle_server_message(
         self,

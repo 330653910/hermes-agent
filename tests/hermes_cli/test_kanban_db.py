@@ -1865,6 +1865,258 @@ def test_respawn_guard_blocker_auth_on_authorization_error(kanban_home):
     assert reason == "blocker_auth"
 
 
+def _seed_two_run_failure_history(
+    conn,
+    task_id,
+    *,
+    now,
+    old_error,
+    latest_error,
+    latest_outcome="blocked",
+    task_error=None,
+):
+    """Seed an older rate_limited run followed by a newer ended run.
+
+    Returns ``(old_run_id, latest_run_id)``. The task-level
+    ``last_failure_error`` is set to ``task_error`` (default: ``old_error``)
+    so the guard has to attribute it to the correct run.
+    """
+    host = kb._claimer_id().split(":", 1)[0]
+
+    kb.claim_task(conn, task_id, claimer=f"{host}:first")
+    old_run = kb.latest_run(conn, task_id)
+    conn.execute(
+        "UPDATE task_runs SET status='rate_limited', outcome='rate_limited', "
+        "ended_at=?, error=? WHERE id=?",
+        (now - 200, old_error, old_run.id),
+    )
+    conn.execute(
+        "UPDATE tasks SET status='ready', current_run_id=NULL, claim_lock=NULL, "
+        "claim_expires=NULL, worker_pid=NULL, last_failure_error=? WHERE id=?",
+        (task_error if task_error is not None else old_error, task_id),
+    )
+
+    kb.claim_task(conn, task_id, claimer=f"{host}:second")
+    latest_run = kb.latest_run(conn, task_id)
+    conn.execute(
+        "UPDATE task_runs SET status=?, outcome=?, ended_at=?, error=? WHERE id=?",
+        (latest_outcome, latest_outcome, now - 100, latest_error, latest_run.id),
+    )
+    conn.execute(
+        "UPDATE tasks SET status='ready', current_run_id=NULL, claim_lock=NULL, "
+        "claim_expires=NULL, worker_pid=NULL WHERE id=?",
+        (task_id,),
+    )
+    conn.commit()
+    return old_run.id, latest_run.id
+
+
+def test_failure_error_run_attribution_matches_stamped_rate_limit_summary(
+    kanban_home,
+):
+    """The short stamped task error still resolves to the run that wrote it."""
+    now = 6_500_000
+    stamped = (
+        "provider quota/entitlement wall; requeued without counting a failure"
+    )
+    full = (
+        "worker hit a provider quota/entitlement wall; requeued without "
+        "failure: Error: Copilot ACP session/prompt failed: Internal error: "
+        "Free usage limit reached."
+    )
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="attribution", assignee="alice")
+        old_run_id, _ = _seed_two_run_failure_history(
+            conn, t, now=now, old_error=full,
+            latest_error=None, latest_outcome="blocked",
+        )
+        attributed = kb._failure_error_run_attribution(conn, t, stamped)
+    assert attributed == old_run_id
+
+
+def test_respawn_guard_stale_rate_limit_error_does_not_block_newer_blocked_run(
+    kanban_home, monkeypatch,
+):
+    """Run 1249 rate_limited -> Run 1258 blocked must not stay blocker_auth.
+
+    The old error is still present at task level, but it is attributed to
+    the older run. The newer run already ended, so the stale quota text must
+    not defer the next dispatch forever.
+    """
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    now = 6_600_000
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="stale-quota", assignee="alice")
+        _seed_two_run_failure_history(
+            conn, t, now=now,
+            old_error="provider quota/entitlement wall; requeued without counting a failure",
+            latest_error=None, latest_outcome="blocked",
+        )
+        monkeypatch.setattr(kb.time, "time", lambda: now)
+        reason = kb.check_respawn_guard(conn, t)
+    assert reason is None
+
+
+def test_respawn_guard_latest_rate_limited_still_uses_cooldown(
+    kanban_home, monkeypatch,
+):
+    """A rate_limited latest run keeps the existing quota cooldown."""
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    now = 6_700_000
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="current-quota", assignee="alice")
+        _seed_two_run_failure_history(
+            conn, t, now=now,
+            old_error="older unrelated failure",
+            latest_error="quota exceeded: 429 Too Many Requests",
+            latest_outcome="rate_limited",
+            task_error="quota exceeded: 429 Too Many Requests",
+        )
+        monkeypatch.setattr(kb.time, "time", lambda: now)
+        reason = kb.check_respawn_guard(conn, t)
+    assert reason == "rate_limit_cooldown"
+
+
+def test_respawn_guard_current_auth_failure_still_blocks(kanban_home, monkeypatch):
+    """A blocker recorded by the latest run itself is still current."""
+    now = 6_800_000
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="current-auth", assignee="alice")
+        _seed_two_run_failure_history(
+            conn, t, now=now,
+            old_error="older unrelated failure",
+            latest_error="403 Forbidden: invalid API key",
+            latest_outcome="blocked",
+            task_error="403 Forbidden: invalid API key",
+        )
+        monkeypatch.setattr(kb.time, "time", lambda: now)
+        reason = kb.check_respawn_guard(conn, t)
+    assert reason == "blocker_auth"
+
+
+def test_respawn_guard_unrelated_historical_error_is_not_attributed(
+    kanban_home, monkeypatch,
+):
+    """An unmatched older error cannot overwrite the newer run's state."""
+    now = 6_900_000
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="mismatch", assignee="alice")
+        _seed_two_run_failure_history(
+            conn, t, now=now,
+            old_error="OOM killed: out of memory",
+            latest_error="worker stopped without terminal lifecycle call",
+            latest_outcome="blocked",
+            task_error="OOM killed: out of memory",
+        )
+        monkeypatch.setattr(kb.time, "time", lambda: now)
+        reason = kb.check_respawn_guard(conn, t)
+    assert reason is None
+
+
+def test_stale_guard_allows_one_claim_without_duplicate_worker(
+    kanban_home, all_assignees_spawnable, monkeypatch,
+):
+    """Clearing a stale guard must not create a second Claim on a later pass."""
+    now = 7_000_000
+    spawned = []
+
+    def fake_spawn(task, workspace):
+        spawned.append(task.id)
+
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="single-claim", assignee="alice")
+        _seed_two_run_failure_history(
+            conn, t, now=now,
+            old_error="provider quota/entitlement wall; requeued without counting a failure",
+            latest_error=None, latest_outcome="blocked",
+        )
+        monkeypatch.setattr(kb.time, "time", lambda: now)
+        kb.dispatch_once(conn, spawn_fn=fake_spawn, max_spawn=1)
+        kb.dispatch_once(conn, spawn_fn=fake_spawn, max_spawn=1)
+        row = conn.execute(
+            "SELECT COUNT(*) AS n FROM task_runs WHERE task_id = ?", (t,)
+        ).fetchone()
+        task = kb.get_task(conn, t)
+
+    assert spawned == [t], f"expected exactly one spawn, got {spawned!r}"
+    # Two seeded runs + exactly one new claim run.
+    assert row["n"] == 3
+    assert task.status == "running"
+
+
+def test_respawn_guard_rate_limit_cooldown_expires_then_allows(
+    kanban_home, monkeypatch,
+):
+    """A 429 cooldown must release the card once the window has elapsed.
+
+    Safety recovery condition: quota -> deferred, then a cheap probe is
+    allowed. If the wall is still present the worker re-stamps and the
+    cooldown starts again (bounded retry, never an infinite hot loop).
+    """
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    now = 7_100_000
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="cooldown-expired", assignee="alice")
+        conn.execute(
+            "INSERT INTO task_runs (task_id, status, outcome, started_at, "
+            "ended_at, error) VALUES (?, 'rate_limited', 'rate_limited', ?, ?, ?)",
+            (t, now - 400, now - 301, "quota exceeded: 429 Too Many Requests"),
+        )
+        conn.execute(
+            "UPDATE tasks SET last_failure_error = ? WHERE id = ?",
+            ("provider quota/entitlement wall; requeued without counting a failure", t),
+        )
+        conn.commit()
+        monkeypatch.setattr(kb.time, "time", lambda: now)
+        reason = kb.check_respawn_guard(conn, t)
+    assert reason is None
+
+
+def test_respawn_guard_quota_stamp_survives_gateway_reconnect(
+    kanban_home, monkeypatch,
+):
+    """Guard state is derived from SQLite, so a gateway restart keeps it.
+
+    A stale quota stamp whose owning run is older than the latest blocked
+    run must stay spawnable after the DB is closed and reopened (the
+    dispatcher holds no in-memory guard state).
+    """
+    monkeypatch.setenv("HERMES_KANBAN_RATE_LIMIT_COOLDOWN_SECONDS", "300")
+    now = 7_200_000
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="reconnect", assignee="alice")
+        _seed_two_run_failure_history(
+            conn, t, now=now,
+            old_error="provider quota/entitlement wall; requeued without counting a failure",
+            latest_error=None, latest_outcome="blocked",
+        )
+    monkeypatch.setattr(kb.time, "time", lambda: now)
+    # Simulate a fresh process / gateway restart: brand-new connection.
+    with kb.connect() as conn2:
+        reason = kb.check_respawn_guard(conn2, t)
+    assert reason is None
+
+
+def test_respawn_guard_auth_stamp_survives_gateway_reconnect(
+    kanban_home, monkeypatch,
+):
+    """A genuine auth blocker is DB state too and must still block after restart."""
+    now = 7_300_000
+    with kb.connect() as conn:
+        t = kb.create_task(conn, title="reconnect-auth", assignee="alice")
+        _seed_two_run_failure_history(
+            conn, t, now=now,
+            old_error="older unrelated failure",
+            latest_error="401 Unauthorized: invalid api key",
+            latest_outcome="blocked",
+            task_error="401 Unauthorized: invalid api key",
+        )
+    monkeypatch.setattr(kb.time, "time", lambda: now)
+    with kb.connect() as conn2:
+        reason = kb.check_respawn_guard(conn2, t)
+    assert reason == "blocker_auth"
+
+
 def test_respawn_guard_recent_success(kanban_home):
     """A completed run within the guard window triggers recent_success."""
     with kb.connect() as conn:

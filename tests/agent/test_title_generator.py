@@ -1,5 +1,6 @@
 """Tests for agent.title_generator — auto-generated session titles."""
 
+import os
 from unittest.mock import MagicMock, patch
 
 
@@ -147,6 +148,23 @@ class TestGenerateTitle:
         # The user content in the messages should be truncated
         user_content = captured_kwargs["messages"][1]["content"]
         assert len(user_content) < 1100  # 500 + 500 + formatting
+
+    def test_headless_kanban_worker_skips_model_call(self):
+        """Dispatched kanban workers have no session-title consumer."""
+        with patch.dict(os.environ, {"HERMES_KANBAN_TASK": "t_example"}):
+            with patch("agent.title_generator.call_llm") as llm:
+                assert generate_title("work kanban task t_example", "done") is None
+                llm.assert_not_called()
+
+    def test_interactive_session_still_generates_title(self):
+        mock_response = MagicMock()
+        mock_response.choices = [MagicMock()]
+        mock_response.choices[0].message.content = "Interactive Title"
+        with patch.dict(os.environ, {}, clear=False):
+            os.environ.pop("HERMES_KANBAN_TASK", None)
+            with patch("agent.title_generator.call_llm", return_value=mock_response) as llm:
+                assert generate_title("hello", "hi") == "Interactive Title"
+                llm.assert_called_once()
 
 
 class TestAutoTitleSession:

@@ -70,6 +70,41 @@ logger = logging.getLogger(__name__)
 # to treat it as cancellation metadata rather than assistant prose.
 INTERRUPT_WAITING_FOR_MODEL_PREFIX = "Operation interrupted: waiting for model response ("
 
+# Native terminal protocol for headless kanban workers. The dispatcher does
+# not treat prose as completion: only these MCP tool calls move the task.
+KANBAN_TERMINAL_TOOL_NAMES = ("kanban_complete", "kanban_block")
+# Bounded so a model that keeps talking can never loop forever; after this
+# many nudges the run ends and the dispatcher records an honest block.
+KANBAN_TERMINAL_MAX_NUDGES = 2
+
+
+def _kanban_terminal_tool_called(messages: List[dict]) -> bool:
+    """True when the transcript contains a native kanban terminal tool call.
+
+    Presence is the contract the dispatcher observes. A transcript with no
+    terminal call (including a pure-prose turn) is NOT terminal even though
+    every call it does contain has a result — the previous implementation
+    returned ``True`` for an empty set, which silently disabled the nudge and
+    let workers narrate their way into a protocol block.
+    """
+    found = False
+    for message in messages:
+        if not isinstance(message, dict):
+            continue
+        calls = message.get("tool_calls")
+        if not isinstance(calls, (list, tuple)):
+            continue
+        for call in calls:
+            if not isinstance(call, dict):
+                continue
+            function = call.get("function")
+            name = function.get("name") if isinstance(function, dict) else None
+            if not isinstance(name, str):
+                name = call.get("name")
+            if isinstance(name, str) and name in KANBAN_TERMINAL_TOOL_NAMES:
+                found = True
+    return found
+
 
 def _image_error_max_dimension(error: Exception) -> Optional[int]:
     """Extract a provider-reported image dimension ceiling, if present."""
@@ -4454,7 +4489,47 @@ def run_conversation(
                     length_continue_retries = 0
                 
                 final_response = agent._strip_think_blocks(final_response).strip()
-                
+
+                # ── Headless kanban terminal protocol ─────────────────
+                # A kanban worker is not finished when it says it is finished:
+                # the dispatcher only observes the native terminal tools.
+                # Weaker/less-steered models (observed with SiliconFlow
+                # Xing4.1-Preview, Run 491/496) make real tool calls, then end
+                # the turn with a competent-looking summary and the dispatcher
+                # must record a block. Nudge a bounded number of times instead
+                # of accepting prose as completion. This never treats the prose
+                # as an instruction and never calls anything itself.
+                _kanban_task = os.environ.get("HERMES_KANBAN_TASK")
+                if (
+                    _kanban_task
+                    and "kanban_show" in (getattr(agent, "valid_tool_names", None) or ())
+                    and not _kanban_terminal_tool_called(messages)
+                    and getattr(agent, "_kanban_terminal_nudges", 0) < KANBAN_TERMINAL_MAX_NUDGES
+                ):
+                    agent._kanban_terminal_nudges = getattr(agent, "_kanban_terminal_nudges", 0) + 1
+                    interim_msg = agent._build_assistant_message(assistant_message, "incomplete")
+                    messages.append(interim_msg)
+                    messages.append({
+                        "role": "user",
+                        "content": (
+                            f"[System: this is headless kanban task {_kanban_task}. "
+                            "The dispatcher records completion only through the "
+                            "native terminal tools. If the work is finished, call "
+                            "kanban_complete now with the real result and evidence; "
+                            "if you are blocked, call kanban_block with the precise "
+                            "reason. Otherwise continue working with your tools. "
+                            "Do not end with a summary alone.]"
+                        ),
+                    })
+                    agent._session_messages = messages
+                    logger.info(
+                        "Kanban worker ended with text but no terminal tool — "
+                        "nudging (%d/%d)",
+                        agent._kanban_terminal_nudges,
+                        KANBAN_TERMINAL_MAX_NUDGES,
+                    )
+                    continue
+
                 final_msg = agent._build_assistant_message(assistant_message, finish_reason)
 
                 # Pop thinking-only prefill and empty-response retry

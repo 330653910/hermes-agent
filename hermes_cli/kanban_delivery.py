@@ -2347,7 +2347,7 @@ def _passing_evidence_key(
         if workspace_state is None or runtime_state is None:
             return None
         payload = {
-            "schema": "hermes-passing-evidence-v1",
+            "schema": "hermes-passing-evidence-v2",
             "workspace": str(root),
             "contract_sha256": _sha256((body or "").encode("utf-8", "surrogatepass")),
             "command": list(argv),
@@ -3622,7 +3622,18 @@ def evaluate_completion(
     )
     # Cached test evidence never skips adoption verification: every adoption
     # fact is re-proven against the current workspace and origin/main.
-    if not _publication_retest and adoption is None and evidence_key is not None:
+    # The old cache stores a tally, not a tested task/commit pair. It
+    # cannot produce a MAIN receipt or prove that all commands ran.
+    bind_main = (requirement == "MAIN" and deployment_root is None and adoption is None
+                 and task_id and run_id and order_id and not _publication_retest)
+    if bind_main and _receipt_workspace_commit(execution_workspace, publish) != (publish.get("sha"), task_id):
+        # Retest only a proven same-order publication, never a new Run.
+        isolated = _retest_publication(workspace, body, task_id, order_id, timeout_seconds)
+        if isolated is not None:
+            return isolated
+        raise DeliveryEvidenceError("publication_identity_unverified", commands[0],
+                                    "Cannot bind the original task to a clean published checkout.")
+    if not _publication_retest and requirement != "MAIN" and adoption is None and evidence_key is not None:
         evidence_age = _cached_passing_evidence_age(evidence_key)
         if evidence_age is not None:
             cached_tally = cached_passing_test_tally(evidence_key)
@@ -3650,7 +3661,7 @@ def evaluate_completion(
         _receipt_workspace_commit(execution_workspace, publish)
         if requirement == "MAIN"
         and deployment_root is None
-        and evidence_key is not None
+        and (evidence_key is not None or bind_main)
         and adoption is None
         else None
     )
@@ -3667,10 +3678,10 @@ def evaluate_completion(
             failure = (argv, code, output)
         if ok:
             tally = extract_test_tally(argv, output)
-            if tally is None:
-                passing_tallies = []
-                break
-            passing_tallies.append(tally)
+            # A successful command without a tally must not short-circuit
+            # later commands. Only a complete set is aggregated below.
+            if tally is not None:
+                passing_tallies.append(tally)
     if failure is not None:
         failed_argv, code, failed_output = failure
         # The tool and event both keep the tail. Never pair the first failing
@@ -3740,6 +3751,10 @@ def evaluate_completion(
         and _receipt_workspace_commit(execution_workspace, publish) == receipt_version
     ):
         result["tested_main_commit"], result["tested_native_task"] = receipt_version
+    if bind_main and (result.get("tested_main_commit") != publish.get("sha")
+                      or result.get("tested_native_task") != task_id):
+        raise DeliveryEvidenceError("publication_changed_during_tests", commands[0],
+                                    "Published checkout changed during verification.")
     return result
 
 def summarize_failure(err: DeliveryEvidenceError, limit: int = 1200) -> str:

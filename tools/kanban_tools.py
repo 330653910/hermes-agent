@@ -120,7 +120,12 @@ def _worker_run_id(task_id: str) -> Optional[int]:
 def _stamp_worker_session_metadata(
     task_id: str, metadata: Optional[dict]
 ) -> Optional[dict]:
-    """Add trusted worker session id metadata for this worker's own task."""
+    """Add trusted worker session id metadata for this worker's own task.
+
+    The provenance marker and run id are stamped from the dispatcher-injected
+    worker environment (not from caller arguments), so the native completion
+    path can bind actual run identity from the real profile Session Export.
+    """
     if os.environ.get("HERMES_KANBAN_TASK") != task_id:
         return metadata
     session_id = os.environ.get("HERMES_SESSION_ID")
@@ -128,7 +133,39 @@ def _stamp_worker_session_metadata(
         return metadata
     stamped = dict(metadata or {})
     stamped["worker_session_id"] = session_id
+    stamped["worker_identity_provenance"] = "HERMES_KANBAN_TOOL_ENV"
+    raw_run_id = os.environ.get("HERMES_KANBAN_RUN_ID")
+    if raw_run_id:
+        try:
+            stamped["worker_run_id"] = int(raw_run_id)
+        except ValueError:
+            pass
     return stamped
+
+
+def _bind_active_worker_identity(kb, conn, task_id: str) -> Optional[dict]:
+    """Best-effort: bind the active Run's observed identity from own env.
+
+    Provenance is the dispatcher-injected worker environment only
+    (``HERMES_KANBAN_TASK`` / ``HERMES_KANBAN_RUN_ID`` / ``HERMES_SESSION_ID``);
+    when any is absent or scoped to another task nothing is written. Never
+    raises into the agent loop.
+    """
+    run_id = _worker_run_id(task_id)
+    session_id = os.environ.get("HERMES_SESSION_ID")
+    if run_id is None or not session_id:
+        return None
+    binder = getattr(kb, "bind_active_run_identity", None)
+    if binder is None:
+        return None
+    try:
+        return binder(
+            conn, task_id, run_id=run_id, session_id=session_id,
+            provenance="HERMES_KANBAN_TOOL_ENV",
+        )
+    except Exception:
+        logger.debug("active run identity bind failed", exc_info=True)
+        return None
 
 
 def _enforce_worker_task_ownership(tid: str) -> Optional[str]:
@@ -251,6 +288,7 @@ def heartbeat_current_worker_from_env() -> bool:
                 kb.heartbeat_worker(conn, tid, note=None, expected_run_id=run_id)
             except Exception:
                 logger.debug("auto-heartbeat: heartbeat_worker failed", exc_info=True)
+            _bind_active_worker_identity(kb, conn, tid)
         finally:
             try:
                 conn.close()
@@ -338,15 +376,32 @@ def _task_summary_dict(kb, conn, task) -> dict[str, Any]:
 # Handlers
 # ---------------------------------------------------------------------------
 
+def _cap_show_text(value: Any, limit: int) -> str:
+    """Bound a non-contract history field with an explicit omission marker."""
+    text = "" if value is None else (value if isinstance(value, str) else json.dumps(value, ensure_ascii=False))
+    if len(text) <= limit:
+        return text
+    return text[:limit] + f"… [truncated, {len(text) - limit} chars omitted]"
+
+
 def _handle_show(args: dict, **kw) -> str:
-    """Read a task's full state: task row, parents, children, comments,
-    runs (attempt history), and the last N events."""
+    """Read a task's state with a single-source compact projection.
+
+    Default avoids double-injecting the same body/comments/attempts: the
+    structured fields below already carry the contract and current state,
+    so ``worker_context`` is a short pointer instead of a second full copy
+    (``kb.build_worker_context`` re-queries and repeats the same rows).
+    Pass ``include_worker_context: true`` (or set
+    ``AROVA_KANBAN_SHOW_FULL=1``) for the legacy full projection / rollback.
+    ``task.body`` (GOAL/PASS/allowed_paths/RETURN/BOUNDARY) is never capped.
+    """
     tid = _default_task_id(args.get("task_id"))
     if not tid:
         return tool_error(
             "task_id is required (or set HERMES_KANBAN_TASK in the env)"
         )
     board = args.get("board")
+    include_full = bool(args.get("include_worker_context")) or os.environ.get("AROVA_KANBAN_SHOW_FULL") == "1"
     try:
         kb, conn = _connect(board=board)
         try:
@@ -375,35 +430,66 @@ def _handle_show(args: dict, **kw) -> str:
                 }
 
             def _run_dict(r):
+                if include_full:
+                    return {
+                        "id": r.id, "profile": r.profile,
+                        "status": r.status, "outcome": r.outcome,
+                        "summary": r.summary, "error": r.error,
+                        "metadata": r.metadata,
+                        "started_at": r.started_at, "ended_at": r.ended_at,
+                    }
                 return {
                     "id": r.id, "profile": r.profile,
                     "status": r.status, "outcome": r.outcome,
-                    "summary": r.summary, "error": r.error,
-                    "metadata": r.metadata,
+                    "summary": _cap_show_text(r.summary, getattr(kb, "_CTX_MAX_FIELD_BYTES", 4096)),
+                    "error": _cap_show_text(r.error, getattr(kb, "_CTX_MAX_FIELD_BYTES", 4096)),
+                    "metadata": _cap_show_text(r.metadata, getattr(kb, "_CTX_MAX_FIELD_BYTES", 4096)),
                     "started_at": r.started_at, "ended_at": r.ended_at,
                 }
 
-            return json.dumps({
+            if include_full:
+                shown_comments = comments
+                shown_events = events[-50:]
+                shown_runs = runs
+                worker_context = kb.build_worker_context(conn, tid)
+            else:
+                max_comments = getattr(kb, "_CTX_MAX_COMMENTS", 30)
+                max_runs = getattr(kb, "_CTX_MAX_PRIOR_ATTEMPTS", 10)
+                max_events = 10
+                shown_comments = comments[-max_comments:] if max_comments else []
+                shown_events = events[-max_events:] if max_events else []
+                shown_runs = runs[-max_runs:] if max_runs else []
+                worker_context = (
+                    "COMPACT_KANBAN_SHOW_V1: the structured fields above are the single "
+                    f"source of truth; full formatted context is available via "
+                    f"`hermes kanban context {tid}` or "
+                    "kanban_show(include_worker_context=true)."
+                )
+            payload = {
                 "task": _task_dict(task),
                 "parents": parents,
                 "children": children,
                 "comments": [
-                    {"author": c.author, "body": c.body,
+                    {"author": c.author,
+                     "body": c.body if include_full else _cap_show_text(c.body, getattr(kb, "_CTX_MAX_COMMENT_BYTES", 2048)),
                      "created_at": c.created_at}
-                    for c in comments
+                    for c in shown_comments
                 ],
                 "events": [
-                    {"kind": e.kind, "payload": e.payload,
+                    {"kind": e.kind,
+                     "payload": e.payload if include_full else _cap_show_text(e.payload, 1024),
                      "created_at": e.created_at, "run_id": e.run_id}
-                    for e in events[-50:]   # cap; full log via CLI
+                    for e in shown_events
                 ],
-                "runs": [_run_dict(r) for r in runs],
-                # Also surface the worker's own context block so the
-                # agent can include it directly if it wants. This is
-                # the same string build_worker_context returns to the
-                # dispatcher at spawn time.
-                "worker_context": kb.build_worker_context(conn, tid),
-            })
+                "runs": [_run_dict(r) for r in shown_runs],
+                "worker_context": worker_context,
+            }
+            if not include_full:
+                payload["omittedComments"] = max(0, len(comments) - len(shown_comments))
+                payload["omittedEvents"] = max(0, len(events) - len(shown_events))
+                payload["omittedRuns"] = max(0, len(runs) - len(shown_runs))
+                payload["projection"] = "COMPACT_KANBAN_SHOW_V1"
+            return json.dumps(payload)
         finally:
             conn.close()
     except ValueError as e:
@@ -573,6 +659,28 @@ def _handle_complete(args: dict, **kw) -> str:
                     created_cards=created_cards,
                     expected_run_id=_worker_run_id(tid),
                 )
+            except getattr(
+                kb, "DeliveryEvidenceError", (),
+            ) as delivery_err:  # type: ignore[misc]
+                # The card's own contract was not met (a failing declared
+                # test, or a required publish that never left the workspace).
+                # Nothing was mutated: the task is still running under this
+                # worker. Say exactly what is missing so the model repairs it
+                # here instead of closing a false 'done'.
+                if getattr(delivery_err, "code", "") == "not_published":
+                    return tool_error(
+                        "kanban_complete blocked: " + (delivery_err.output or "")
+                    )
+                return tool_error(
+                    "kanban_complete blocked: the card's declared test did "
+                    f"not pass ({delivery_err.code}). Command: "
+                    f"{' '.join(delivery_err.command)}. "
+                    "Your task is still in-flight (no state change). Fix the "
+                    "real cause and run the test again; call kanban_complete "
+                    "only when it reports executed, passing tests.\n"
+                    "--- test output tail ---\n"
+                    f"{(delivery_err.output or '')[-2000:]}"
+                )
             except kb.HallucinatedCardsError as hall_err:
                 # Structured rejection — surface the phantom ids so the
                 # worker can retry with a corrected list or drop the
@@ -622,6 +730,38 @@ def _handle_block(args: dict, **kw) -> str:
     if not reason or not str(reason).strip():
         return tool_error("reason is required — explain what input you need")
     reason = redact_sensitive_text(str(reason), force=True)
+    # A "tools were revoked" claim must be backed by a real denial in THIS
+    # Run.  The background review fork's memory/skill-only whitelist is
+    # thread-local and never applies to the construction thread, but its
+    # prompt/transcript/notes can be mistaken for a durable restriction.
+    # Refuse an unverified claim instead of parking a card whose tools work.
+    low = reason.lower()
+    claims_tool_revocation = (
+        "review layer" in low
+        or "background review" in low
+        or "only memory/skill" in low
+        or (
+            "tool" in low
+            and any(
+                token in low
+                for token in ("revoked", "denied", "restricted", "not allowed", "tool access")
+            )
+        )
+    )
+    if claims_tool_revocation:
+        try:
+            from hermes_cli.tool_state import get_tool_denials
+            denials = get_tool_denials()
+        except Exception:
+            denials = []
+        if not denials:
+            return tool_error(
+                "kanban_block: BLOCK_REASON_UNVERIFIED — this Run has no recorded "
+                "tool-denial result. A successful tool call proves the tool is "
+                "available; do not infer revocation from a review-fork prompt, a "
+                "skill reference, or a code comment. Continue the task, or include "
+                "the exact tool error/denial."
+            )
     board = args.get("board")
     try:
         kb, conn = _connect(board=board)
@@ -630,6 +770,7 @@ def _handle_block(args: dict, **kw) -> str:
                 conn, tid,
                 reason=reason,
                 expected_run_id=_worker_run_id(tid),
+                metadata=_stamp_worker_session_metadata(tid, None),
             )
             if not ok:
                 return tool_error(
@@ -688,6 +829,7 @@ def _handle_heartbeat(args: dict, **kw) -> str:
                 return tool_error(
                     f"could not heartbeat {tid} (unknown id or not running)"
                 )
+            _bind_active_worker_identity(kb, conn, tid)
             return _ok(task_id=tid)
         finally:
             conn.close()
@@ -696,6 +838,55 @@ def _handle_heartbeat(args: dict, **kw) -> str:
     except Exception as e:
         logger.exception("kanban_heartbeat failed")
         return tool_error(f"kanban_heartbeat: {e}")
+
+
+def _handle_record_progress(args: dict, **kw) -> str:
+    """Record a structured in-flight material receipt for the current run.
+
+    Unlike ``kanban_heartbeat`` (liveness only) this persists substantive
+    facts into the native task body, where the existing outcome projection
+    reads them. It never changes the task's status, ownership or acceptance.
+    """
+    tid = _default_task_id(args.get("task_id"))
+    if not tid:
+        return tool_error(
+            "task_id is required (or set HERMES_KANBAN_TASK in the env)"
+        )
+    ownership_err = _enforce_worker_task_ownership(tid)
+    if ownership_err:
+        return ownership_err
+    materials = args.get("materials")
+    if not isinstance(materials, dict):
+        return tool_error(
+            f"materials must be an object/dict, got {type(materials).__name__}"
+        )
+    run_id = _worker_run_id(tid)
+    if run_id is None:
+        return tool_error(
+            "no active run for this worker; an in-flight receipt must be "
+            "scoped to the run that is actually executing the task"
+        )
+    board = args.get("board")
+    try:
+        kb, conn = _connect(board=board)
+        try:
+            ok = kb.record_material_progress(
+                conn, tid, run_id=run_id, materials=materials
+            )
+            if not ok:
+                return tool_error(
+                    f"receipt refused for {tid} run {run_id}: stale/wrong "
+                    "run, duplicate receipt, or invalid/missing values"
+                )
+            return _ok(task_id=tid, run_id=run_id)
+        finally:
+            conn.close()
+    except ValueError as e:
+        return tool_error(f"kanban_record_progress: {e}")
+    except Exception as e:
+        logger.exception("kanban_record_progress failed")
+        return tool_error(f"kanban_record_progress: {e}")
+
 
 
 def _handle_comment(args: dict, **kw) -> str:
@@ -1024,12 +1215,12 @@ def _board_schema_prop() -> dict[str, str]:
 KANBAN_SHOW_SCHEMA = {
     "name": "kanban_show",
     "description": (
-        "Read a task's full state — title, body, assignee, parent task "
-        "handoffs, your prior attempts on this task if any, comments, "
-        "and recent events. Use this to (re)orient yourself before "
-        "starting work, especially on retries. The response includes a "
-        "pre-formatted ``worker_context`` string suitable for inclusion "
-        "verbatim in your reasoning."
+        "Read a task's state — full contract body, assignee, parent/child "
+        "ids, bounded recent attempts, comments and events. Single-source "
+        "compact projection (no duplicated worker_context re-injection); "
+        "omitted counts and `hermes kanban context <task_id>` give the full "
+        "history on demand. Set include_worker_context=true for the legacy "
+        "full projection."
     ),
     "parameters": {
         "type": "object",
@@ -1039,6 +1230,10 @@ KANBAN_SHOW_SCHEMA = {
                 "description": _DESC_TASK_ID_DEFAULT,
             },
             "board": _board_schema_prop(),
+            "include_worker_context": {
+                "type": "boolean",
+                "description": "Opt into the legacy full projection including the pre-formatted worker_context string and all comments/runs; default false.",
+            },
         },
         "required": [],
     },
@@ -1239,6 +1434,41 @@ KANBAN_HEARTBEAT_SCHEMA = {
         "required": [],
     },
 }
+
+KANBAN_RECORD_PROGRESS_SCHEMA = {
+    "name": "kanban_record_progress",
+    "description": (
+        "Record a structured in-flight material receipt for your current run "
+        "(what is implemented, artifact refs, version, tests run, remaining "
+        "gap, next action, dependencies, blockers). The receipt is stored in "
+        "the native task body and survives worker interruption/handover; it "
+        "is NOT completion, acceptance or liveness. Use kanban_heartbeat for "
+        "liveness, and record only real substantive progress."
+    ),
+    "parameters": {
+        "type": "object",
+        "properties": {
+            "task_id": {
+                "type": "string",
+                "description": _DESC_TASK_ID_DEFAULT,
+            },
+            "materials": {
+                "type": "object",
+                "description": (
+                    "Receipt fields: implemented and artifact_refs are "
+                    "required; version, tests_run, remaining_gap, "
+                    "next_action, dependencies and blockers are optional. "
+                    "Values are bounded text (no '|', ';', newlines or "
+                    "credentials)."
+                ),
+                "additionalProperties": {"type": "string"},
+            },
+            "board": _board_schema_prop(),
+        },
+        "required": ["materials"],
+    },
+}
+
 
 KANBAN_COMMENT_SCHEMA = {
     "name": "kanban_comment",
@@ -1506,6 +1736,16 @@ registry.register(
     check_fn=_check_kanban_mode,
     emoji="💓",
 )
+
+registry.register(
+    name="kanban_record_progress",
+    toolset="kanban",
+    schema=KANBAN_RECORD_PROGRESS_SCHEMA,
+    handler=_handle_record_progress,
+    check_fn=_check_kanban_mode,
+    emoji="📝",
+)
+
 
 registry.register(
     name="kanban_comment",

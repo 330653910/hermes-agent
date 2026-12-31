@@ -56,7 +56,7 @@ def test_kanban_tools_visible_with_env_var(monkeypatch, tmp_path):
     kanban = {n for n in names if n and n.startswith("kanban_")}
     expected = {
         "kanban_show", "kanban_complete", "kanban_block", "kanban_heartbeat",
-        "kanban_comment", "kanban_create", "kanban_link",
+        "kanban_record_progress", "kanban_comment", "kanban_create", "kanban_link",
     }
     assert kanban == expected, f"expected {expected}, got {kanban}"
 
@@ -136,7 +136,7 @@ def test_kanban_tools_visible_with_toolset_config(monkeypatch, tmp_path):
     expected = {
         "kanban_list",
         "kanban_show", "kanban_complete", "kanban_block", "kanban_heartbeat",
-        "kanban_comment", "kanban_create", "kanban_link",
+        "kanban_record_progress", "kanban_comment", "kanban_create", "kanban_link",
         "kanban_unblock",
     }
     assert kanban == expected, f"expected {expected}, got {kanban}"
@@ -2105,3 +2105,62 @@ def test_maybe_auto_subscribe_swallows_add_notify_sub_failure(monkeypatch, worke
     d = json.loads(out)
     assert d["ok"] is True, d
     assert d["subscribed"] is False, d
+
+
+def test_show_compact_projection_avoids_duplicate_worker_context(worker_env, monkeypatch):
+    """Default kanban_show keeps the full contract once and no duplicate blob."""
+    import json
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    contract_body = "GOAL: " + ("x" * 9000) + "\nPASS: keep exact contract body"
+    conn = kb.connect()
+    try:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET body = ? WHERE id = ?", (contract_body, worker_env))
+    finally:
+        conn.close()
+    d = json.loads(kt._handle_show({"task_id": worker_env}))
+    assert d["projection"] == "COMPACT_KANBAN_SHOW_V1"
+    assert d["task"]["body"] == contract_body
+    assert d["worker_context"].startswith("COMPACT_KANBAN_SHOW_V1:")
+    assert d["omittedComments"] == 0
+    assert d["omittedEvents"] == 0
+    assert d["omittedRuns"] == 0
+    # The duplicate full-context blob must not be embedded in the default result.
+    assert "## Prior attempts on this task" not in json.dumps(d)
+
+
+def test_show_full_projection_and_env_rollback(worker_env, monkeypatch):
+    """Legacy full projection stays available by arg and by env fallback."""
+    import json
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    conn = kb.connect()
+    try:
+        with kb.write_txn(conn):
+            conn.execute("UPDATE tasks SET body = ? WHERE id = ?", ("GOAL: rollback contract", worker_env))
+    finally:
+        conn.close()
+    arg_full = json.loads(kt._handle_show({"task_id": worker_env, "include_worker_context": True}))
+    assert "## Body" in arg_full["worker_context"]
+    assert arg_full.get("projection") is None
+    monkeypatch.setenv("AROVA_KANBAN_SHOW_FULL", "1")
+    env_full = json.loads(kt._handle_show({"task_id": worker_env}))
+    assert "## Body" in env_full["worker_context"]
+
+
+def test_show_compact_caps_history_with_omission_markers(worker_env):
+    """Non-contract history is bounded and reports explicit omission counts."""
+    import json
+    from tools import kanban_tools as kt
+    from hermes_cli import kanban_db as kb
+    conn = kb.connect()
+    try:
+        for i in range(35):
+            kb.add_comment(conn, worker_env, "worker", "c" * 3000 + str(i))
+    finally:
+        conn.close()
+    d = json.loads(kt._handle_show({"task_id": worker_env}))
+    assert len(d["comments"]) == 30
+    assert d["omittedComments"] == 5
+    assert "[truncated," in d["comments"][-1]["body"]

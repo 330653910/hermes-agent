@@ -131,6 +131,9 @@ _SKILL_REVIEW_PROMPT = (
     "work', 'X tool is broken', 'cannot use Y from execute_code'). These "
     "harden into refusals the agent cites against itself for months "
     "after the actual problem was fixed.\n"
+    "  • Background-review tool denials. This review fork is limited to "
+    "memory/skill tools; a denial here says nothing about the user's "
+    "construction session and must never be saved as a session rule.\n"
     "  • Session-specific transient errors that resolved before the "
     "conversation ended. If retrying worked, the lesson is the retry "
     "pattern, not the original failure.\n"
@@ -217,6 +220,9 @@ _COMBINED_REVIEW_PROMPT = (
     "work', 'X tool is broken', 'cannot use Y from execute_code'). These "
     "harden into refusals the agent cites against itself for months "
     "after the actual problem was fixed.\n"
+    "  • Background-review tool denials. This review fork is limited to "
+    "memory/skill tools; a denial here says nothing about the user's "
+    "construction session and must never be saved as a session rule.\n"
     "  • Session-specific transient errors that resolved before the "
     "conversation ended. If retrying worked, the lesson is the retry "
     "pattern, not the original failure.\n"
@@ -582,6 +588,13 @@ def _run_review_in_thread(
             # conversation (the review fires every ~10 turns). Leave session
             # finalization to the real owner (CLI close / gateway reset / cron).
             review_agent._end_session_on_close = False
+            # Context isolation: the fork shares the parent's session_id for
+            # prefix-cache parity, but its transcript (including expected
+            # "Background review denied ..." tool results) must never be
+            # appended to the parent session store.  Otherwise a resumed
+            # construction session can inherit review-only denials and treat
+            # them as its own tool restrictions.
+            review_agent._skip_session_persist = True
             # Never let the review fork compress. It shares the parent's
             # session_id, so if it won a compression race it would rotate the
             # parent into a NEW child that the gateway never adopts (the fork

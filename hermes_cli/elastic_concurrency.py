@@ -1,0 +1,402 @@
+"""Elastic task-driven concurrency controller for L1 free resource buckets.
+
+Owner command 2026-12-31: the shared-account concurrency ceiling is a
+TIME-VARYING observed limit, not a fixed seat count. A bucket may sustain 3
+at one hour and 10 at another (e.g. quiet periods); the dispatcher must
+follow the observed limit instead of hard-coding 2 or 4 seats.
+
+Closed loop, stored in the existing Owner resource ledger under
+``elasticConcurrency`` (no second ledger, no scheduler):
+
+* **start conservative** - a bucket starts at its Owner-configured
+  ``concurrency`` (the minimum across the shared ``quotaPoolId`` group);
+* **probe upward on clean evidence** - after ``limit`` real successful task
+  completions on the bucket's profiles since the last change, and only while
+  the bucket is saturated with work waiting, the gateway tick may try
+  ``limit + 1`` (one step at a time; each promotion resets the clean count);
+* **shrink on an observed quota wall** - a real 429/quota wall halves the
+  level (floor 1) and resets the clean evidence; walls of the same incident
+  within ``WALL_DEBOUNCE_SECONDS`` shrink only once;
+* **recover after cooldown** - the reduced level is retained; once the
+  existing cooldown machinery expires and clean completions accrue again, the
+  loop probes back up by itself (a later quiet period can climb to 10 again);
+* **Owner reset** - editing the pool ``concurrency`` in the ledger changes
+  the configured base and resets that bucket's controller state to the base;
+* **scope** - only L1_FREE quota groups are governed; L2 credits-only
+  fallback stays static so no unauthorized paid spend is probed.
+
+This module never kills or pauses running work: limits only gate the next
+spawn decision (through the existing dispatch-limit path).
+
+The state block lives in ``resource-state.json`` next to the other runtime
+facts (``profileQuotaCooldowns`` etc.); Owner policy fields are untouched and
+every writer uses the same advisory lock + atomic replace.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import time
+from pathlib import Path
+from typing import Any, Optional
+
+ROOT_KEY = "elasticConcurrency"
+SCHEMA = "AROVA-ELASTIC-CONCURRENCY-V1"
+# Pure safety ceiling against pathological unbounded growth; the real limit is
+# learned from observed walls and is expected to be far below this number.
+MAX_LIMIT = 32
+# Walls of one shared-account incident (all concurrent workers hitting 429 at
+# once) must shrink the level only once, not once per worker.
+WALL_DEBOUNCE_SECONDS = 300.0
+
+
+def _iso(now: float) -> str:
+    return time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now))
+
+
+def _default_ledger_path() -> Path:
+    from hermes_cli import kanban_db as _kb
+
+    return _kb._ledger_path()
+
+
+def _read_ledger(path: Path) -> Optional[dict]:
+    try:
+        data = json.loads(Path(path).read_text(encoding="utf-8"))
+    except (OSError, ValueError, TypeError):
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _write_ledger(path: Path, ledger: dict) -> bool:
+    try:
+        tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
+        tmp.write_text(
+            json.dumps(ledger, ensure_ascii=False, indent=2) + "\n",
+            encoding="utf-8",
+        )
+        os.replace(tmp, path)
+        return True
+    except OSError:
+        return False
+
+
+def _locked_update(path: Path, mutate) -> Optional[Any]:
+    """Run ``mutate(ledger) -> (changed, result)`` under the shared lock.
+
+    Uses the exact lock file + atomic replace convention of the other ledger
+    writers so concurrent runtime updates never lose one another. Returns the
+    mutate result, or None when the ledger is missing/unreadable or unchanged.
+    """
+    path = Path(path)
+    lock_path = path.with_suffix(path.suffix + ".lock")
+    try:
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lockf:
+            try:
+                import fcntl
+
+                fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+            ledger = _read_ledger(path)
+            if ledger is None:
+                return None
+            changed, result = mutate(ledger)
+            if not changed:
+                return result
+            if not _write_ledger(path, ledger):
+                return None
+            return result
+    except OSError:
+        return None
+
+
+def _pools(ledger: Any) -> list:
+    pools = ledger.get("pools") if isinstance(ledger, dict) else None
+    return pools if isinstance(pools, list) else []
+
+
+def group_key_for_profile(ledger: Any, profile: str) -> Optional[str]:
+    """Shared-account quota identity of the L1 free group owning ``profile``."""
+    name = (profile or "").strip()
+    if not name:
+        return None
+    try:
+        from hermes_cli import kanban_db as _kb
+
+        for index, pool in enumerate(_pools(ledger)):
+            if not isinstance(pool, dict):
+                continue
+            if name not in _kb._b05_pool_profiles(pool):
+                continue
+            if _kb._b05_pool_tier_rank(pool) != 0:
+                return None  # L2+ fallback stays static, never auto-probed
+            return _kb._b05_pool_identity(pool, index)
+    except Exception:
+        return None
+    return None
+
+
+def configured_base(ledger: Any, group_key: str) -> Optional[int]:
+    """Owner-configured concurrency for a group (min across shared records)."""
+    if not isinstance(group_key, str) or not group_key:
+        return None
+    try:
+        from hermes_cli import kanban_db as _kb
+
+        caps: list[int] = []
+        for index, pool in enumerate(_pools(ledger)):
+            if not isinstance(pool, dict):
+                continue
+            if _kb._b05_pool_identity(pool, index) != group_key:
+                continue
+            raw = pool.get("concurrency")
+            if isinstance(raw, bool):
+                continue
+            try:
+                caps.append(int(raw))
+            except (TypeError, ValueError, OverflowError):
+                continue
+        return min(caps) if caps else None
+    except Exception:
+        return None
+
+
+def _fresh_entry(entry: Any, base: int) -> dict:
+    """Normalize a stored entry; an Owner base change resets the level."""
+    if (
+        isinstance(entry, dict)
+        and entry.get("base_concurrency") == base
+    ):
+        try:
+            limit = int(entry.get("limit"))
+        except (TypeError, ValueError, OverflowError):
+            limit = base
+        if 1 <= limit <= MAX_LIMIT:
+            out = dict(entry)
+            out["base_concurrency"] = base
+            out["limit"] = limit
+            out["clean_required"] = limit
+            try:
+                out["clean_completions"] = max(0, int(out.get("clean_completions") or 0))
+            except (TypeError, ValueError, OverflowError):
+                out["clean_completions"] = 0
+            return out
+    return {
+        "schema": SCHEMA,
+        "base_concurrency": base,
+        "limit": base,
+        "clean_required": base,
+        "clean_completions": 0,
+        "last_clean_at": None,
+        "last_wall_at": None,
+        "last_wall_profile": None,
+        "last_promoted_at": None,
+        "wall_events": 0,
+    }
+
+
+def _state_map(ledger: dict) -> dict:
+    state = ledger.get(ROOT_KEY)
+    if not isinstance(state, dict):
+        state = {}
+        ledger[ROOT_KEY] = state
+    return state
+
+
+def group_limit(ledger: Any, group_key: str, base: int) -> int:
+    """Effective concurrency for a group: controller level or configured base.
+
+    Pure read used by the capacity/dispatch readers. A missing, malformed or
+    stale-base entry falls back to the Owner-configured base (fail-safe).
+    """
+    try:
+        base_int = int(base)
+    except (TypeError, ValueError, OverflowError):
+        base_int = 0
+    if base_int <= 0 or not isinstance(group_key, str) or not group_key:
+        return max(0, base_int)
+    if not isinstance(ledger, dict):
+        return base_int
+    state = ledger.get(ROOT_KEY)
+    if not isinstance(state, dict):
+        return base_int
+    entry = state.get(group_key)
+    if not isinstance(entry, dict):
+        return base_int
+    if entry.get("base_concurrency") != base_int:
+        return base_int
+    try:
+        limit = int(entry.get("limit"))
+    except (TypeError, ValueError, OverflowError):
+        return base_int
+    if limit < 1:
+        return base_int
+    return min(limit, MAX_LIMIT)
+
+
+def snapshot(ledger: Any, *, now: Optional[float] = None) -> dict:
+    """Read-only summary of controller levels for capacity.json / reports."""
+    out: dict[str, dict] = {}
+    try:
+        from hermes_cli import kanban_db as _kb
+
+        state = ledger.get(ROOT_KEY) if isinstance(ledger, dict) else None
+        state = state if isinstance(state, dict) else {}
+        seen: set[str] = set()
+        for index, pool in enumerate(_pools(ledger)):
+            if not isinstance(pool, dict):
+                continue
+            if _kb._b05_pool_tier_rank(pool) != 0:
+                continue
+            key = _kb._b05_pool_identity(pool, index)
+            if not key or key in seen:
+                continue
+            seen.add(key)
+            base = configured_base(ledger, key)
+            if base is None or base <= 0:
+                continue
+            entry = state.get(key)
+            limit = group_limit(ledger, key, base)
+            row: dict[str, Any] = {
+                "configured_base": base,
+                "limit": limit,
+                "direction": "raised" if limit > base else ("lowered" if limit < base else "base"),
+            }
+            if isinstance(entry, dict) and entry.get("base_concurrency") == base:
+                row.update({
+                    "clean_completions": int(entry.get("clean_completions") or 0),
+                    "clean_required": limit,
+                    "last_clean_at": entry.get("last_clean_at"),
+                    "last_wall_at": entry.get("last_wall_at"),
+                    "last_promoted_at": entry.get("last_promoted_at"),
+                    "wall_events": int(entry.get("wall_events") or 0),
+                })
+            out[key] = row
+    except Exception:
+        return {}
+    return out
+
+
+def note_clean_completion(
+    profile: str, *, now: Optional[float] = None, path: Optional[os.PathLike | str] = None
+) -> Optional[dict]:
+    """Record one real successful run for the profile's L1 free bucket."""
+    current = time.time() if now is None else float(now)
+    target = Path(path) if path is not None else _default_ledger_path()
+
+    def _mutate(ledger: dict):
+        key = group_key_for_profile(ledger, profile)
+        if not key:
+            return False, None
+        base = configured_base(ledger, key)
+        if base is None or base <= 0:
+            return False, None
+        state = _state_map(ledger)
+        entry = _fresh_entry(state.get(key), base)
+        limit = entry["limit"]
+        entry["clean_completions"] = min(limit, int(entry["clean_completions"]) + 1)
+        entry["last_clean_at"] = current
+        entry["updated_at"] = _iso(current)
+        state[key] = entry
+        return True, {"group": key, "limit": limit,
+                      "clean_completions": entry["clean_completions"]}
+
+    return _locked_update(target, _mutate)
+
+
+def note_quota_wall(
+    profile: str,
+    *,
+    detail: str = "",
+    now: Optional[float] = None,
+    path: Optional[os.PathLike | str] = None,
+) -> Optional[dict]:
+    """Shrink the profile's L1 free bucket after an observed quota wall.
+
+    Halves the current level (floor 1) and resets clean evidence. Walls from
+    the same incident within ``WALL_DEBOUNCE_SECONDS`` shrink only once.
+    """
+    current = time.time() if now is None else float(now)
+    target = Path(path) if path is not None else _default_ledger_path()
+
+    def _mutate(ledger: dict):
+        key = group_key_for_profile(ledger, profile)
+        if not key:
+            return False, None
+        base = configured_base(ledger, key)
+        if base is None or base <= 0:
+            return False, None
+        state = _state_map(ledger)
+        entry = _fresh_entry(state.get(key), base)
+        old_limit = entry["limit"]
+        prior_wall = entry.get("last_wall_at")
+        same_incident = False
+        if isinstance(prior_wall, (int, float)) and not isinstance(prior_wall, bool):
+            age = current - float(prior_wall)
+            same_incident = 0.0 <= age < WALL_DEBOUNCE_SECONDS
+        new_limit = old_limit if same_incident else max(1, old_limit // 2)  # type: ignore[operator]
+        entry["limit"] = new_limit
+        entry["clean_required"] = new_limit
+        entry["clean_completions"] = 0
+        entry["last_wall_at"] = current
+        entry["last_wall_profile"] = str(profile)[:120]
+        if not same_incident:
+            try:
+                entry["wall_events"] = int(entry.get("wall_events") or 0) + 1
+            except (TypeError, ValueError, OverflowError):
+                entry["wall_events"] = 1
+        entry["updated_at"] = _iso(current)
+        state[key] = entry
+        return True, {
+            "group": key,
+            "from": old_limit,
+            "to": new_limit,
+            "debounced": same_incident,
+        }
+
+    return _locked_update(target, _mutate)
+
+
+def try_probe(
+    group_key: str, *, now: Optional[float] = None, path: Optional[os.PathLike | str] = None
+) -> Optional[int]:
+    """Try one +1 probe for a saturated bucket with enough clean evidence.
+
+    Returns the new limit when promoted, otherwise None. Callers gate this on
+    demand (bucket saturated + work waiting); this function only checks the
+    evidence: at least ``limit`` clean completions since the last change and no
+    wall inside the debounce window.
+    """
+    current = time.time() if now is None else float(now)
+    target = Path(path) if path is not None else _default_ledger_path()
+
+    def _mutate(ledger: dict):
+        key = group_key
+        base = configured_base(ledger, key)
+        if base is None or base <= 0:
+            return False, None
+        state = _state_map(ledger)
+        entry = _fresh_entry(state.get(key), base)
+        limit = entry["limit"]
+        if limit >= MAX_LIMIT:
+            return False, None
+        if entry["clean_completions"] < limit:
+            return False, None
+        prior_wall = entry.get("last_wall_at")
+        if isinstance(prior_wall, (int, float)) and not isinstance(prior_wall, bool):
+            if 0.0 <= current - float(prior_wall) < WALL_DEBOUNCE_SECONDS:
+                return False, None
+        new_limit = limit + 1
+        entry["limit"] = new_limit
+        entry["clean_required"] = new_limit
+        entry["clean_completions"] = 0
+        entry["last_promoted_at"] = current
+        entry["updated_at"] = _iso(current)
+        state[key] = entry
+        return True, new_limit
+
+    result = _locked_update(target, _mutate)
+    return result if isinstance(result, int) else None

@@ -12940,9 +12940,13 @@ def main():
         cmd_chat(args)
         return
 
-    # Execute the command
+    # Execute the command. Propagate a non-zero exit code instead of
+    # discarding it: CLI failures (e.g. a refused contract amendment) must not
+    # look like success to the caller.
     if hasattr(args, "func"):
-        args.func(args)
+        exit_code = args.func(args)
+        if exit_code:
+            raise SystemExit(exit_code)
     else:
         parser.print_help()
 

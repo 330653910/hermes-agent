@@ -3632,6 +3632,39 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
         # ``fallback_model`` entries so old configs still participate.
         self._fallback_model = get_fallback_chain(CLI_CONFIG)
 
+        # Managed kanban worker: consume the ONE resource ledger's selected
+        # Provider / Endpoint / Model route instead of a stale profile default
+        # or hardcoded fallback list. Adding/removing ledger SKUs needs no
+        # code edit; an invalid route fails closed before any model call.
+        self._kanban_resource_route = None
+        _raw_resource_route = os.environ.get("HERMES_KANBAN_RESOURCE_ROUTE")
+        if _raw_resource_route:
+            import json as _json
+            try:
+                _parsed_route = _json.loads(_raw_resource_route)
+            except Exception as exc:
+                raise RuntimeError("B05_RESOURCE_ROUTE_INVALID_JSON") from exc
+            if not isinstance(_parsed_route, dict) or not _parsed_route.get("eligible"):
+                raise RuntimeError("B05_RESOURCE_ROUTE_INELIGIBLE")
+            _route_provider = str(
+                _parsed_route.get("profileProvider")
+                or _parsed_route.get("provider") or ""
+            ).strip()
+            _route_model = str(_parsed_route.get("model") or "").strip()
+            _route_base_url = str(_parsed_route.get("baseUrl") or "").strip()
+            if not _route_provider or not _route_model:
+                raise RuntimeError("B05_RESOURCE_ROUTE_INCOMPLETE")
+            self._kanban_resource_route = _parsed_route
+            self.model = _route_model
+            self._model_is_default = False
+            self.requested_provider = _route_provider
+            self.provider = _route_provider
+            if _route_base_url:
+                self.base_url = _route_base_url
+                self._explicit_base_url = _route_base_url
+            # Stale profile fallbacks must never bypass the ledger route.
+            self._fallback_model = []
+
         # Signature of the currently-initialised agent's runtime.  Used to
         # rebuild the agent when provider / model / base_url changes across
         # turns (e.g. after /model or credential rotation).
@@ -3811,6 +3844,13 @@ class HermesCLI(CLIAgentSetupMixin, CLICommandsMixin):
     def _claim_active_session(self, surface: str = "cli", *, stderr: bool = False) -> bool:
         """Claim a global active-session slot for this CLI process."""
         if self._active_session_lease is not None:
+            return True
+        # Dispatcher-spawned kanban workers are already concurrency-limited
+        # atomically by kanban's own per-profile claims. Applying the
+        # interactive-session cap here too double-counts and makes a worker
+        # exit(1) with "active session limit", which kanban records as a
+        # crash. Kanban workers bypass this cap; interactive sessions keep it.
+        if os.environ.get("HERMES_KANBAN_TASK", "").strip():
             return True
         try:
             from hermes_cli.active_sessions import try_acquire_active_session
@@ -14683,6 +14723,139 @@ def _run_kanban_goal_loop_q(cli: "HermesCLI", first_response: str) -> None:
     )
 
 
+KANBAN_NUDGE_ENV = "HERMES_KANBAN_NUDGE_SENT"
+KANBAN_NUDGE_COUNT_ENV = "HERMES_KANBAN_NUDGE_COUNT"
+KANBAN_MAX_CONTINUATIONS = 3
+
+# A provider wall is not a card defect. These messages come back as a normal
+# assistant turn (exit 0) on the human-facing `chat -q` path, so the dead-end
+# handler must requeue them without spending the card's failure budget.
+_KANBAN_PROVIDER_WALL_MARKERS = (
+    "free usage limit reached",
+    "usage limit reached",
+    "quota exhausted",
+    "insufficient quota",
+    "entitlement is exhausted",
+    "billing, credits, or account entitlement is exhausted",
+    # CodeBuddy / Tencent free-quota wall (Hy4.1 Flash, 2026-12-25):
+    # "429 您的使用量已超出频率限制，将在 <reset> UTC+8 重置".
+    "使用量已超出频率限制",
+    "frequency limit",
+    # Managed resource qualification walls (auth / model catalog / cooling).
+    # These are infrastructure/resource facts, not card defects: requeue
+    # without burning the failure budget and record the ledger cooldown.
+    "provider authentication required",
+    "authentication required",
+    "authentication failed",
+    "managed resource route ineligible",
+    "all_skus_cooling",
+    "no available approved model",
+    "not available in your country",
+    "model not found",
+    "no eligible",
+    # Qiniu free campaign global burst limit / OpenAI-compatible HTTP 429
+    # ("Too many requests for this free model (code: free_campaign_global_limit)").
+    # Without these, dead-end continuations re-woke the same 429'd model 3x
+    # per run and recorded an ordinary blocked event instead of cooling the
+    # profile in the existing resource ledger (t_95d95d9b Run2572/2574).
+    "too many requests",
+    "free_campaign_global_limit",
+    "rate_limit_exceeded",
+    "rate limit",
+    "请求过于频繁",
+    "达到频率上限",
+)
+
+
+def _kanban_provider_wall(last_message) -> bool:
+    text = str(last_message or "").lower()
+    if any(marker in text for marker in _KANBAN_PROVIDER_WALL_MARKERS):
+        return True
+    # Match HTTP 429 as a standalone status code, never inside a hex request_id.
+    return re.search(r"(?<![0-9a-f])429(?![0-9a-f])", text) is not None
+
+
+def _kanban_task_still_running(task_id: str) -> bool:
+    try:
+        from hermes_cli import kanban_db as _kb
+
+        conn = _kb.connect()
+        try:
+            task = _kb.get_task(conn, task_id)
+            return task is not None and getattr(task, "status", None) == "running"
+        finally:
+            conn.close()
+    except Exception:
+        return False
+
+
+def _kanban_continue_dead_end(cli, last_message):
+    """Continue a headless worker until it calls a terminal lifecycle tool.
+
+    Real production evidence: a worker can stop several times in one run
+    ("Let me add cleanup boundary coverage…", "(empty)") and a single nudge
+    only moved the same failure one turn later, so the card still blocked with
+    a protocol error. Bounded continuations are cheap (same session, same
+    workspace, no new spawn) and turn a narration stop into actual completion
+    without spending the card's retry budget. The honest block below remains
+    the fallback when the budget is exhausted.
+    """
+    task_id = os.environ.get("HERMES_KANBAN_TASK")
+    if not task_id or not _kanban_task_still_running(task_id):
+        return last_message
+    # A provider quota/billing wall cannot be fixed by another prompt; let the
+    # dead-end handler requeue it without consuming the failure budget.
+    if _kanban_provider_wall(last_message):
+        return last_message
+    try:
+        from agent.conversation_loop import INTERRUPT_WAITING_FOR_MODEL_PREFIX
+
+        if str(last_message or "").startswith(INTERRUPT_WAITING_FOR_MODEL_PREFIX):
+            return last_message
+    except Exception:
+        pass
+    try:
+        sent = int(os.environ.get(KANBAN_NUDGE_COUNT_ENV, "0") or 0)
+    except ValueError:
+        sent = 0
+    if sent >= KANBAN_MAX_CONTINUATIONS:
+        return last_message
+    while sent < KANBAN_MAX_CONTINUATIONS and _kanban_task_still_running(task_id):
+        sent += 1
+        os.environ[KANBAN_NUDGE_COUNT_ENV] = str(sent)
+        os.environ[KANBAN_NUDGE_ENV] = "1"
+        final = sent >= KANBAN_MAX_CONTINUATIONS
+        prompt = (
+            f"Your previous turn ended without kanban_complete or kanban_block, "
+            f"so kanban task {task_id} is still running "
+            f"(continuation {sent}/{KANBAN_MAX_CONTINUATIONS}). Do not restate "
+            "a plan and do not ask for permission. Continue the work now: make "
+            "the edits, run the test the card's PASS line declares, and then "
+            "call kanban_complete with a summary and the result. If the work "
+            "genuinely cannot proceed, call kanban_block with the concrete "
+            "blocker. Never end the turn with prose only."
+        )
+        if final:
+            prompt += (
+                " This is your final continuation for this run: call "
+                "kanban_complete or kanban_block before you stop."
+            )
+        print(
+            f"[kanban] {task_id}: worker stopped without a terminal lifecycle "
+            f"call — continuation {sent}/{KANBAN_MAX_CONTINUATIONS}",
+            file=sys.stderr,
+        )
+        try:
+            response = cli.chat(prompt)
+        except Exception:
+            break
+        if response:
+            last_message = response
+        if _kanban_provider_wall(response):
+            break
+    return last_message
+
+
 def _kanban_block_on_dead_end(last_message=None) -> None:
     """Block a dispatched kanban card that its worker left running.
 
@@ -14708,12 +14881,141 @@ def _kanban_block_on_dead_end(last_message=None) -> None:
             reason = "worker ended its turn without kanban_complete/kanban_block"
             if detail:
                 reason = f"{reason}; last message: {detail}"
-            run_id = os.environ.get("HERMES_KANBAN_RUN_ID")
+            run_id_raw = os.environ.get("HERMES_KANBAN_RUN_ID")
+            expected_run_id = int(run_id_raw) if run_id_raw and run_id_raw.isdigit() else None
+
+            # An interrupted API call is NOT a worker that finished talking.
+            # The model never got a response to react to, so it never had a
+            # chance to call kanban_complete/kanban_block. Blocking the card
+            # (the default below) turns an infrastructure hiccup into a
+            # sticky terminal state that needs an operator to unblock it by
+            # hand — and repeats on every interrupted respawn.
+            #
+            # For that one case, requeue cleanly: close this run as
+            # `reclaimed` with the interrupt evidence, return the card to
+            # ready, and leave consecutive_failures untouched. Every other
+            # dead end keeps the honest-block behaviour below.
+            from agent.conversation_loop import (  # local import: keep cli startup light
+                INTERRUPT_WAITING_FOR_MODEL_PREFIX,
+            )
+            # Safety valve: an interrupt storm must not become an infinite
+            # respawn loop. Count this task's prior interrupt-requeues; after
+            # the cap, fall through to the honest-block path below so a human
+            # sees a terminal state instead of a hot loop.
+            _interrupted = str(last_message or "").startswith(
+                INTERRUPT_WAITING_FOR_MODEL_PREFIX
+            )
+            _prior_interrupts = 0
+            if _interrupted:
+                try:
+                    _prior_interrupts = conn.execute(
+                        "SELECT COUNT(*) FROM task_runs WHERE task_id=? "
+                        "AND outcome='reclaimed' "
+                        "AND error LIKE 'worker interrupted during API call%'",
+                        (task_id,),
+                    ).fetchone()[0]
+                except Exception:
+                    _prior_interrupts = 0
+            if _interrupted and _prior_interrupts < 3:
+                with _kb.write_txn(conn):
+                    cur = conn.execute(
+                        # Leave current_run_id for _end_run below: it closes the
+                        # active run and clears that pointer itself.
+                        "UPDATE tasks SET status='ready', claim_lock=NULL, "
+                        "claim_expires=NULL, worker_pid=NULL "
+                        "WHERE id=? AND status='running' AND claim_lock IS ?",
+                        (task_id, task.claim_lock),
+                    )
+                    if cur.rowcount == 1:
+                        _kb._end_run(
+                            conn, task_id,
+                            outcome="reclaimed", status="reclaimed",
+                            error=f"worker interrupted during API call; requeued without failure: {detail}"[:500],
+                            metadata={"expected_run_id": expected_run_id, "interrupt": True},
+                        )
+                        _kb._append_event(
+                            conn, task_id, "worker_interrupted",
+                            {"reason": detail, "run_id": expected_run_id},
+                            run_id=expected_run_id,
+                        )
+                print(
+                    f"[kanban] {task_id} interrupted during API call — "
+                    "requeued to ready without consuming failure budget",
+                    file=sys.stderr,
+                )
+                return
+            if _interrupted:
+                reason = (
+                    "worker interrupted during API call "
+                    f"{_prior_interrupts} times; interrupt cap reached"
+                )
+                if detail:
+                    reason = f"{reason}; last message: {detail}"
+
+            # A provider quota / billing wall is an infrastructure fact, not a
+            # card defect. Requeue to `ready` with a `rate_limited` run so the
+            # existing respawn guard spaces retries and no failure is counted.
+            # This is the missing bridge for `chat -q` sessions: the quiet path
+            # already exits with EX_TEMPFAIL, but the human path returned 0.
+            if _kanban_provider_wall(last_message):
+                with _kb.write_txn(conn):
+                    cur = conn.execute(
+                        "UPDATE tasks SET status='ready', claim_lock=NULL, "
+                        "claim_expires=NULL, worker_pid=NULL, "
+                        "last_failure_error=? "
+                        "WHERE id=? AND status='running' AND claim_lock IS ?",
+                        (
+                            "provider quota/entitlement wall; requeued without "
+                            "counting a failure",
+                            task_id,
+                            task.claim_lock,
+                        ),
+                    )
+                    if cur.rowcount == 1:
+                        _kb._end_run(
+                            conn, task_id,
+                            outcome="rate_limited", status="rate_limited",
+                            error=(
+                                "worker hit a provider quota/entitlement wall; "
+                                f"requeued without failure: {detail}"
+                            )[:500],
+                            metadata={"expected_run_id": expected_run_id,
+                                      "rate_limited": True},
+                        )
+                        _kb._append_event(
+                            conn, task_id, "rate_limited",
+                            {"reason": detail, "run_id": expected_run_id,
+                             "source": "worker_dead_end_classifier"},
+                            run_id=expected_run_id,
+                        )
+                # Stop new spawns on this profile for a bounded window. The
+                # 5-minute task guard alone still let the same wall be hit
+                # again and again by other cards assigned to the profile.
+                # The native ACP adapter already recorded this model or
+                # the aggregate expiry. Never extend it to the whole seat.
+                if "[local-model-cooldown]" in detail:
+                    from agent.arova_opencode_free import has_local_cooldown
+                    if has_local_cooldown(expected_run_id):
+                        return
+                try:
+                    _kb.record_provider_quota_wall(
+                        getattr(task, "assignee", "") or os.environ.get("HERMES_PROFILE", ""),
+                        detail,
+                    )
+                except Exception:
+                    pass
+                print(
+                    f"[kanban] {task_id} hit a provider quota wall — "
+                    "requeued without consuming failure budget",
+                    file=sys.stderr,
+                )
+                return
+
             _kb.block_task(
                 conn,
                 task_id,
                 reason=reason,
-                expected_run_id=int(run_id) if run_id and run_id.isdigit() else None,
+                expected_run_id=expected_run_id,
             )
             print(
                 f"[kanban] {task_id} left running by the worker — recorded as blocked",
@@ -15214,6 +15516,7 @@ def main(
                 # banner, doesn't depend on the welcome banner being shown.
                 cli._show_security_advisories()
                 _final_message = cli.chat(query, images=single_query_images or None)
+                _final_message = _kanban_continue_dead_end(cli, _final_message)
                 # A dispatcher-spawned worker is headless: if it ends the turn
                 # by *talking* (asking a clarifying question, reporting a
                 # half-finished result) instead of calling

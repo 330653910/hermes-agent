@@ -622,6 +622,18 @@ def init_agent(
     agent._anthropic_client = None
     agent._is_anthropic_oauth = False
 
+    # AROVA unified resource eligibility (#349/#851): every direct
+    # CLI/ACP/Session model path consumes the same authoritative ledger
+    # decision as the dispatcher and the B0.5 Profile Worker BEFORE any
+    # credential resolution or provider network call. Unmanaged personal
+    # profiles are unaffected; a managed profile with missing or invalid
+    # qualification facts fails closed here instead of reaching the network.
+    from hermes_cli.resource_eligibility import enforce_for_active_profile
+
+    agent._resource_eligibility = enforce_for_active_profile(
+        allow_paid=os.environ.get("AROVA_B05_ALLOW_PAID_RESOURCE") == "1"
+    )
+
     # Resolve per-provider / per-model request timeout once up front so
     # every client construction path below (Anthropic native, OpenAI-wire,
     # router-based implicit auth) can apply it consistently.  Bedrock

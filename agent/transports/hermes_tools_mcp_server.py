@@ -44,6 +44,7 @@ Spawned by: CodexAppServerSession.ensure_started() when the runtime is
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import os
@@ -104,6 +105,21 @@ EXPOSED_TOOLS: tuple[str, ...] = (
     "kanban_link",
 )
 
+# Task-scoped kanban workers must see only the four lifecycle terminal tools.
+# This prevents leaking unrelated MCP/desktop tools into the worker context and
+# makes the terminal protocol explicit (complete/block/heartbeat/show only).
+TASK_SCOPED_KANBAN_TOOLS: tuple[str, ...] = (
+    "kanban_complete", "kanban_block", "kanban_heartbeat", "kanban_show",
+)
+
+
+def _active_exposed_tools() -> tuple[str, ...]:
+    """Return the MCP tool surface for this process."""
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        # Fail-closed: task-scoped workers get only the four kanban tools.
+        return TASK_SCOPED_KANBAN_TOOLS
+    return EXPOSED_TOOLS
+
 
 def _build_server() -> Any:
     """Create the FastMCP server with Hermes tools attached. Lazy imports
@@ -143,7 +159,8 @@ def _build_server() -> Any:
 
     exposed_count = 0
 
-    for name in EXPOSED_TOOLS:
+    active = _active_exposed_tools()
+    for name in active:
         spec = all_defs.get(name)
         if spec is None:
             logger.debug(
@@ -159,7 +176,7 @@ def _build_server() -> Any:
         # the result string. We use add_tool() for full control over the
         # input schema (FastMCP's @tool() decorator inspects type hints,
         # which we can't get from a JSON schema at runtime).
-        def _make_handler(tool_name: str):
+        def _make_handler(tool_name: str, schema: dict):
             def _dispatch(**kwargs: Any) -> str:
                 try:
                     return handle_function_call(tool_name, kwargs or {})
@@ -168,11 +185,29 @@ def _build_server() -> Any:
                     return json.dumps({"error": str(exc), "tool": tool_name})
             _dispatch.__name__ = tool_name
             _dispatch.__doc__ = description
+            # FastMCP builds its input model from inspect.signature(). A bare
+            # **kwargs handler exposes no named properties, so callers' args
+            # (summary/result/reason/...) were dropped before dispatch. Bind
+            # the authoritative JSON-schema properties onto the signature.
+            props = schema.get("properties") if isinstance(schema, dict) else None
+            required = set((schema.get("required") if isinstance(schema, dict) else None) or [])
+            params = []
+            if isinstance(props, dict):
+                for key in props:
+                    if not isinstance(key, str) or not key.isidentifier():
+                        continue
+                    params.append(inspect.Parameter(
+                        key,
+                        inspect.Parameter.KEYWORD_ONLY,
+                        default=inspect.Parameter.empty if key in required else None,
+                        annotation=Any,
+                    ))
+            _dispatch.__signature__ = inspect.Signature(params)
             return _dispatch
 
         try:
             mcp.add_tool(
-                _make_handler(name),
+                _make_handler(name, params_schema),
                 name=name,
                 description=description,
                 # FastMCP accepts JSON schema directly via the
@@ -189,8 +224,13 @@ def _build_server() -> Any:
     logger.info(
         "hermes-tools MCP server registered %d/%d tools",
         exposed_count,
-        len(EXPOSED_TOOLS),
+        len(active),
     )
+    if os.environ.get("HERMES_KANBAN_TASK"):
+        missing = [n for n in TASK_SCOPED_KANBAN_TOOLS if n not in all_defs]
+        if missing:
+            raise RuntimeError(f"TASK_SCOPED_KANBAN_TOOLS_MISSING:{','.join(missing)}")
+        logger.info("task-scoped MCP limited to %s", ",".join(TASK_SCOPED_KANBAN_TOOLS))
     return mcp
 
 

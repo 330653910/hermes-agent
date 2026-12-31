@@ -11,9 +11,11 @@ behavior-neutral move that lifts ~1,000 LOC out of run.py.
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import sqlite3
+import subprocess
 import time
 from pathlib import Path
 from typing import Any, Callable, Optional
@@ -53,6 +55,1231 @@ def _resolve_auto_decompose_settings(
     if per_tick < 1:
         per_tick = 1
     return enabled, per_tick
+
+
+# ---------------------------------------------------------------------------
+# AROVA B0.5 — resource ledger + per-tick dispatch capacity
+# ---------------------------------------------------------------------------
+# A fixed ``kanban.max_spawn`` caps concurrency at a number unrelated to how
+# many model lanes are actually usable right now. The lanes here are free-quota
+# endpoints that may share a rate-limit bucket, so the honest ceiling moves:
+# a lane that just returned 429 must stop taking work (its tasks stay ready and
+# do not burn a failure), and a lane that recovered must start taking work again
+# without a gateway restart.
+#
+# Capacity is therefore recomputed every tick from three real inputs:
+#   * the resource ledger (which pools are green, how much concurrency each can
+#     absorb, when a tripped pool comes back),
+#   * host headroom (never saturate the machine with workers),
+#   * the real queue (no point opening 10 slots for 1 ready task).
+# The result is published to ``<kanban>/capacity.json`` so a dashboard can show
+# exactly what the dispatcher enforces, instead of keeping its own guess.
+B05_LEDGER_FILENAME = "resource-state.json"
+B05_CAPACITY_FILENAME = "capacity.json"
+B05_CAPACITY_SCHEMA = "AROVA-B05-DISPATCH-CAPACITY-V1"
+B05_OPENCODE_FREE_POOL_ID = "opencode:free"
+# Legacy pool-ID tuple retained for backward compatibility with older callers.
+# The authoritative monitored pool set is now derived dynamically from the
+# single resource ledger's ``pools`` list, so a legally on-boarded provider
+# enters construction monitoring without per-supplier code changes.
+B05_EXACT_CHANNEL_POOL_IDS = (
+    B05_OPENCODE_FREE_POOL_ID,
+    "siliconflow:account-xing-4.1-preview",
+    "xfyun:account-maas",
+)
+# Policy-level BUILD-0 retirements. Discovery stays ledger-driven; retired
+# providers still publish an affirmative zero so historical capacity signals
+# can never be read as available construction capacity.
+B05_RETIRED_BUILD0_PROVIDERS = frozenset({"siliconflow"})
+
+
+def _b05_kanban_dir() -> Path:
+    """Host-global kanban dir (shared by every profile), resolved lazily."""
+    from hermes_cli import kanban_db as _kb
+
+    return Path(_kb.kanban_home()) / "kanban"
+
+
+def _b05_read_ledger() -> "Optional[dict]":
+    """Read the resource ledger; None when absent or unreadable."""
+    try:
+        with open(_b05_kanban_dir() / B05_LEDGER_FILENAME, "r", encoding="utf-8") as fh:
+            data = json.load(fh)
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+
+def _b05_pool_uses_paid_path(pool: dict) -> bool:
+    """True when a ledger pool record explicitly permits paid/overage spend.
+
+    FREE_ONLY is a hard construction boundary: a pool that declares paid
+    fallback/overage is excluded from dynamic capacity entirely instead of
+    being counted as free headroom. The native dispatcher's ledger guard
+    applies the identical rule to the same records.
+    """
+    from hermes_cli import kanban_db as _kb
+
+    return _kb._b05_pool_paid_path_violation(pool) is not None
+
+
+def _b05_strict_pool_slots(
+    ledger: "Optional[dict]",
+    now: "Optional[float]" = None,
+    *,
+    conn: "Optional[sqlite3.Connection]" = None,
+) -> "Optional[int]":
+    """Elastic-mode resource slots: free-only, fresh-validated pool grouping.
+
+    Reuses the installed contract trust boundary: structural validation,
+    identity-conflict rejection, paid-path/lifecycle/entitlement/cooldown
+    checks and the contract STALE gate (a STALE ledger qualifies a pool only
+    through a fresh independent completed-Run record). Returns None when the
+    ledger cannot be trusted; zero when it is valid but currently grants none.
+    """
+    from hermes_cli import kanban_db as _kb
+
+    current = time.time() if now is None else now
+    if _kb._b05_ledger_validation_error(ledger, now=current) is not None:
+        return None
+    if _kb._b05_ledger_identity_conflicts(ledger):
+        return None
+    for group in _kb._b05_pool_entries(ledger["pools"]):
+        if any(_b05_pool_uses_paid_path(pool) for pool in group.get("pools", [])):
+            continue
+    return _b05_pool_slots(ledger, now=current, conn=conn)
+
+
+def _b05_running_count(conn: sqlite3.Connection) -> "Optional[int]":
+    """Current live RUNNING tasks, or None when the board read fails."""
+    try:
+        row = conn.execute(
+            "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
+        ).fetchone()
+        return int(row[0]) if row else 0
+    except sqlite3.Error:
+        return None
+
+
+def _b05_write_domain_key(
+    task_id: object, workspace_kind: object, workspace_path: object
+) -> str:
+    """Stable write-domain key for one task.
+
+    A worktree or an auto-created scratch workspace gets a per-task domain;
+    an explicit shared directory/workspace path is the same domain for every
+    task naming it, so two workers can never write it concurrently.
+    """
+    path = workspace_path.strip() if isinstance(workspace_path, str) else workspace_path
+    kind = str(workspace_kind or "").strip().lower()
+    if not path or kind == "worktree":
+        return f"task:{task_id}"
+    try:
+        resolved = Path(str(path)).expanduser().resolve(strict=False)
+        return f"path:{resolved}"
+    except (OSError, RuntimeError, ValueError):
+        return f"path:{path}"
+
+
+def _b05_write_domain_capacity(
+    conn: sqlite3.Connection,
+) -> "Optional[int]":
+    """Distinct active+pending write domains, or None when not verifiable.
+
+    Counts unique explicit directories plus per-task worktree/auto domains
+    across RUNNING, READY and REVIEW tasks. The dispatch cap can therefore
+    never exceed the number of independent write domains actually present.
+    """
+    try:
+        rows = conn.execute(
+            "SELECT id, status, workspace_kind, workspace_path FROM tasks "
+            "WHERE status IN ('ready','review','running') "
+            "AND (status = 'running' OR claim_lock IS NULL)"
+        ).fetchall()
+    except sqlite3.Error:
+        return None
+    domains: set[str] = set()
+    for row in rows:
+        try:
+            task_id, status = row["id"], row["status"]
+            kind, path = row["workspace_kind"], row["workspace_path"]
+        except (IndexError, KeyError, TypeError):
+            try:
+                task_id, status, kind, path = row[0], row[1], row[2], row[3]
+            except (IndexError, TypeError):
+                continue
+        domains.add(_b05_write_domain_key(task_id, kind, path))
+    return len(domains)
+
+
+def _b05_declared_capacity(
+    ledger: "Optional[dict]", keys: "tuple[str, ...]"
+) -> "Optional[int]":
+    """Optional non-negative integer supplied by the ledger top-level.
+
+    Used for runtime facts such as isolation capacity when present. Absence
+    returns None (no artificial cap added); malformed explicit evidence
+    returns 0 so malformed capacity is never counted as headroom.
+    """
+    if not isinstance(ledger, dict):
+        return None
+    for key in keys:
+        if key not in ledger:
+            continue
+        value = ledger.get(key)
+        if isinstance(value, bool) or value is None:
+            return 0
+        try:
+            number = int(value)
+        except (TypeError, ValueError, OverflowError):
+            return 0
+        if number < 0:
+            return 0
+        return number
+    return None
+
+
+def _b05_pool_slots(
+    ledger: "Optional[dict]",
+    now: "Optional[float]" = None,
+    *,
+    conn: "Optional[sqlite3.Connection]" = None,
+) -> "Optional[int]":
+    """Concurrent slots the ledger allows right now.
+
+    A pool counts only when the ledger is structurally valid and fresh, the
+    pool is green, and its cooldown has expired. Under the contract STALE
+    fail-closed rule a STALE ledger qualifies a pool only when ``conn`` is
+    supplied and every profile the pool serves has a fresh independent
+    completed-Run record; otherwise the pool contributes zero. Expiry is
+    evaluated on every read, so a tripped lane rejoins the candidate pool by
+    itself once its
+    window clears — no manual un-trip, no restart. Shared-account/duplicate
+    pool records are deduplicated by the same trust-boundary helper used by
+    the native dispatcher so one quota is never counted twice.
+    """
+    from hermes_cli import kanban_db as _kb
+
+    current = time.time() if now is None else now
+    if _kb._b05_ledger_validation_error(ledger, now=current) is not None:
+        return None
+    if _kb._b05_ledger_identity_conflicts(ledger):
+        return None
+    pools = ledger["pools"]
+    active_cooldowns = _kb._b05_active_profile_cooldowns(ledger, now=current)
+    stale = _kb._b05_ledger_freshness(ledger, now=current)["status"] == "STALE"
+    slots = 0
+    for group in _kb._b05_pool_entries(pools):
+        reason, concurrency = _kb._b05_pool_group_assessment(group, current, ledger=ledger)
+        if reason is not None or concurrency <= 0:
+            continue
+        profiles: set[str] = set()
+        for pool in group["pools"]:
+            profiles |= _kb._b05_pool_profiles(pool)
+        if profiles and profiles <= active_cooldowns:
+            # Every profile in this pool is cooling: no effective capacity.
+            continue
+        if stale and (
+            conn is None
+            or any(
+                _kb._b05_fresh_run_evidence(conn, name, now=current) is None
+                for name in sorted(profiles)
+            )
+        ):
+            # Contract STALE fail-closed: a stale ledger qualifies this pool
+            # only when every profile it serves has a fresh independent
+            # completed-Run record. Without one the pool contributes zero.
+            continue
+        slots += concurrency
+    return slots
+
+
+def _b05_elastic_snapshot(ledger: "Optional[dict]") -> dict:
+    """Read-only controller levels for capacity.json (best effort)."""
+    try:
+        from hermes_cli import elastic_concurrency as _elastic
+
+        return _elastic.snapshot(ledger)
+    except Exception:
+        return {}
+
+
+def _b05_elastic_probe_tick(
+    conn: sqlite3.Connection,
+    ledger: "Optional[dict]",
+    *,
+    now: "Optional[float]" = None,
+) -> dict:
+    """Closed-loop +1 probe for saturated, evidence-clean L1 free buckets.
+
+    Owner 2026-12-31: the shared-account ceiling is a time-varying observed
+    limit. Capacity is task-driven; this only ratchets a bucket's level up by
+    ONE step when all of the following hold:
+
+    * the bucket is an L1_FREE quota group and currently healthy;
+    * every current slot of the bucket is occupied (running >= current level);
+    * work is waiting on the board (ready queue > 0);
+    * at least ``limit`` real successful completions on the bucket's profiles
+      accrued since the level last changed (clean evidence at this level).
+
+    Shrink on an observed quota wall and reset on Owner base edits happen in
+    ``hermes_cli.elastic_concurrency`` at the wall/success writers. Never
+    touches running tasks.
+    """
+    from hermes_cli import elastic_concurrency as _elastic
+    from hermes_cli import kanban_db as _kb
+
+    current = time.time() if now is None else float(now)
+    promoted: dict = {}
+    try:
+        pools = ledger.get("pools") if isinstance(ledger, dict) else None
+        if not isinstance(pools, list) or not pools:
+            return promoted
+        if _kb._b05_ledger_validation_error(ledger, now=current) is not None:
+            return promoted
+        if _kb._b05_ledger_identity_conflicts(ledger):
+            return promoted
+        queue = _b05_queue_depth(conn)
+        if queue is None or queue <= 0:
+            return promoted
+        try:
+            rows = conn.execute(
+                "SELECT assignee, COUNT(*) FROM tasks WHERE status = 'running' "
+                "AND assignee IS NOT NULL GROUP BY assignee"
+            ).fetchall()
+        except sqlite3.Error:
+            return promoted
+        running_by = {str(row[0]): int(row[1]) for row in rows}
+        blocked = _kb._b05_blocked_profile_reasons(now=current, conn=conn)
+        for group in _kb._b05_pool_entries(pools):
+            reason, base = _kb._b05_pool_group_assessment(group, current)
+            if reason is not None or base <= 0:
+                continue
+            members = [p for p in group.get("pools", []) if isinstance(p, dict)]
+            if not members or any(_kb._b05_pool_tier_rank(p) != 0 for p in members):
+                continue
+            key = _kb._b05_pool_identity(members[0], 0)
+            if not key:
+                continue
+            profiles: "set[str]" = set()
+            for member in members:
+                profiles |= _kb._b05_pool_profiles(member)
+            if profiles and all(name in blocked for name in profiles):
+                continue
+            limit = _elastic.group_limit(ledger, key, base)
+            if limit <= 0:
+                continue
+            used = sum(running_by.get(name, 0) for name in profiles)
+            if used < limit:
+                continue  # spare slot already available; no need to probe wider
+            new_limit = _elastic.try_probe(key, now=current)
+            if isinstance(new_limit, int) and new_limit > limit:
+                promoted[key] = {"from": limit, "to": new_limit}
+    except Exception:
+        return promoted
+    return promoted
+
+
+def _b05_exact_channel_record(
+    ledger: "Optional[dict]", pool_id: str, now: "Optional[float]" = None
+) -> "Optional[dict]":
+    """Exact per-channel projection for one pool ID from the real ledger.
+
+    Derived from exactly one matching pool in the real resource ledger. The
+    ledger's own ``updated_at`` is carried verbatim as the source observation
+    time; this never stamps a fresh time or rewrites the ledger. A red,
+    cooling, zero or malformed pool is an affirmative zero. An absent ledger
+    or ambiguous/missing pool produces no record so the consumer stays GRAY
+    instead of borrowing the global shared ``pool_slots`` total.
+    """
+    if not isinstance(ledger, dict):
+        return None
+    pools = ledger.get("pools")
+    if not isinstance(pools, list) or not pools:
+        return None
+    matches = [
+        pool for pool in pools
+        if isinstance(pool, dict) and pool.get("id") == pool_id
+    ]
+    if len(matches) != 1:
+        return None
+    pool = matches[0]
+    now = time.time() if now is None else now
+    status = str(pool.get("status") or "").strip().lower()
+    until = pool.get("cooldown_until")
+    numeric_until = (
+        isinstance(until, (int, float)) and not isinstance(until, bool)
+    )
+    cooling = numeric_until and float(until) > now
+    try:
+        concurrency = int(pool.get("concurrency") or 0)
+    except (TypeError, ValueError, OverflowError):
+        concurrency = 0
+    concurrency = max(0, concurrency)
+    # Profile-level quota cooldowns and free-window expiry are part of the
+    # same authoritative ledger. A green pool with an active profile quota
+    # wall (e.g. upstream HTTP 429) or an expired free campaign has ZERO
+    # effective construction capacity; retired providers likewise stay zero.
+    provider = str(pool.get("provider") or "").strip().lower()
+    retired = provider in B05_RETIRED_BUILD0_PROVIDERS or bool(pool.get("retired"))
+    profile_names = []
+    single = pool.get("profile")
+    if isinstance(single, str) and single.strip():
+        profile_names.append(single.strip())
+    for name in pool.get("profiles") or []:
+        if isinstance(name, str) and name.strip() and name.strip() not in profile_names:
+            profile_names.append(name.strip())
+    from hermes_cli.resource_eligibility import (
+        declared_pool_skus,
+        usable_pool_skus,
+    )
+
+    quota_cooldowns = ledger.get("profileQuotaCooldowns")
+    quota_cooldowns = quota_cooldowns if isinstance(quota_cooldowns, dict) else {}
+    profile_cooling = False
+    for name in profile_names:
+        row = quota_cooldowns.get(name)
+        if not isinstance(row, dict):
+            continue
+        until_value = row.get("until")
+        if (isinstance(until_value, (int, float))
+                and not isinstance(until_value, bool)
+                and float(until_value) > now):
+            profile_cooling = True
+            break
+    declared_skus = declared_pool_skus(pool)
+    usable_skus = usable_pool_skus(ledger, pool, now)
+    # A declared SKU catalog with zero usable entries (all cooling/disabled)
+    # is zero effective capacity, even while the Owner status stays green.
+    all_skus_cooling = bool(declared_skus) and not usable_skus
+    window = pool.get("free_window_ends_at")
+    window_expired = False
+    if isinstance(window, str) and window.strip():
+        try:
+            from datetime import datetime as _dt, timezone as _tz
+            instant = _dt.fromisoformat(window.replace("Z", "+00:00"))
+            if instant.tzinfo is None:
+                instant = instant.replace(tzinfo=_tz.utc)
+            window_expired = instant.timestamp() <= now
+        except (ValueError, OverflowError, OSError):
+            window_expired = True
+    effective = (
+        concurrency
+        if status == "green" and not cooling and not profile_cooling
+        and not retired and not window_expired and not all_skus_cooling
+        else 0
+    )
+    observed_at = ledger.get("updated_at")
+    if not isinstance(observed_at, str):
+        observed_at = None
+    qualification = "ELIGIBLE"
+    if status != "green":
+        qualification = "POOL_NOT_GREEN"
+    elif cooling:
+        qualification = "POOL_COOLING"
+    elif profile_cooling:
+        qualification = "PROFILE_COOLING"
+    elif retired:
+        qualification = "RESOURCE_RETIRED"
+    elif window_expired:
+        qualification = "ENTITLEMENT_EXPIRED"
+    elif all_skus_cooling:
+        qualification = "ALL_SKUS_COOLING"
+    elif concurrency <= 0:
+        qualification = "NO_CAPACITY"
+    # Backward-compatible exact shape for pools without a declared SKU
+    # catalog; dynamic catalog pools carry the additional qualification facts.
+    record = {
+        "id": pool_id,
+        "effective": effective,
+        "concurrency": concurrency,
+        "status": status or "unknown",
+        "cooldown_until": float(until) if numeric_until else None,
+        "source": B05_LEDGER_FILENAME,
+        "source_observed_at": observed_at,
+    }
+    if declared_skus:
+        record.update({
+            "light": "GREEN" if effective > 0 else "RED",
+            "qualified": effective > 0,
+            "qualification": qualification,
+            "usableSkus": usable_skus,
+            "declaredSkus": declared_skus,
+        })
+    return record
+
+
+def _b05_exact_channel_projections(
+    ledger: "Optional[dict]", now: "Optional[float]" = None
+) -> "list[dict]":
+    """Publish exact per-channel capacity records for every pool in the ledger.
+
+    The single resource ledger is the authoritative dynamic directory: new
+    legal providers appear automatically, while duplicate or malformed pool
+    IDs stay out (fail-closed) instead of borrowing a shared capacity total.
+    """
+    pools = ledger.get("pools") if isinstance(ledger, dict) else None
+    if not isinstance(pools, list) or not pools:
+        return []
+    candidates = sorted(
+        (pool for pool in pools
+         if isinstance(pool, dict) and isinstance(pool.get("id"), str) and pool.get("id")),
+        key=lambda pool: pool["id"],
+    )
+    rows = []
+    seen = set()
+    for pool in candidates:
+        pool_id = pool["id"]
+        if pool_id in seen:
+            continue
+        seen.add(pool_id)
+        record = _b05_exact_channel_record(ledger, pool_id, now=now)
+        if record is not None:
+            rows.append(record)
+    return rows
+
+
+def _b05_opencode_free_channel(
+    ledger: "Optional[dict]", now: "Optional[float]" = None
+) -> "Optional[dict]":
+    """Backward-compatible exact per-channel projection for OpenCode Free."""
+    return _b05_exact_channel_record(ledger, B05_OPENCODE_FREE_POOL_ID, now=now)
+
+
+def _b05_pressure_thresholds() -> dict:
+    """Approved host-pressure thresholds, or ``{}`` when none are approved.
+
+    The candidate ships with the gates DISABLED by default: without an
+    Owner-approved threshold set there is nothing to enforce, so the new
+    gates stay inert and only observation data is published. An authorized
+    deployment supplies thresholds through this resolver (env/config) —
+    never by editing code — and every gate they enable is MIN-only.
+    """
+    raw = os.environ.get("AROVA_B05_HOST_PRESSURE", "")
+    try:
+        data = json.loads(raw) if raw else {}
+    except (ValueError, TypeError):
+        return {}
+    if not isinstance(data, dict):
+        return {}
+    return data
+
+
+def _b05_read_host_pressure() -> dict:
+    """Read real host disk/memory pressure with bounded, fail-UNKNOWN reads.
+
+    Reuses the module's own bounded-failure style (never let a capacity read
+    kill the dispatcher): every source is read via ``subprocess`` with an
+    explicit timeout, each result carries its observed time and source, and
+    any unreadable or anomalous source lands as ``UNKNOWN`` instead of being
+    guessed. ``free --si`` is tried first; when it is unavailable
+    (non-Linux), ``vm_stat`` + ``sysctl`` cover the same facts on macOS.
+    """
+    pressure: dict = {
+        "ts": time.time(),
+        "sources": {},
+        "disk": {"status": "UNKNOWN"},
+        "memory": {
+            "status": "UNKNOWN",
+            "available_percent": None,
+            "used_percent": None,
+            "swap_used_percent": None,
+        },
+    }
+    free_not_found = False
+    try:
+        result = subprocess.run(
+            ["free", "--si"], capture_output=True, text=True, timeout=3,
+        )
+        if result.returncode != 0:
+            raise OSError("free exited %d" % result.returncode)
+        out = result.stdout
+        pressure["sources"]["free"] = time.time()
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        mem = next((ln for ln in lines if ln.startswith("Mem:")), None)
+        swap = next((ln for ln in lines if ln.startswith("Swap:")), None)
+        if mem is not None:
+            tokens = mem.split()
+            # free --si columns: total used free shared buff/cache available
+            avail_idx = 6 if len(tokens) >= 7 else 3
+            if len(tokens) > avail_idx and float(tokens[1]) > 0:
+                pressure["memory"]["available_percent"] = round(
+                    float(tokens[avail_idx]) / float(tokens[1]) * 100.0, 1
+                )
+                pressure["memory"]["used_percent"] = round(
+                    100.0 - float(tokens[avail_idx]) / float(tokens[1]) * 100.0, 1
+                )
+            # swap columns: total used free (Swap: label at stokens[0])
+            if swap is not None:
+                stokens = swap.split()
+                # A present-but-unused swap is an observation (0.0%), not
+                # UNKNOWN; UNKNOWN stays reserved for a missing Swap line.
+                if len(stokens) >= 4 and float(stokens[1]) > 0:
+                    pressure["memory"]["swap_used_percent"] = round(
+                        float(stokens[2]) / float(stokens[1]) * 100.0, 1
+                    )
+            pressure["memory"]["status"] = "OK"
+    except FileNotFoundError:
+        free_not_found = True
+        pressure["sources"]["free"] = "UNKNOWN"
+    except (OSError, ValueError, IndexError):
+        pressure["sources"]["free"] = "UNKNOWN"
+    if pressure["memory"]["available_percent"] is None and free_not_found:
+        # Non-Linux fallback: prefer the OS-reported system-wide memory free
+        # percentage (macOS `memory_pressure -Q`), then vm_stat free+inactive
+        # +purgeable pages. Counting only "Pages free" on macOS measures
+        # immediate wire-free pages (~0.2%) instead of reclaimable memory
+        # (~71%) and falsely caps real parallel capacity to one worker.
+        # Never override a Linux host's bad free output with macOS data.
+        try:
+            mp = subprocess.run(
+                ["memory_pressure", "-Q"], capture_output=True, text=True, timeout=3,
+            )
+            if mp.returncode == 0:
+                import re as _re
+                match = _re.search(r"memory free percentage:\s*([0-9]+(?:\.[0-9]+)?)%", mp.stdout)
+                if match:
+                    avail_pct = float(match.group(1))
+                    pressure["memory"]["available_percent"] = round(avail_pct, 1)
+                    pressure["memory"]["used_percent"] = round(100.0 - avail_pct, 1)
+                    pressure["memory"]["status"] = "OK"
+                    pressure["sources"]["memory_pressure"] = time.time()
+        except (OSError, ValueError, IndexError):
+            pressure["sources"]["memory_pressure"] = "UNKNOWN"
+        if pressure["memory"]["available_percent"] is None:
+            try:
+                page_out = subprocess.run(
+                    ["pagesize"], capture_output=True, text=True, timeout=3,
+                ).stdout.strip()
+                page_size = int(page_out) if page_out else 4096
+                vmstat = subprocess.run(
+                    ["vm_stat"], capture_output=True, text=True, timeout=3,
+                ).stdout
+                pressure["sources"]["vm_stat"] = time.time()
+                pages = {}
+                for line in vmstat.splitlines():
+                    for key in ("Pages free", "Pages inactive", "Pages purgeable"):
+                        if key in line:
+                            try:
+                                pages[key] = int(line.split(":")[1].strip().rstrip(".").strip())
+                            except (ValueError, IndexError):
+                                pass
+                sysctl = subprocess.run(
+                    ["sysctl", "-n", "hw.memsize"], capture_output=True, text=True,
+                    timeout=3,
+                ).stdout.strip()
+                total = int(sysctl) if sysctl else 0
+                if pages and total > 0:
+                    avail = sum(pages.values()) * page_size
+                    pressure["memory"]["available_percent"] = round(
+                        avail / total * 100.0, 1
+                    )
+                    pressure["memory"]["used_percent"] = round(
+                        100.0 - avail / total * 100.0, 1
+                    )
+                    pressure["memory"]["status"] = "OK"
+            except (OSError, ValueError, IndexError):
+                pressure["sources"]["vm_stat"] = "UNKNOWN"
+        # Swap remains UNKNOWN on macOS: vm.swapusage "used" includes
+        # compressed/inactive pages and is not comparable to Linux swap pressure.
+    try:
+        result = subprocess.run(
+            ["df", "-kP", "/"], capture_output=True, text=True, timeout=3,
+        )
+        if result.returncode != 0:
+            raise OSError("df exited %d" % result.returncode)
+        out = result.stdout
+        pressure["sources"]["df"] = time.time()
+        lines = [ln for ln in out.splitlines() if ln.strip()]
+        if len(lines) >= 2:
+            parts = lines[1].split()
+            if len(parts) >= 5 and int(parts[1]) > 0:
+                available = int(parts[3])
+                total = int(parts[1])
+                pressure["disk"] = {
+                    "status": "OK",
+                    "available_percent": round(available / total * 100.0, 1),
+                    "used_percent": round(100.0 - available / total * 100.0, 1),
+                    "available_ratio": round(available / total, 4),
+                }
+    except (OSError, ValueError, IndexError):
+        pressure["sources"]["df"] = "UNKNOWN"
+    return pressure
+
+
+def _b05_host_headroom(limit: int, *, pressure: "Optional[dict]" = None) -> int:
+    """Shrink ``limit`` when the machine is already loaded.
+
+    CPU load average first (the original, always-on rule), then disk and
+    memory pressure gates. The pressure gates are strict MIN reductions: an
+    approved threshold may only cut concurrency below what CPU headroom
+    already allows — never raise it — and recovery follows the same rule on
+    the next tick, so healthy workers are never force-stopped here. With no
+    approved thresholds the new gates stay inert and only observation data
+    is published. Degrades to ``limit`` when the load average is unavailable
+    (or all pressure sources read UNKNOWN).
+    """
+    try:
+        load1 = os.getloadavg()[0]
+    except (OSError, AttributeError):
+        return limit
+    cores = os.cpu_count() or 4
+    effective = limit
+    if load1 >= cores * 1.5:
+        effective = max(1, effective // 2)
+    elif load1 >= cores:
+        effective = max(1, effective - 1)
+    thresholds = _b05_pressure_thresholds()
+    if not thresholds:
+        return effective
+    if pressure is None:
+        pressure = _b05_read_host_pressure()
+    # MIN-only: pressure can shrink, never grow, the CPU-derived value.
+    disk = pressure.get("disk") or {}
+    if disk.get("status") == "OK":
+        avail = disk.get("available_percent")
+        low = thresholds.get("disk_available_percent_low")
+        mid = thresholds.get("disk_available_percent_mid")
+        if avail is not None:
+            if low is not None and avail < float(low):
+                effective = min(effective, max(1, effective // 2))
+            elif mid is not None and avail < float(mid):
+                effective = min(effective, max(1, effective - 1))
+    mem = pressure.get("memory") or {}
+    swap_high = thresholds.get("swap_used_percent_high")
+    swap_used = mem.get("swap_used_percent")
+    if swap_high is not None and swap_used is not None:
+        if swap_used > float(swap_high):
+            effective = min(effective, max(1, effective // 2))
+    return effective
+
+
+def _b05_queue_depth(conn: sqlite3.Connection) -> "Optional[int]":
+    """Spawnable work actually waiting: ready + review, unclaimed.
+
+    Returns ``None`` when the count could not be read. A failed read must not
+    be reported as a confident ``0``: the published capacity file is what a
+    dashboard shows as backlog, so "could not read" and "nothing waiting" have
+    to stay distinguishable. Workers write to this DB while the dispatcher
+    reads it, so a transient ``database is locked`` is a real possibility.
+    """
+    last_exc: "Optional[BaseException]" = None
+    for attempt in range(2):
+        try:
+            row = conn.execute(
+                "SELECT COUNT(*) FROM tasks WHERE status IN ('ready','review') "
+                "AND claim_lock IS NULL"
+            ).fetchone()
+            return int(row[0]) if row else 0
+        except sqlite3.Error as exc:  # locked / busy / transient
+            last_exc = exc
+            if attempt == 0:
+                time.sleep(0.05)
+    logger.warning(
+        "kanban dispatcher: queue depth unreadable (%s: %s); publishing null "
+        "instead of a false zero",
+        type(last_exc).__name__,
+        last_exc,
+    )
+    return None
+
+
+def _b05_default_pressure_reduction(
+    limit: int, *, pressure: dict, thresholds: dict
+) -> int:
+    """Apply conservative built-in host-pressure MIN reductions.
+
+    Explicit Owner thresholds (already enforced by ``_b05_host_headroom``)
+    take precedence for the dimension they configure; unconfigured disk,
+    memory and swap dimensions still scale down under real pressure and
+    recover on a later tick when observations improve. UNKNOWN values never
+    manufacture a reduction or an expansion.
+    """
+    if limit <= 0:
+        return 0
+    effective = int(limit)
+    disk = pressure.get("disk") or {}
+    if (
+        disk.get("status") == "OK"
+        and thresholds.get("disk_available_percent_low") is None
+        and thresholds.get("disk_available_percent_mid") is None
+    ):
+        avail = disk.get("available_percent")
+        if avail is not None:
+            if avail < 5.0:
+                effective = min(effective, max(1, effective // 2))
+            elif avail < 10.0:
+                effective = min(effective, max(1, effective - 1))
+    mem = pressure.get("memory") or {}
+    avail = mem.get("available_percent")
+    if avail is None:
+        avail = mem.get("free_percent")
+    if avail is not None and mem.get("status") == "OK":
+        if avail < 2.0:
+            effective = min(effective, max(1, effective // 4))
+        elif avail < 5.0:
+            effective = min(effective, max(1, effective // 2))
+        elif avail < 10.0:
+            effective = min(effective, max(1, effective - 1))
+    if thresholds.get("swap_used_percent_high") is None:
+        swap = mem.get("swap_used_percent")
+        if swap is not None:
+            if swap > 85.0:
+                effective = min(effective, max(1, effective // 2))
+            elif swap > 60.0:
+                effective = min(effective, max(1, effective - 1))
+    return max(1, effective)
+
+
+def _b05_dispatch_capacity(
+    conn: sqlite3.Connection,
+    *,
+    ceiling: "Optional[int]" = None,
+    board: "Optional[str]" = None,
+    pressure: "Optional[dict]" = None,
+    thresholds: "Optional[dict]" = None,
+    isolation_capacity: "Optional[int]" = None,
+    write_domain_capacity: "Optional[int]" = None,
+    elastic: "Optional[bool]" = None,
+) -> "tuple[Optional[int], dict]":
+    """Effective spawn slots for this tick, plus a machine-readable rationale.
+
+    Two compatible modes share the existing function/entry point:
+
+    * Legacy explicit-ceiling mode (``ceiling`` is an int and ``elastic`` is
+      not True): preserves the historical ceiling-bounded behavior used by
+      older callers/tests, including the contract STALE ``dispatch_basis``.
+    * Elastic dynamic mode (the Gateway dispatcher calls it with
+      ``ELASTIC_DYNAMIC`` policy): computes capacity from the current
+      green/free resource pool slots, queue+running demand, declared
+      isolation capacity and distinct write domains. Legacy configured
+      ``max_spawn``/``max_spawn_ceiling`` numbers are NOT a fixed cap.
+      UNKNOWN or STALE evidence holds new spawns instead of expanding from
+      stale facts; a STALE ledger can still qualify a pool only through the
+      contract's fresh independent completed-Run evidence (``_b05_pool_slots``
+      with ``conn``), and reports that basis field-by-field.
+    """
+    elastic_mode = bool(elastic) if elastic is not None else ceiling is None
+    detail: dict = {"schema": B05_CAPACITY_SCHEMA, "ts": time.time()}
+    if board is not None:
+        detail["board"] = board
+
+    if elastic_mode:
+        detail["capacity_policy"] = "ELASTIC_DYNAMIC"
+        detail["ceiling"] = None
+        try:
+            from hermes_cli import kanban_db as _kb
+
+            ledger = _b05_read_ledger()
+            ledger_freshness = _kb._b05_ledger_freshness(ledger)
+            if ledger is None:
+                detail.update({
+                    "status": "NO_LEDGER",
+                    "ledger_status": "missing_or_invalid",
+                    "ledger_freshness": ledger_freshness,
+                    "effective": 0,
+                    "dispatch_hold": True,
+                    "hold_reason": "resource ledger missing/unreadable",
+                })
+                return 0, detail
+            ledger_problem = _kb._b05_ledger_validation_error(ledger)
+            if ledger_problem is not None:
+                detail.update({
+                    "status": "NO_LEDGER",
+                    "ledger_status": ledger_problem,
+                    "ledger_freshness": ledger_freshness,
+                    "effective": 0,
+                    "dispatch_hold": True,
+                    "hold_reason": f"resource ledger invalid: {ledger_problem}",
+                })
+                return 0, detail
+            if _kb._b05_ledger_identity_conflicts(ledger):
+                detail.update({
+                    "status": "NO_LEDGER",
+                    "ledger_status": "identity_conflict",
+                    "ledger_freshness": ledger_freshness,
+                    "effective": 0,
+                    "dispatch_hold": True,
+                    "hold_reason": "resource ledger identity conflict",
+                })
+                return 0, detail
+            elastic_promoted: dict = {}
+            try:
+                elastic_promoted = _b05_elastic_probe_tick(conn, ledger)
+                if elastic_promoted:
+                    refreshed = _b05_read_ledger()
+                    if refreshed is not None:
+                        ledger = refreshed
+            except Exception:
+                elastic_promoted = {}
+            slots = _b05_strict_pool_slots(ledger, conn=conn)
+            if slots is None:
+                detail.update({
+                    "status": "NO_LEDGER",
+                    "ledger_status": "invalid",
+                    "ledger_freshness": ledger_freshness,
+                    "effective": 0,
+                    "dispatch_hold": True,
+                })
+                return 0, detail
+
+            fresh_status = str(ledger_freshness.get("status") or "UNKNOWN")
+            stale_basis = None
+            if fresh_status == "STALE":
+                # Contract STALE fail-closed readback: say exactly why
+                # dispatch may continue (or holds) instead of wrapping stale
+                # ledger facts in a fresh capacity timestamp.
+                basis_profiles: list[dict] = []
+                for pool in ledger.get("pools", []):
+                    if not isinstance(pool, dict):
+                        continue
+                    if str(pool.get("status") or "").strip().lower() != "green":
+                        continue
+                    for profile in pool.get("profiles") or []:
+                        if not isinstance(profile, str) or not profile.strip():
+                            continue
+                        name = profile.strip()
+                        if any(entry["profile"] == name for entry in basis_profiles):
+                            continue
+                        latest = _kb._b05_fresh_run_evidence(conn, name)
+                        basis_profiles.append({
+                            "profile": name,
+                            "qualified": latest is not None,
+                            "observed_at": (
+                                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(latest))
+                                if latest is not None else None
+                            ),
+                            "age_seconds": (
+                                round(max(0.0, time.time() - latest), 3)
+                                if latest is not None else None
+                            ),
+                        })
+                stale_basis = {
+                    "source": "task_runs.independent_completed_run",
+                    "window_seconds": _kb._b05_run_evidence_seconds(),
+                    "stale_dispatch": (
+                        "independent_evidence"
+                        if any(entry["qualified"] for entry in basis_profiles)
+                        else "unqualified"
+                    ),
+                    "profiles": basis_profiles,
+                }
+                detail["dispatch_basis"] = stale_basis
+                if slots <= 0 or stale_basis["stale_dispatch"] != "independent_evidence":
+                    detail.update({
+                        "status": "STALE_HOLD",
+                        "ledger_status": "VALID",
+                        "ledger_freshness": ledger_freshness,
+                        "pool_slots": slots,
+                        "effective": 0,
+                        "dispatch_hold": True,
+                        "hold_reason": "resource evidence STALE; no qualified independent Run evidence",
+                    })
+                    return 0, detail
+            elif fresh_status != "FRESH":
+                detail.update({
+                    "status": "UNKNOWN_HOLD",
+                    "ledger_status": "VALID",
+                    "ledger_freshness": ledger_freshness,
+                    "pool_slots": slots,
+                    "effective": 0,
+                    "dispatch_hold": True,
+                    "hold_reason": f"resource evidence {fresh_status}; no expansion",
+                })
+                return 0, detail
+
+            queue = _b05_queue_depth(conn)
+            running = _b05_running_count(conn)
+            if queue is None or running is None:
+                try:
+                    from hermes_cli import kanban_db as _kb2
+                    fresh = _kb2.connect(board=board or "default")
+                    try:
+                        if queue is None:
+                            queue = _b05_queue_depth(fresh)
+                        if running is None:
+                            running = _b05_running_count(fresh)
+                    finally:
+                        try:
+                            fresh.close()
+                        except Exception:
+                            pass
+                except Exception:
+                    pass
+            if pressure is None:
+                pressure = _b05_read_host_pressure()
+            if thresholds is None:
+                thresholds = _b05_pressure_thresholds()
+            if isolation_capacity is None:
+                isolation_capacity = _b05_declared_capacity(
+                    ledger, ("isolationCapacity", "isolation_capacity")
+                )
+            if write_domain_capacity is None:
+                write_domain_capacity = _b05_write_domain_capacity(conn)
+            demand = (
+                max(0, int(queue)) + max(0, int(running))
+                if queue is not None and running is not None
+                else None
+            )
+            effective = max(0, int(slots))
+            if demand is not None:
+                effective = min(effective, demand)
+            if isolation_capacity is not None:
+                effective = min(effective, max(0, int(isolation_capacity)))
+            if write_domain_capacity is not None:
+                effective = min(effective, max(0, int(write_domain_capacity)))
+            if queue is None or running is None:
+                # Cannot verify waiting work or active sessions: do not expand.
+                effective = 0
+                detail["dispatch_hold"] = True
+            if effective > 0:
+                # Owner-configured thresholds take precedence per dimension;
+                # unconfigured disk/memory/swap dimensions still get
+                # conservative built-in MIN reductions and recover on a later
+                # tick when observations improve.
+                headroom = _b05_host_headroom(effective, pressure=pressure)
+                effective = _b05_default_pressure_reduction(
+                    headroom, pressure=pressure, thresholds=thresholds
+                )
+            detail.update({
+                "ledger_status": "VALID",
+                "ledger_freshness": ledger_freshness,
+                "pool_slots": slots,
+                "queue_depth": queue,
+                "running_count": running,
+                "demand_slots": demand,
+                "isolation_capacity": isolation_capacity,
+                "write_domain_capacity": write_domain_capacity,
+                "host_pressure": pressure,
+                "channels": _b05_exact_channel_projections(ledger),
+                "elastic_concurrency": _b05_elastic_snapshot(ledger),
+                "elastic_probe": elastic_promoted,
+                "effective": max(0, int(effective)),
+                "status": "OK" if queue is not None and running is not None else "OK_QUEUE_UNKNOWN",
+            })
+            return detail["effective"], detail
+        except Exception as exc:  # never let capacity math kill the dispatcher
+            detail.update({
+                "status": "ERROR",
+                "error": str(exc)[:200],
+                "effective": 0,
+                "dispatch_hold": True,
+            })
+            return 0, detail
+
+    # Legacy explicit-ceiling path (kept for existing callers/tests).
+    try:
+        from hermes_cli import kanban_db as _kb
+
+        ledger = _b05_read_ledger()
+        ledger_freshness = _kb._b05_ledger_freshness(ledger)
+        if ledger is None:
+            detail["status"] = "NO_LEDGER"
+            detail["ledger_status"] = "missing_or_invalid"
+            detail["ledger_freshness"] = ledger_freshness
+            return None, detail
+        ledger_problem = _kb._b05_ledger_validation_error(ledger)
+        if ledger_problem is not None:
+            detail["status"] = "NO_LEDGER"
+            detail["ledger_status"] = ledger_problem
+            detail["ledger_freshness"] = ledger_freshness
+            return None, detail
+        slots = _b05_pool_slots(ledger, conn=conn)
+        if slots is None:
+            detail["status"] = "NO_LEDGER"
+            detail["ledger_status"] = (
+                "identity_conflict"
+                if _kb._b05_ledger_identity_conflicts(ledger)
+                else "invalid"
+            )
+            detail["ledger_freshness"] = ledger_freshness
+            return None, detail
+        queue = _b05_queue_depth(conn)
+        if queue is None:
+            # The dispatcher runs each board tick in a worker thread
+            # (asyncio.to_thread). A connection created on another thread
+            # raises sqlite3.ProgrammingError on use, which used to be
+            # swallowed as a confident 0. Re-open on THIS thread and retry
+            # once so the dashboard sees the real queue; if that also fails,
+            # keep null + OK_QUEUE_UNKNOWN rather than inventing a number.
+            try:
+                from hermes_cli import kanban_db as _kb
+
+                fresh = _kb.connect(board=board or "default")
+                try:
+                    queue = _b05_queue_depth(fresh)
+                finally:
+                    try:
+                        fresh.close()
+                    except Exception:
+                        pass
+            except Exception:
+                pass
+        pressure = _b05_read_host_pressure() if pressure is None else pressure
+        detail.update(
+            {
+                "ledger_status": "VALID",
+                "ledger_freshness": ledger_freshness,
+                "pool_slots": slots,
+                "queue_depth": queue,
+                "ceiling": ceiling,
+                "host_pressure": pressure,
+                "channels": _b05_exact_channel_projections(ledger),
+            }
+        )
+        if ledger_freshness["status"] == "STALE":
+            # Contract STALE fail-closed readback: say exactly why dispatch
+            # continues (or stops) instead of wrapping stale ledger facts in
+            # a fresh capacity timestamp. Field-level timeliness only.
+            basis_profiles: list[dict] = []
+            for pool in ledger.get("pools", []):
+                if not isinstance(pool, dict):
+                    continue
+                if str(pool.get("status") or "").strip().lower() != "green":
+                    continue
+                for profile in pool.get("profiles") or []:
+                    if not isinstance(profile, str) or not profile.strip():
+                        continue
+                    name = profile.strip()
+                    if any(entry["profile"] == name for entry in basis_profiles):
+                        continue
+                    latest = _kb._b05_fresh_run_evidence(conn, name)
+                    basis_profiles.append(
+                        {
+                            "profile": name,
+                            "qualified": latest is not None,
+                            "observed_at": (
+                                time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(latest))
+                                if latest is not None
+                                else None
+                            ),
+                            "age_seconds": (
+                                round(max(0.0, time.time() - latest), 3)
+                                if latest is not None
+                                else None
+                            ),
+                        }
+                    )
+            detail["dispatch_basis"] = {
+                "source": "task_runs.independent_completed_run",
+                "window_seconds": _kb._b05_run_evidence_seconds(),
+                "stale_dispatch": (
+                    "independent_evidence"
+                    if any(entry["qualified"] for entry in basis_profiles)
+                    else "unqualified"
+                ),
+                "profiles": basis_profiles,
+            }
+        # The cap is a concurrency ceiling, not a per-tick budget: dispatch_once
+        # already subtracts tasks that are running. Sizing it by the queue would
+        # make the dispatcher refuse to refill a slot that just freed up on a
+        # tick where the queue happened to be read before the next task landed.
+        effective = min(int(ceiling), int(slots))
+        if effective > 0:
+            effective = _b05_host_headroom(effective, pressure=pressure)
+        detail["effective"] = max(0, int(effective))
+        # Concurrency is still trustworthy when only the queue read failed, but
+        # the reader must be able to see that the backlog number is unknown
+        # rather than treating null/0 as "nothing waiting".
+        detail["status"] = "OK" if queue is not None else "OK_QUEUE_UNKNOWN"
+        return detail["effective"], detail
+    except Exception as exc:  # never let capacity math kill the dispatcher
+        detail["status"] = "ERROR"
+        detail["error"] = str(exc)[:200]
+        return None, detail
+
+
+def _b05_dispatch_cap(
+    effective: "Optional[int]",
+    max_spawn: "Optional[int]",
+    ceiling: int,
+) -> "tuple[int, str]":
+    """Legacy explicit-ceiling helper retained for offline regression tests.
+
+    The live Gateway dispatcher does NOT call this: it uses
+    ``_b05_dispatch_capacity(..., elastic=True)`` and never substitutes a
+    fixed max_spawn/ceiling number for real resource evidence.
+    """
+    if (
+        isinstance(effective, int)
+        and not isinstance(effective, bool)
+        and effective > 0
+    ):
+        return effective, "LEDGER_CAPACITY"
+    ceiling_cap = max(0, int(ceiling))
+    if isinstance(max_spawn, int) and not isinstance(max_spawn, bool):
+        fallback = min(max(0, int(max_spawn)), ceiling_cap)
+    else:
+        fallback = ceiling_cap
+    if effective is None:
+        return fallback, "FAIL_CLOSED_LEDGER_UNVERIFIED"
+    return fallback, "FAIL_CLOSED_ZERO_LEDGER_SLOTS"
+
+
+def _b05_publish_capacity(detail: dict) -> None:
+    """Mirror the enforced capacity to disk for the dashboard (best effort)."""
+    try:
+        path = _b05_kanban_dir() / B05_CAPACITY_FILENAME
+        tmp = path.with_suffix(".json.tmp")
+        tmp.write_text(json.dumps(detail, sort_keys=True), encoding="utf-8")
+        tmp.replace(path)
+    except Exception:
+        pass
+
+
+_B05_WATCH_WRITE_STATE: dict = {"last_ok": None, "last_reason": None}
+
+
+def _b05_persist_resource_watch(
+    detail: dict, *, writer_module: "Optional[Any]" = None
+) -> "Optional[dict]":
+    """Persist the tick's real Resource Watch observation (best effort).
+
+    The tick has already derived real capacity from real evidence; this hands
+    the same observation to the ONE ledger writer in ``hermes_cli.kanban_db``
+    so ``resource-state.json`` stays a genuinely fresh observation instead of
+    an ageing Owner policy edit. ``writer_module`` exists only for tests (the
+    tick keeps using the lazily imported module, which is what production
+    resolves). Failures never break dispatch: a precise ``reason`` is logged
+    once per state change and stays visible through the ``ledger_freshness``
+    projection the consumers already read.
+    """
+    if writer_module is None:
+        try:
+            from hermes_cli import kanban_db as writer_module  # type: ignore[no-redef]
+        except Exception:
+            return None
+    writer = getattr(writer_module, "persist_resource_watch_snapshot", None)
+    if not callable(writer):
+        return None
+    try:
+        result = writer(detail)
+    except Exception:
+        logger.exception("resource watch: unexpected snapshot persist failure")
+        return None
+    if isinstance(result, dict) and result.get("written"):
+        if _B05_WATCH_WRITE_STATE.get("last_ok") is not True:
+            logger.info(
+                "resource watch: observation persisted into %s (observedAt=%s, hash=%s)",
+                B05_LEDGER_FILENAME, result.get("observedAt"),
+                str(result.get("snapshotHash"))[:12],
+            )
+        _B05_WATCH_WRITE_STATE["last_ok"] = True
+        _B05_WATCH_WRITE_STATE["last_reason"] = None
+    else:
+        reason = (
+            result.get("reason") if isinstance(result, dict) else "unexpected_result"
+        )
+        if _B05_WATCH_WRITE_STATE.get("last_ok") is not False or \
+                _B05_WATCH_WRITE_STATE.get("last_reason") != reason:
+            logger.warning(
+                "resource watch: snapshot not persisted (%s); dispatch unaffected",
+                reason,
+            )
+        _B05_WATCH_WRITE_STATE["last_ok"] = False
+        _B05_WATCH_WRITE_STATE["last_reason"] = reason
+    return result
 
 
 def _acquire_singleton_lock(lock_path) -> "tuple[Optional[object], str]":
@@ -160,7 +1387,10 @@ class GatewayKanbanWatchersMixin:
             logger.warning("kanban notifier: kanban_db not importable; notifier disabled")
             return
 
-        TERMINAL_KINDS = ("completed", "blocked", "gave_up", "crashed", "timed_out")
+        TERMINAL_KINDS = (
+            "completed", "blocked", "gave_up", "crashed", "timed_out",
+            "investigation_requested",
+        )
         # Subscriptions are removed only when the task reaches a truly final
         # status (done / archived). We used to also unsub on any terminal
         # event kind (gave_up / crashed / timed_out / blocked), but that
@@ -373,6 +1603,18 @@ class GatewayKanbanWatchersMixin:
                             msg = (
                                 f"⏱ {tag}Kanban {sub['task_id']} timed out "
                                 f"(max_runtime={limit}s); will retry"
+                            )
+                        elif kind == "investigation_requested":
+                            klass = ""
+                            action = ""
+                            if ev.payload:
+                                klass = str(ev.payload.get("class") or "")
+                                action = str(ev.payload.get("nextAction") or "")
+                            msg = (
+                                f"❓ {tag}Kanban {sub['task_id']} unknown exception"
+                                f" — Hermes Bot investigation requested"
+                                f" ({klass or 'UNKNOWN'}"
+                                f"{': ' + action if action else ''})"
                             )
                         else:
                             continue
@@ -678,6 +1920,30 @@ class GatewayKanbanWatchersMixin:
             logger.warning("kanban dispatcher: cannot load config (%s); disabled", exc)
             return
         kanban_cfg = cfg.get("kanban", {}) if isinstance(cfg, dict) else {}
+        # A profile-scoped gateway (e.g. --profile qiniu-conatus holding the
+        # singleton dispatcher lock) sets HERMES_HOME to its own profile dir,
+        # whose config.yaml has no kanban.default_assignees. Reading the host-
+        # global ~/.hermes/config.yaml kanban section (the same single source
+        # used for kanban_home() and the resource ledger) prevents unassigned
+        # ready orders from being marked skipped_unassigned while real pool
+        # capacity sits idle. Never invents a fixed pool or seat count.
+        if not kanban_cfg.get("default_assignees") and not kanban_cfg.get("default_assignee"):
+            try:
+                import yaml as _yaml
+                _global_path = Path.home() / ".hermes" / "config.yaml"
+                _global_cfg = _yaml.safe_load(_global_path.read_text(encoding="utf-8")) or {}
+                _global_kanban = _global_cfg.get("kanban", {}) if isinstance(_global_cfg, dict) else {}
+                if isinstance(_global_kanban, dict) and (
+                    _global_kanban.get("default_assignees") or _global_kanban.get("default_assignee")
+                ):
+                    kanban_cfg = _global_kanban
+                    logger.info(
+                        "kanban dispatcher: using host-global kanban config from %s "
+                        "for default_assignees (profile-scoped HOME has none)",
+                        _global_path,
+                    )
+            except Exception:
+                pass
         if not kanban_cfg.get("dispatch_in_gateway", True):
             logger.info(
                 "kanban dispatcher: disabled via config kanban.dispatch_in_gateway=false"
@@ -689,6 +1955,19 @@ class GatewayKanbanWatchersMixin:
         except Exception:
             logger.warning("kanban dispatcher: kanban_db not importable; dispatcher disabled")
             return
+
+        # Read-only startup attestation. Never replace runtime code at launch.
+        try:
+            import hashlib as _hashlib
+            from pathlib import Path as _Path
+            _actual = _hashlib.sha256(_Path(_kb.__file__).read_bytes()).hexdigest()
+            _expected = (_Path.home() / ".hermes/patches/native-publish-v3.3/runtime.sha256").read_text().strip()
+            if _actual != _expected:
+                logger.error("native publication runtime drift expected=%s actual=%s", _expected, _actual)
+            else:
+                logger.info("native publication runtime verified sha256=%s", _actual)
+        except (OSError, AttributeError, TypeError, ValueError):
+            logger.warning("native publication runtime fingerprint unavailable")
 
         # Single-dispatcher backstop. dispatch_in_gateway defaults to true, so a
         # new profile gateway (or a same-profile restart race) can silently
@@ -725,35 +2004,34 @@ class GatewayKanbanWatchersMixin:
             interval = 60.0
         interval = max(interval, 1.0)  # sanity floor — tighter than this is a footgun
 
-        # Read max_spawn config to limit concurrent kanban tasks
+        # Legacy max_spawn/max_spawn_ceiling values are READ ONLY for
+        # diagnostics. Elastic capacity is computed each tick from real
+        # resource-pool slots, queue+running demand, host headroom, isolation
+        # capacity and distinct write domains; no fixed configured number caps it.
         max_spawn = kanban_cfg.get("max_spawn", None)
         if max_spawn is not None:
-            logger.info(f"kanban dispatcher: max_spawn={max_spawn}")
+            logger.info(
+                "kanban dispatcher: legacy max_spawn=%r observed; ignored as a permanent cap",
+                max_spawn,
+            )
 
-        # Cap the number of simultaneously running tasks so slow workers
-        # (local LLMs, resource-constrained hosts) don't pile up and time
-        # out. When set, the dispatcher skips spawning when the board
-        # already has this many tasks in 'running' status.
-        raw_max_in_progress = kanban_cfg.get("max_in_progress", None)
-        max_in_progress = None
-        if raw_max_in_progress is not None:
-            try:
-                max_in_progress = int(raw_max_in_progress)
-            except (TypeError, ValueError):
-                logger.warning(
-                    "kanban dispatcher: invalid kanban.max_in_progress=%r; ignoring",
-                    raw_max_in_progress,
+        # No fixed seat ceiling and no global WIP gate. Legacy max_spawn,
+        # max_spawn_ceiling and max_in_progress are READ ONLY diagnostics;
+        # every tick capacity is derived from real green resource-pool slots,
+        # queue+running demand, host headroom, isolation capacity and distinct
+        # write domains. This removes the last config-driven arbitrary serial
+        # limits while keeping real supplier/host/write-domain protections.
+        for legacy_key in ("max_spawn_ceiling", "max_in_progress"):
+            legacy_value = kanban_cfg.get(legacy_key, None)
+            if legacy_value is not None:
+                logger.info(
+                    "kanban dispatcher: legacy %s=%r observed; ignored as a "
+                    "permanent cap",
+                    legacy_key,
+                    legacy_value,
                 )
-                max_in_progress = None
-            else:
-                if max_in_progress < 1:
-                    logger.warning(
-                        "kanban dispatcher: kanban.max_in_progress=%r is below 1; ignoring",
-                        raw_max_in_progress,
-                    )
-                    max_in_progress = None
-                else:
-                    logger.info(f"kanban dispatcher: max_in_progress={max_in_progress}")
+        b05_ceiling = None
+        max_in_progress = None
 
         raw_failure_limit = kanban_cfg.get("failure_limit", _kb.DEFAULT_FAILURE_LIMIT)
         try:
@@ -785,47 +2063,46 @@ class GatewayKanbanWatchersMixin:
             )
             stale_timeout_seconds = 0
 
-        # Read kanban.default_assignee — fallback profile for tasks
-        # created without an explicit assignee (e.g. via the dashboard).
-        # When set, the dispatcher applies it to unassigned ready tasks
-        # instead of skipping them indefinitely (#27145). Empty string
-        # (the schema default) means "no fallback, keep skipping" —
-        # backward-compatible with existing installs.
-        default_assignee = (kanban_cfg.get("default_assignee") or "").strip() or None
+        # Read kanban.default_assignee(s) — fallback profile(s) for tasks
+        # created without an explicit assignee. A list distributes work across
+        # profiles with available per-profile capacity (multi-model slots).
+        _da = kanban_cfg.get("default_assignees", kanban_cfg.get("default_assignee"))
+        if isinstance(_da, (list, tuple)):
+            default_assignee = [str(x).strip() for x in _da if str(x).strip()] or None
+        else:
+            default_assignee = (str(_da).strip() if _da else "") or None
         if default_assignee:
             logger.info(
                 "kanban dispatcher: default_assignee=%r (unassigned ready tasks "
-                "will route to this profile)",
+                "will route to this profile/pool)",
                 default_assignee,
             )
 
-        # Read kanban.max_in_progress_per_profile — per-profile concurrency
-        # cap (#21582). When set, no single profile gets more than N
-        # workers running at once, even if the global max_in_progress
-        # would allow it. Prevents one profile's local model / API quota
-        # / browser pool from being overwhelmed by a fan-out.
+        # Legacy kanban.max_in_progress_per_profile is READ ONLY for
+        # diagnostics and is NOT enforced: one model/profile may run multiple
+        # independent Worker/Session slots in parallel, governed by the
+        # real shared-resource pool capacity rather than a fixed per-profile cap.
         raw_per_profile = kanban_cfg.get("max_in_progress_per_profile", None)
         max_in_progress_per_profile = None
         if raw_per_profile is not None:
             try:
-                max_in_progress_per_profile = int(raw_per_profile)
+                _legacy_per_profile_cap = int(raw_per_profile)
             except (TypeError, ValueError):
                 logger.warning(
-                    "kanban dispatcher: invalid kanban.max_in_progress_per_profile=%r; ignoring",
+                    "kanban dispatcher: invalid legacy kanban.max_in_progress_per_profile=%r; ignoring",
                     raw_per_profile,
                 )
-                max_in_progress_per_profile = None
             else:
-                if max_in_progress_per_profile < 1:
+                if _legacy_per_profile_cap < 1:
                     logger.warning(
-                        "kanban dispatcher: kanban.max_in_progress_per_profile=%r is below 1; ignoring",
+                        "kanban dispatcher: legacy kanban.max_in_progress_per_profile=%r is below 1; ignoring",
                         raw_per_profile,
                     )
-                    max_in_progress_per_profile = None
                 else:
                     logger.info(
-                        "kanban dispatcher: max_in_progress_per_profile=%d",
-                        max_in_progress_per_profile,
+                        "kanban dispatcher: legacy max_in_progress_per_profile=%d observed; "
+                        "ignored — same-model/same-profile parallel sessions are allowed",
+                        _legacy_per_profile_cap,
                     )
 
         # Initial delay so the gateway finishes wiring adapters before the
@@ -871,6 +2148,8 @@ class GatewayKanbanWatchersMixin:
                 or "database disk image is malformed" in msg
             )
 
+        _last_dispatch_cap: "Optional[int]" = None
+
         def _tick_once_for_board(slug: str) -> "Optional[object]":
             """Run one dispatch_once for a specific board.
 
@@ -880,6 +2159,7 @@ class GatewayKanbanWatchersMixin:
             opened explicitly so concurrent boards never share a
             connection handle or accidentally claim across each other.
             """
+            nonlocal _last_dispatch_cap
             conn = None
             fingerprint = _board_db_fingerprint(slug)
             disabled_entry = disabled_corrupt_boards.get(slug)
@@ -912,15 +2192,41 @@ class GatewayKanbanWatchersMixin:
                 # re-ran the migration on a second connection, racing
                 # the first. See the matching comment in
                 # `_kanban_notifier_watcher` and issue #21378.
+                # Capacity is re-derived every tick from the fresh resource
+                # ledger, queue+running demand, host CPU/memory/swap/disk
+                # headroom, declared isolation capacity and distinct write
+                # domains. Legacy config max_spawn/max_spawn_ceiling numbers are
+                # NOT a fixed cap; UNKNOWN/STALE evidence holds spawns.
+                _b05_effective, _b05_detail = _b05_dispatch_capacity(
+                    conn, ceiling=None, board=slug, elastic=True
+                )
+                if _b05_detail.get("dispatch_hold"):
+                    _b05_dispatch_max_spawn = 0
+                    _b05_dispatch_mode = "FAIL_CLOSED_LEDGER_HOLD"
+                else:
+                    _b05_dispatch_max_spawn = max(0, int(_b05_effective or 0))
+                    _b05_dispatch_mode = (
+                        "ELASTIC_CAPACITY" if _b05_dispatch_max_spawn > 0
+                        else "ELASTIC_ZERO_SLOTS"
+                    )
+                _last_dispatch_cap = _b05_dispatch_max_spawn
+                _b05_detail["dispatch_mode"] = _b05_dispatch_mode
+                _b05_detail["dispatch_max_spawn"] = _b05_dispatch_max_spawn
+                _b05_detail["configured_legacy_max_spawn"] = max_spawn
+                _b05_detail["configured_legacy_max_spawn_ceiling"] = kanban_cfg.get("max_spawn_ceiling")
+                _b05_detail["legacy_per_profile_cap_applied"] = False
+                _b05_publish_capacity(_b05_detail)
+                _b05_persist_resource_watch(_b05_detail)
                 return _kb.dispatch_once(
                     conn,
                     board=slug,
-                    max_spawn=max_spawn,
+                    max_spawn=_b05_dispatch_max_spawn,
                     max_in_progress=max_in_progress,
                     failure_limit=failure_limit,
                     stale_timeout_seconds=stale_timeout_seconds,
                     default_assignee=default_assignee,
-                    max_in_progress_per_profile=max_in_progress_per_profile,
+                    max_in_progress_per_profile=None,
+                    exclusive_write_domains=True,
                 )
             except sqlite3.DatabaseError as exc:
                 if _is_corrupt_board_db_error(exc):
@@ -1011,6 +2317,45 @@ class GatewayKanbanWatchersMixin:
                             pass
             return False
 
+        def _at_spawn_ceiling() -> bool:
+            """True when every board already runs at the configured cap.
+
+            A full board legitimately spawns 0 workers on a tick. Counting that
+            as a "stuck dispatcher" produced a false alarm every 6 minutes
+            while four siliconflow workers were healthy and the queue was
+            simply waiting for a slot.
+            """
+            cap = (
+                _last_dispatch_cap
+                if isinstance(_last_dispatch_cap, int) and _last_dispatch_cap > 0
+                else None
+            )
+            if cap is None:
+                return False
+            try:
+                boards = _kb.list_boards(include_archived=False)
+            except Exception:
+                boards = [_kb.read_board_metadata(_kb.DEFAULT_BOARD)]
+            for b in boards:
+                slug = b.get("slug") or _kb.DEFAULT_BOARD
+                conn = None
+                try:
+                    conn = _kb.connect(board=slug)
+                    running = int(conn.execute(
+                        "SELECT COUNT(*) FROM tasks WHERE status = 'running'"
+                    ).fetchone()[0])
+                    if running >= cap:
+                        return True
+                except Exception:
+                    continue
+                finally:
+                    if conn is not None:
+                        try:
+                            conn.close()
+                        except Exception:
+                            pass
+            return False
+
         # Auto-decompose: turn fresh triage tasks into ready workgraphs
         # before the dispatcher fans out workers. Gated by
         # ``kanban.auto_decompose`` (default True). Capped by
@@ -1050,6 +2395,8 @@ class GatewayKanbanWatchersMixin:
             successes = 0
             for b in boards:
                 slug = b.get("slug") or _kb.DEFAULT_BOARD
+                if slug == _kb.DEFAULT_BOARD:
+                    continue
                 if attempted >= auto_decompose_per_tick:
                     break
                 # Pin this board for the duration of the call — same
@@ -1149,9 +2496,11 @@ class GatewayKanbanWatchersMixin:
                             res.promoted,
                             len(res.auto_blocked) if hasattr(res.auto_blocked, "__len__") else 0,
                         )
-                # Health telemetry (aggregate across boards)
+                # Health telemetry (aggregate across boards). A queue waiting
+                # for a free slot at the concurrency cap is healthy, not stuck.
                 ready_pending = await asyncio.to_thread(_ready_nonempty)
-                if ready_pending and not any_spawned:
+                at_ceiling = await asyncio.to_thread(_at_spawn_ceiling)
+                if ready_pending and not any_spawned and not at_ceiling:
                     bad_ticks += 1
                 else:
                     bad_ticks = 0

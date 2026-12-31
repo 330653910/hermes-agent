@@ -5928,6 +5928,18 @@ def _gateway_command_inner(args):
 
     # Default to run if no subcommand
     if subcmd is None or subcmd == "run":
+        # Production/test isolation (2026-12-04 incident). A kanban worker
+        # must not be able to start — or replace — the live gateway: the
+        # dispatcher stamps worker lineage into the environment, records
+        # the worker pid in the board DB and hands the worker a workspace
+        # path, and any of those is enough for the guard to refuse.
+        # Supervisors prove themselves with HERMES_GATEWAY_SUPERVISOR=1.
+        try:
+            from hermes_cli.worker_guard import guard_production_gateway
+
+            guard_production_gateway(replace=bool(getattr(args, "replace", False)))
+        except ImportError:  # pragma: no cover - guard is part of the package
+            pass
         if _maybe_redirect_run_to_s6_supervision(args):
             return  # unreachable; execvp doesn't return
         verbose = getattr(args, "verbose", 0)

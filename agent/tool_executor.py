@@ -350,6 +350,11 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
         if _ts_scope_block is not None:
             # Out-of-scope tool_call: reject before hooks/guardrails/dispatch.
             block_result = _ts_scope_block
+            try:
+                from hermes_cli.tool_state import record_tool_denial
+                record_tool_denial(function_name, _ts_scope_block)
+            except Exception:
+                pass
             _emit_terminal_post_tool_call(
                 agent,
                 function_name=function_name,
@@ -380,6 +385,11 @@ def execute_tool_calls_concurrent(agent, assistant_message, messages: list, effe
 
             if block_message is not None:
                 block_result = json.dumps({"error": block_message}, ensure_ascii=False)
+                try:
+                    from hermes_cli.tool_state import record_tool_denial
+                    record_tool_denial(function_name, block_message)
+                except Exception:
+                    pass
                 _emit_terminal_post_tool_call(
                     agent,
                     function_name=function_name,
@@ -869,6 +879,13 @@ def execute_tool_calls_sequential(agent, assistant_message, messages: list, effe
                     api_request_id=getattr(agent, "_current_api_request_id", "") or "",
                     middleware_trace=list(middleware_trace),
                 )
+            except Exception:
+                pass
+
+        if _block_msg is not None:
+            try:
+                from hermes_cli.tool_state import record_tool_denial
+                record_tool_denial(function_name, _block_msg)
             except Exception:
                 pass
 

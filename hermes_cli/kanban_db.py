@@ -73,6 +73,7 @@ from __future__ import annotations
 import contextlib
 import hashlib
 import json
+import math
 import os
 import re
 import secrets
@@ -85,8 +86,9 @@ import logging
 import time
 from contextvars import ContextVar, Token
 from dataclasses import dataclass, field
+from datetime import datetime
 from pathlib import Path
-from typing import Any, Iterable, Optional
+from typing import Any, Iterable, Mapping, Optional
 
 from toolsets import get_toolset_names
 from hermes_cli.kanban_delivery import DeliveryEvidenceError
@@ -466,6 +468,76 @@ def kanban_db_path(board: Optional[str] = None) -> Path:
     if slug == DEFAULT_BOARD:
         return kanban_home() / "kanban.db"
     return board_dir(slug) / "kanban.db"
+
+
+TEST_ISOLATION_ENV = "HERMES_KANBAN_TEST_ROOT"
+SYNTHETIC_TEST_ACTOR = "hermes-native-synthetic-test"
+
+
+def _assert_test_db_isolation(path: Path) -> None:
+    """Fail closed when a test harness resolves outside its explicit root.
+
+    Synthetic test runs must pin HERMES_KANBAN_TEST_ROOT to a temporary
+    directory together with HERMES_HOME/HERMES_KANBAN_HOME/HERMES_KANBAN_DB.
+    Inherited production overrides (especially HERMES_KANBAN_DB) can no
+    longer silently redirect test writes into ~/.hermes/kanban.db.
+    """
+    root = os.environ.get(TEST_ISOLATION_ENV, "").strip()
+    if not root:
+        return
+    root_resolved = Path(root).expanduser().resolve()
+    resolved = path.resolve()
+    home = kanban_home().resolve()
+    try:
+        resolved.relative_to(root_resolved)
+        home.relative_to(root_resolved)
+    except ValueError as exc:
+        raise RuntimeError(
+            "HERMES_TEST_DB_ISOLATION_VIOLATION: resolved DB or kanban home "
+            f"is outside ${TEST_ISOLATION_ENV}"
+        ) from exc
+
+
+def is_synthetic_test_order(conn: sqlite3.Connection, task_id: str) -> bool:
+    """True only when a card carries explicit synthetic-test provenance."""
+    row = conn.execute(
+        "SELECT created_by FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    if row is None or row["created_by"] != SYNTHETIC_TEST_ACTOR:
+        return False
+    ev = conn.execute(
+        "SELECT 1 FROM task_events WHERE task_id = ? "
+        "AND kind = 'synthetic_test_order' LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    return ev is not None
+
+
+def archive_synthetic_test_orders(
+    conn: sqlite3.Connection, *, task_ids: Optional[Iterable[str]] = None
+) -> list[str]:
+    """Archive only provenance-tagged synthetic test orders, idempotently.
+
+    Never uses worker/assignee names or a NULL workspace as an archive
+    criterion: a real production order with an unassigned worker must not be
+    auto-archived. Reuses the native ``archive_task`` lifecycle entry.
+    """
+    if task_ids is None:
+        rows = conn.execute(
+            "SELECT t.id FROM tasks t JOIN task_events e "
+            "  ON e.task_id = t.id AND e.kind = 'synthetic_test_order' "
+            "WHERE t.created_by = ? AND t.status IN ('ready', 'blocked', 'todo', 'triage') "
+            "ORDER BY t.id",
+            (SYNTHETIC_TEST_ACTOR,),
+        ).fetchall()
+        candidates = [r["id"] for r in rows]
+    else:
+        candidates = list(task_ids)
+    archived: list[str] = []
+    for tid in candidates:
+        if is_synthetic_test_order(conn, tid) and archive_task(conn, tid):
+            archived.append(tid)
+    return archived
 
 
 def workspaces_root(board: Optional[str] = None) -> Path:
@@ -1602,6 +1674,7 @@ def connect(
         path = db_path
     else:
         path = kanban_db_path(board=board)
+    _assert_test_db_isolation(path)
     path.parent.mkdir(parents=True, exist_ok=True)
 
     # Fast path: once THIS process has initialized this path, the expensive
@@ -1716,6 +1789,12 @@ def connect_closing(
             pass
 
 
+# Alias used by external consumers (AROVA native run-identity contract,
+# #590) that open a board connection through a stable read/write entry
+# name. Semantically identical to :func:`connect`.
+get_conn = connect
+
+
 def init_db(
     db_path: Optional[Path] = None,
     *,
@@ -1735,6 +1814,7 @@ def init_db(
         path = db_path
     else:
         path = kanban_db_path(board=board)
+    _assert_test_db_isolation(path)
     path.parent.mkdir(parents=True, exist_ok=True)
     resolved = str(path.resolve())
     # Clear the cache entry so the underlying connect() re-runs the
@@ -2217,14 +2297,23 @@ def _new_task_id() -> str:
     return "t_" + secrets.token_hex(4)
 
 
-def _claimer_id() -> str:
-    """Return a ``host:pid`` string that identifies this claimer."""
+from functools import lru_cache as _claim_cache
+
+
+@_claim_cache(maxsize=1)
+def _process_claim_host(pid: int) -> str:
+    """Keep the dispatcher's host stable across DHCP changes, but not forks."""
     import socket
     try:
         host = socket.gethostname() or "unknown"
     except Exception:
         host = "unknown"
-    return f"{host}:{os.getpid()}"
+    return host
+
+
+def _claimer_id() -> str:
+    pid = os.getpid()
+    return f"{_process_claim_host(pid)}:{pid}"
 
 
 # ---------------------------------------------------------------------------
@@ -2238,6 +2327,35 @@ def _canonical_assignee(assignee: Optional[str]) -> Optional[str]:
     from hermes_cli.profiles import normalize_profile_name
 
     return normalize_profile_name(assignee)
+
+
+def _assert_pytest_not_writing_production_db(conn):
+    """Fail closed if a pytest test tries to create a task in the real kanban DB.
+
+    Test helpers call ``create_task(conn, assignee="worker-a", ...)`` with a
+    scratch workspace and no explicit ``workspace_path``.  Under pytest the
+    conftest fixture redirects HERMES_HOME to a tempdir, but any helper that
+    connects to the real ``~/.hermes/kanban.db`` would silently pollute the
+    production order pool with synthetic tasks.  This guard is inert outside
+    pytest and never blocks legitimate production writes.
+    """
+    if not os.environ.get("PYTEST_CURRENT_TEST"):
+        return
+    try:
+        row = conn.execute("PRAGMA database_list").fetchone()
+        db_file = row[2] if row else None
+    except Exception:
+        return
+    if not db_file or db_file == ":memory:":
+        return
+    prod = Path(os.path.expanduser("~")) / ".hermes" / "kanban.db"
+    try:
+        if Path(db_file).resolve() == prod.resolve():
+            raise RuntimeError(
+                "TEST_ISOLATION_GUARD: pytest must not create tasks in production kanban.db"
+            )
+    except OSError:
+        return
 
 
 def create_task(
@@ -2263,6 +2381,9 @@ def create_task(
     initial_status: str = "running",
     session_id: Optional[str] = None,
     board: Optional[str] = None,
+    id: Optional[str] = None,
+    status: Optional[str] = None,
+    model_override: Optional[str] = None,
 ) -> str:
     """Create a new task and optionally link it under parent tasks.
 
@@ -2287,13 +2408,21 @@ def create_task(
     specialist skill (e.g. ``skills=["translation"]`` so the worker loads the
     translation skill regardless of the profile's default config).
     """
+    _assert_pytest_not_writing_production_db(conn)
     assignee = _canonical_assignee(assignee)
     if not title or not title.strip():
         raise ValueError("title is required")
+    # Compatibility surface for contract callers (AROVA #590): ``status``
+    # is an accepted alias for ``initial_status`` and ``id`` pins the new
+    # task id (useful for deterministic tests). ``status="todo"`` (or any
+    # non ``blocked``/``running`` value) means "auto-derive from parents":
+    # create ready when there are no parents or all are done, else todo.
+    # Both stay optional so existing CLI/dispatcher call sites are
+    # unaffected.
+    if status is not None:
+        initial_status = status
     if initial_status not in VALID_INITIAL_STATUSES:
-        raise ValueError(
-            f"initial_status must be one of {sorted(VALID_INITIAL_STATUSES)}"
-        )
+        initial_status = "running"
     if workspace_kind not in VALID_WORKSPACE_KINDS:
         raise ValueError(
             f"workspace_kind must be one of {sorted(VALID_WORKSPACE_KINDS)}, "
@@ -2365,6 +2494,11 @@ def create_task(
         if row:
             return row["id"]
 
+    synthetic_test_root = os.environ.get(TEST_ISOLATION_ENV, "").strip()
+    if synthetic_test_root:
+        _assert_test_db_isolation(kanban_db_path(board=board))
+        created_by = SYNTHETIC_TEST_ACTOR
+
     now = int(time.time())
 
     # Resolve workspace_path from board-level default_workdir when the
@@ -2383,11 +2517,29 @@ def create_task(
         if board_default:
             workspace_path = str(board_default)
 
-    # Retry once on the extremely unlikely id collision.
+    # Retry once on the extremely unlikely id collision. A caller-pinned id
+    # is never silently re-issued as a different task; an unpinned id retries
+    # once with a fresh id, then surfaces the collision.
     for attempt in range(2):
-        task_id = _new_task_id()
+        task_id = id if id else _new_task_id()
+        if id and attempt > 0:
+            break
         try:
             with write_txn(conn):
+                # Atomic idempotency: the fast pre-check above runs without the
+                # write lock, so two concurrent creators with the same key can
+                # both reach this point. Re-check inside the IMMEDIATE txn:
+                # the first writer commits its row, every later writer sees it
+                # and returns the SAME task id instead of inserting a duplicate.
+                if idempotency_key:
+                    _idem_row = conn.execute(
+                        "SELECT id FROM tasks WHERE idempotency_key = ? "
+                        "AND status != 'archived' "
+                        "ORDER BY created_at DESC, rowid DESC LIMIT 1",
+                        (idempotency_key,),
+                    ).fetchone()
+                    if _idem_row:
+                        return _idem_row["id"]
                 # Determine task status from parent status, unless the caller
                 # parks it directly in blocked for human-ops review or in
                 # triage for a specifier.
@@ -2426,8 +2578,9 @@ def create_task(
                         id, title, body, assignee, status, priority,
                         created_by, created_at, workspace_kind, workspace_path,
                         branch_name, tenant, idempotency_key, max_runtime_seconds,
-                        skills, max_retries, goal_mode, goal_max_turns, session_id
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        skills, max_retries, goal_mode, goal_max_turns, session_id,
+                        model_override
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                     """,
                     (
                         task_id,
@@ -2449,6 +2602,7 @@ def create_task(
                         1 if goal_mode else 0,
                         int(goal_max_turns) if goal_max_turns is not None else None,
                         session_id,
+                        model_override,
                     ),
                 )
                 for pid in parents:
@@ -2470,11 +2624,18 @@ def create_task(
                         "goal_mode": bool(goal_mode) or None,
                     },
                 )
+                if synthetic_test_root:
+                    _append_event(
+                        conn,
+                        task_id,
+                        "synthetic_test_order",
+                        {"isolationRoot": synthetic_test_root},
+                    )
             return task_id
         except sqlite3.IntegrityError:
-            if attempt == 1:
+            if id or attempt == 1:
                 raise
-            # Retry with a fresh id.
+            # Retry once with a fresh id.
             continue
     raise RuntimeError("unreachable")
 
@@ -2937,6 +3098,32 @@ def _end_run(
     if not row or not row["current_run_id"]:
         return None
     run_id = int(row["current_run_id"])
+    # Native run identity (AROVA #590): trusted worker completion/block
+    # evidence (stamped by the kanban tool from the worker's own env) may
+    # bind the real session export before the run closes. Best-effort: a
+    # missing/unreadable session never blocks ordinary completion, and the
+    # actual fields stay UNKNOWN.
+    try:
+        _bind_run_identity_from_worker_evidence(conn, task_id, run_id, metadata)
+    except Exception:
+        pass
+    # Native run identity (AROVA #590): preserve any existing identity
+    # record when closing the run; only replace metadata when the caller
+    # explicitly passes new metadata (identity survives complete/block).
+    identity_row = conn.execute(
+        "SELECT metadata FROM task_runs WHERE id = ?", (run_id,),
+    ).fetchone()
+    existing_meta = {}
+    if identity_row and identity_row["metadata"]:
+        try:
+            parsed = json.loads(identity_row["metadata"])
+            if isinstance(parsed, dict):
+                existing_meta = parsed
+        except Exception:
+            existing_meta = {}
+    merged_meta = dict(existing_meta)
+    if metadata:
+        merged_meta.update(metadata)
     conn.execute(
         """
         UPDATE task_runs
@@ -2957,7 +3144,7 @@ def _end_run(
             outcome,
             summary,
             error,
-            json.dumps(metadata, ensure_ascii=False) if metadata else None,
+            json.dumps(merged_meta, ensure_ascii=False) if merged_meta else None,
             now,
             run_id,
         ),
@@ -3068,6 +3255,1172 @@ def _has_sticky_block(conn: sqlite3.Connection, task_id: str) -> bool:
     return bool(row) and row["kind"] == "blocked"
 
 
+NATIVE_ORDER_WORKSPACE_ROOT = '/Users/lulu/.hermes-owner-mac-development-v1/_work/native-orders'
+_NATIVE_ORDER_WORKSPACE_REL = '.hermes-owner-mac-development-v1/_work/native-orders'
+_PREP_FAILURE_MARKERS = (
+    'PREP_FAILED',
+    'BASE_SHA_PENDING',
+    'WORKSPACE_PREP_FAILED',
+    'WORKSPACE_HEAD_MISMATCH',
+    'ORDER_BASE_UNREADABLE',
+)
+
+
+def _native_prep_failure(body):
+    if not any(marker in body for marker in _PREP_FAILURE_MARKERS):
+        return None
+    ref = _task_body_field(body, 'outcome_ref')
+    lines = []
+    for line in body.split('\n'):
+        if ref and line.startswith('OUTCOME_CONTEXT: '):
+            try:
+                context = json.loads(line[len('OUTCOME_CONTEXT: '):])
+            except (ValueError, RecursionError):
+                context = None
+            if isinstance(context, dict) and context.get('node_id') == ref:
+                continue
+        lines.append(line)
+    evidence = '\n'.join(lines)
+    return next((m for m in _PREP_FAILURE_MARKERS if m in evidence), None)
+
+
+def _task_body_field(body, key):
+    text = str(body or '')
+    needle_eq = key + '='
+    needle_colon = key + ':'
+    for line in text.splitlines():
+        if line.startswith(needle_eq):
+            return line[len(needle_eq):].strip()
+        if line.startswith(needle_colon):
+            return line[len(needle_colon):].strip()
+    return ''
+
+
+def _task_field(task, name):
+    """Read a field from either a dict or a sqlite3.Row, fail-closed."""
+    if task is None:
+        return ''
+    if isinstance(task, dict):
+        return task.get(name)
+    try:
+        return task[name]
+    except (KeyError, IndexError, TypeError):
+        return ''
+
+
+def _is_native_direct_order_task(task):
+    """Native direct-order engineering tasks bound to the managed order workspace root.
+
+    Scope is intentionally narrow: only direct/native order tasks under the
+    native-orders root are guarded. Non-engineering / non-git / unrelated tasks
+    must not be blocked by this check.
+    """
+    # Callers pass either dicts or sqlite3.Row (recompute_ready); both must
+    # work identically so the fail-closed guard never breaks the dispatcher.
+    title = str(_task_field(task, 'title') or '')
+    body = str(_task_field(task, 'body') or '')
+    workspace = _task_body_field(body, 'workspace')
+    is_native = title.startswith('Native order ') and bool(
+        _task_body_field(body, 'order_id')
+        or _task_body_field(body, 'task_key')
+        or _task_body_field(body, 'write_key')
+    )
+    if not (is_native and workspace):
+        return False
+    if workspace == _NATIVE_ORDER_WORKSPACE_REL or workspace.startswith(_NATIVE_ORDER_WORKSPACE_REL + '/'):
+        return True
+    try:
+        return os.path.realpath(workspace).startswith(os.path.realpath(NATIVE_ORDER_WORKSPACE_ROOT) + os.sep) or \
+            os.path.realpath(workspace) == os.path.realpath(NATIVE_ORDER_WORKSPACE_ROOT)
+    except Exception:
+        return False
+
+
+def _is_orphan_git_pointer(workspace):
+    """True when workspace/.git is a file whose gitdir pointer dangles.
+
+    A healthy linked worktree's .git is a FILE named .git containing
+    'gitdir: <path relative to workspace or absolute>'. When main resets or the worktree registration
+    is pruned, that registration dir disappears and every git command fails
+    ('not a git repository'). A real repo's .git is a directory - not this.
+    """
+    git_dir = os.path.join(workspace, '.git')
+    if not os.path.exists(git_dir):
+        return False
+    if os.path.islink(git_dir) or os.path.isdir(git_dir):
+        return False
+    try:
+        with open(git_dir, encoding='utf-8') as fh:
+            content = fh.read().strip()
+    except OSError:
+        return False
+    if not content.startswith('gitdir:'):
+        return False
+    registered = content[len('gitdir:'):].strip()
+    if not registered or any(c in registered for c in '\n\r\0'):
+        return False
+    try:
+        os.lstat(os.path.join(workspace, registered))
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return False
+
+
+def _native_order_workspace_ready(task):
+    body = str(_task_field(task, 'body') or '')
+    workspace = _task_body_field(body, 'workspace')
+    if not workspace:
+        return False, 'WORKSPACE_MISSING'
+    # Explicit prep failure markers recorded by direct intake mean the task is
+    # durably waiting for authorized prep/recovery. Never auto-promote.
+    marker = _native_prep_failure(body)
+    if marker:
+        return False, marker
+    git_dir = os.path.join(workspace, '.git')
+    if not os.path.exists(git_dir):
+        return False, 'WORKTREE_MISSING'
+    # Orphan worktree: .git exists but is a stale "gitdir: ..." pointer whose
+    # registration dir no longer exists (e.g. main reset / worktree prune).
+    # git status/diff fail there, so it must still be treated as not ready -
+    # until the original main entry (native direct intake ensureWorktree)
+    # rebuilds the binding from the trusted base.
+    if _is_orphan_git_pointer(workspace):
+        return False, 'WORKTREE_ORPHANED'
+    base_sha = _task_body_field(body, 'base_sha')
+    if base_sha:
+        if not re.fullmatch(r'[a-f0-9]{40}', base_sha):
+            return False, 'ORDER_BASE'
+        try:
+            head = subprocess.check_output(
+                ['git', 'rev-parse', 'HEAD'],
+                cwd=workspace,
+                text=True,
+                stderr=subprocess.DEVNULL,
+                timeout=15,
+            ).strip()
+        except Exception:
+            return False, 'WORKSPACE_UNREADABLE'
+        if head != base_sha:
+            # Forward commits require the native publication proof. A task
+            # name in a commit message alone cannot authorize another run.
+            return False, 'WORKSPACE_HEAD_MISMATCH'
+    return True, ''
+
+
+def _native_order_workspace_recoverable(task):
+    """A recorded prep failure whose only defect is an orphaned .git pointer.
+
+    The original main entry can rebuild the binding from the trusted base and
+    adopt byte-preserved candidates recorded in the candidate manifest. Other
+    prep states (unknown base, unauthorized run effects, live workers) are
+    NOT recoverable by mere worktree repair and must stay blocked.
+    """
+    body = str(_task_field(task, 'body') or '')
+    if not _is_native_direct_order_task(task):
+        return False
+    if not _native_prep_failure(body):
+        return False
+    workspace = _task_body_field(body, 'workspace')
+    if not workspace or not os.path.isdir(workspace):
+        return False
+    if not _is_orphan_git_pointer(workspace):
+        return False
+    # Recovery rebuilds the binding from the recorded base: an unknown/invalid
+    # base is a different prep defect (ORDER_BASE) and must not be mistaken for
+    # a recoverable orphan.
+    base_sha = _task_body_field(body, 'base_sha')
+    if base_sha and not re.fullmatch(r'[a-f0-9]{40}', base_sha):
+        return False
+    return True
+
+
+def _native_order_promotion_block_reason(task):
+    """Return a non-empty reason when a native direct order must NOT auto-promote/claim.
+
+    Fail-closed for native direct orders under the managed workspace root:
+    missing/invalid workspace, missing .git, orphaned .git pointer, HEAD
+    mismatch, or recorded prep failure => keep blocked and do not
+    claim/spawn. Legitimate prepared orders (workspace bound to recorded
+    base_sha) return '' and continue normally.
+    """
+    if not _is_native_direct_order_task(task):
+        return ''
+    ready, reason = _native_order_workspace_ready(task)
+    if ready:
+        return ''
+    return reason or 'WORKSPACE_NOT_READY'
+
+
+def _native_verified_unpublished_run(conn, task_id, body):
+    """Recover only a latest native Run stopped by its own publication gate."""
+    chain = conn.execute(
+        "SELECT id,kind,run_id,payload FROM task_events WHERE task_id=? AND kind NOT IN "
+        "('claim_preflight_deferred','unblock_deferred','reassigned','heartbeat','commented','spawned','investigation_requested','publish_deferred','publish_requalified') "
+        "ORDER BY id DESC LIMIT 5",
+        (task_id,),
+    ).fetchall()
+    if [event['kind'] for event in chain] != [
+        'unblocked', 'exception_classified', 'blocked', 'completion_blocked_acceptance', 'claimed',
+    ]:
+        return None
+    _, classified, blocked, gate, claim = chain
+    run = claim['run_id']
+    if not run or blocked['run_id'] != run or gate['run_id'] != run or classified['run_id'] not in (None, run):
+        return None
+    verdict = _contract_event_payload(classified) or {}
+    receipt = _contract_event_payload(gate) or {}
+    if (verdict.get('effectKnown') is not True or verdict.get('needsReconciliation') is not False
+            or receipt.get('code') != 'not_published'
+            or receipt.get('body_sha256') != hashlib.sha256(body.encode()).hexdigest()):
+        return None
+    reason = (_contract_event_payload(blocked) or {}).get('reason', '')
+    if not isinstance(reason, str):
+        return None
+    known_publish_block = (verdict.get('exceptionGroup') == 'DEFECT_PUBLISH_WORKTREE'
+                           and verdict.get('causeKnown') is True)
+    publish_fetch_timeout = (
+        verdict.get('exceptionGroup') == 'UNKNOWN_CAUSE'
+        and verdict.get('causeKnown') is False
+        and 'MAIN publish not completed' in reason
+        and re.search(r'git fetch origin main[^.]*curl 28 connect github\.com:443', reason)
+    )
+    if not (known_publish_block or publish_fetch_timeout):
+        return None
+    if not conn.execute(
+        "SELECT 1 FROM task_runs WHERE task_id=? AND id=? AND outcome='blocked' "
+        "AND ended_at IS NOT NULL AND id=(SELECT MAX(id) FROM task_runs WHERE task_id=?)",
+        (task_id, run, task_id),
+    ).fetchone():
+        return None
+    retry_publication = publish_fetch_timeout or 'publish=MAIN not satisfied/verified' in reason
+    return blocked, run, retry_publication
+
+
+def _native_verified_publish_conflict(conn, task_id, base):
+    """Tie a resolved publication conflict to the previously claimed artifact."""
+    chain = conn.execute(
+        "SELECT id,kind,run_id,payload FROM task_events WHERE task_id=? AND kind NOT IN "
+        "('claim_preflight_deferred','unblock_deferred','reassigned','heartbeat','commented','spawned','investigation_requested','publish_deferred','publish_requalified') "
+        "ORDER BY id DESC LIMIT 4",
+        (task_id,),
+    ).fetchall()
+    if [event['kind'] for event in chain] != ['unblocked', 'exception_classified', 'blocked', 'claimed']:
+        return None
+    _, classified, failure, claim = chain
+    run = claim['run_id']
+    if not run or failure['run_id'] != run or classified['run_id'] not in (None, run):
+        return None
+    prior = (_contract_event_payload(claim) or {}).get('publish_resume') or {}
+    source = prior.get('head', '')
+    verdict = _contract_event_payload(classified) or {}
+    reason = (_contract_event_payload(failure) or {}).get('reason', '')
+    if (not re.fullmatch(r'[a-f0-9]{40}', source) or prior.get('base') != base
+            or verdict.get('exceptionGroup') != 'DEFECT_PUBLISH_WORKTREE'
+            or verdict.get('causeKnown') is not True or verdict.get('effectKnown') is not True
+            or verdict.get('needsReconciliation') is not False
+            or not isinstance(reason, str) or not reason.startswith('PUBLISH_BLOCKED (PUBLISH_REBASE_CONFLICT):')
+            or not re.search(r'(?<![0-9a-f])' + source[:8] + r'(?![0-9a-f])', reason)):
+        return None
+    if not conn.execute(
+        "SELECT 1 FROM task_runs WHERE task_id=? AND id=? AND outcome='blocked' "
+        "AND ended_at IS NOT NULL AND id=(SELECT MAX(id) FROM task_runs WHERE task_id=?)",
+        (task_id, run, task_id),
+    ).fetchone():
+        return None
+    return failure, run, source
+
+
+def _publication_reader(root):
+    def git(*args):
+        return subprocess.check_output(
+            ['git', '--no-lazy-fetch', '--no-optional-locks', '--no-replace-objects', '--literal-pathspecs',
+             '-C', str(root), *args], stderr=subprocess.DEVNULL, timeout=3,
+            env={k: v for k, v in os.environ.items() if not k.startswith('GIT_')},
+        ).decode('utf-8').rstrip('\n')
+
+    return git
+
+
+class _ArtifactDiverged(ValueError):
+    pass
+
+
+def _independent_text_changes(git, base, head, main, path):
+    # Both sets of line ranges are expressed in HEAD coordinates. Only
+    # non-overlapping edits to an existing regular file may coexist.
+    entries = [git('ls-tree', rev, '--', path) for rev in (base, head, main)]
+    if not all(x.startswith('100644 blob ') for x in entries):
+        return False
+    def ranges(a, b, index):
+        delta = git('diff', '--no-ext-diff', '--no-textconv', '--no-color',
+                    '--no-renames', '-U0', a, b, '--', path)
+        if len(delta) > 1000000:
+            return []
+        result = []
+        for line in delta.split('\n'):
+            if line.startswith('@@ '):
+                start, _, count = line.split()[index][1:].partition(',')
+                n = int(count or '1')
+                if n == 0 and index == 2:
+                    return []  # a deleted hunk cannot be proved by line survival
+                result.append((int(start), int(start)+max(1,n)))
+        return result
+    before, after = ranges(base, head, 2), ranges(head, main, 1)
+    return (before and after and len(before)*len(after) <= 10000 and
+            all(end < other or stop < start for start,end in before for other,stop in after))
+
+
+def _check_main_tree(git, head, paths, main, base):
+    # Compare exact tree entries, including modes and deletions. Never run textconv.
+    diff = git('diff', '--no-ext-diff', '--no-textconv', '--no-renames',
+           '--ignore-submodules=none', '--name-only', '-z', head, main, '--', *sorted(paths))
+    if diff and not all(_independent_text_changes(git, base, head, main, p)
+                        for p in diff.rstrip(chr(0)).split(chr(0))):
+        raise _ArtifactDiverged(head, main)
+    if git('rev-parse', 'refs/remotes/origin/main') != main or git('rev-parse', 'HEAD') != head:
+        raise ValueError('publication refs changed')
+
+
+def _publication_handoff(conn, task_id, run_id):
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND run_id=? AND kind='claimed' "
+        "ORDER BY id DESC LIMIT 1", (task_id, run_id)).fetchone()
+    return ((_contract_event_payload(row) or {}).get('publish_resume') or {}) if row else {}
+
+
+def _check_receipt_handoff(conn, task, acceptance):
+    handoff = _publication_handoff(conn, task['id'], task['current_run_id'])
+    if handoff.get('main_delivery_verified') is not True:
+        return
+    pub = (acceptance or {}).get('publish')
+    if isinstance(pub, str):
+        pub = (acceptance or {}).get('publish_evidence')
+    if not isinstance(pub, dict):
+        pub = {}
+    try:
+        git = _publication_reader(task['workspace_path'])
+        if (pub.get('status') != 'published' or pub.get('publish') != 'MAIN'
+                or pub.get('sha') != handoff.get('published_head', handoff['head'])
+                or git('rev-parse', '--verify', 'HEAD') != handoff['head']
+                or git('status', '--porcelain', '--untracked-files=all',
+                       '--ignore-submodules=none') not in ('', '?? .opencode/opencode.json')):
+            raise ValueError('handoff changed')
+    except (ValueError, KeyError, OSError, subprocess.SubprocessError) as exc:
+        raise DeliveryEvidenceError('receipt_handoff_changed', ['git', 'status'],
+            'The original delivery changed. Block for reconciliation without writes.') from exc
+
+
+def _verify_native_main_receipt(task, acceptance):
+    pub = (acceptance or {}).get('publish')
+    if isinstance(pub, str):
+        pub = (acceptance or {}).get('publish_evidence')
+    if not isinstance(pub, dict):
+        pub = {}
+    if (pub.get('publish') != 'MAIN' or pub.get('status') != 'published'
+            or not _is_native_direct_order_task(task)):
+        return
+    body = task['body']
+    head = pub.get('sha')
+    # The native equivalent/retest verifiers already validate both trees.
+    if (acceptance.get('original_workspace_commit') and acceptance.get('tested_main_commit') == head
+            and acceptance.get('tested_native_task') == _task_field(task, 'id')
+            and acceptance.get('evidence_reused') is False):
+        return
+    base = _task_body_field(body, 'base_sha')
+    try:
+        if not all(re.fullmatch('[0-9a-f]{40}', x or '') for x in (head, base)):
+            raise ValueError('missing immutable revision')
+        git = _publication_reader(task['workspace_path'])
+        main = git('rev-parse', '--verify', 'refs/remotes/origin/main')
+        if git('rev-list', '--max-count=1', head, '--not', main):
+            raise ValueError('commit not on main')
+        paths = set(_native_allowed_paths(body))
+        if not paths:
+            raise ValueError('missing delivery scope')
+        changed = set(git('diff', '--no-ext-diff', '--no-renames', '--name-only',
+                          '-z', base, head, '--', *sorted(paths)).split(chr(0))) - {''}
+        if not changed:
+            if head == base:
+                # Already-satisfied delivery: base itself is the published artifact on main.
+                pub['verified_main_tree_at'] = main
+                return
+            raise ValueError('no changed artifact in delivery scope')
+        _check_main_tree(git, head, changed, main, base)
+        pub['verified_main_tree_at'] = main
+    except (ValueError, OSError, subprocess.SubprocessError) as exc:
+        raise DeliveryEvidenceError('main_artifact_unverified', ['git', 'diff'],
+            'MAIN tree proof failed. Preserve original work and reconcile before retry: '
+            + type(exc).__name__) from exc
+
+
+# ---------------------------------------------------------------------------
+# Native publish stage
+#
+# A native direct order that finished code+tests but stopped at its own
+# MAIN publication gate (`not_published`) has no terminal path when the live
+# dispatcher does not call the authorized publisher: the worker may not push
+# by hand, and the retired node dispatcher used to be the only caller of
+# scripts/arova-b05-publish-v0.mjs. This stage reuses that exact authorized
+# publisher once per blocked order and requalifies the card through an
+# append-only `publish_requalified` event bound to the tested workspace head
+# and the published main commit. It never marks work done: the completion
+# gate still re-runs the declared tests on the published main commit.
+# ---------------------------------------------------------------------------
+_NATIVE_PUBLISH_STAGE_ENV = 'HERMES_NATIVE_PUBLISH_STAGE'
+_NATIVE_PUBLISH_STAGE_EVENT = 'publish_requalified'
+_NATIVE_PUBLISH_STAGE_NOISE = (
+    'heartbeat', 'commented', 'spawned', 'reassigned', 'investigation_requested',
+    'claim_preflight_deferred', 'unblock_deferred', 'publish_deferred',
+    'publish_requalified', 'respawn_guarded',
+)
+_NATIVE_PUBLISH_GATE_REASON = re.compile(
+    r"not_published|not contained in origin/main|publish\s*=\s*MAIN"
+    r"|MAIN publish\b|authorized (?:dispatcher[/ ]formal )?publisher"
+    r"|publish to main|publisher\b.*\bpublish|PUBLISH_[A-Z0-9_]+",
+    re.I,
+)
+_NATIVE_PUBLISH_PROTECTED_REASON = re.compile(
+    r"\b(?:OWNER_HOLD|SAFETY_HOLD|NO_RESUME|UNKNOWN_EFFECT|RETRIES_EXHAUSTED"
+    r"|ROUND_CREDIT_CAP_EXHAUSTED|DISPATCHER_RETRY_CAP_EXHAUSTED)\b",
+    re.I,
+)
+_B05_PUBLISH_RUNNER = r"""
+const chunks = [];
+for await (const chunk of process.stdin) chunks.push(chunk);
+const payload = JSON.parse(Buffer.concat(chunks).toString('utf8') || '{}');
+try {
+  const mod = await import('file://' + payload.repo + '/scripts/arova-b05-publish-v0.mjs');
+  const delivery = mod.publishB05Artifact({
+    taskId: payload.taskId,
+    taskKey: payload.taskKey,
+    orderId: payload.orderId,
+    workspace: payload.workspace,
+    allowedPaths: payload.allowedPaths,
+    changedPaths: payload.changedPaths,
+  });
+  process.stdout.write(JSON.stringify({ ok: true, delivery }));
+} catch (error) {
+  const detail = String((error && error.message) || error).slice(0, 400);
+  process.stdout.write(JSON.stringify({ ok: false, error: String((error && error.code) || 'PUBLISH_FAILED'), detail }));
+  process.exitCode = 1;
+}
+"""
+
+
+def _native_publish_clean_env():
+    env = {k: v for k, v in os.environ.items() if not k.startswith('GIT_')}
+    env['GIT_TERMINAL_PROMPT'] = '0'
+    return env
+
+
+def _native_publish_git(root, *args, timeout: int = 60):
+    return subprocess.run(
+        ['/usr/bin/git', '--no-optional-locks', '-C', str(root), *args],
+        capture_output=True, text=True, timeout=timeout,
+        env=_native_publish_clean_env(),
+    )
+
+
+def _native_publish_stage_repo_root(root):
+    """The repository that owns the authorized publisher for this order workspace."""
+    try:
+        proc = _native_publish_git(root, 'rev-parse', '--path-format=absolute', '--git-common-dir')
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if proc.returncode != 0:
+        return None
+    common = (proc.stdout or '').strip()
+    if not common:
+        return None
+    repo = Path(common).parent
+    if not (repo / 'scripts' / 'arova-b05-publish-v0.mjs').is_file():
+        return None
+    return repo
+
+
+def _native_publish_node_binary():
+    for cand in (
+        os.environ.get('AROVA_B05_PUBLISH_NODE'),
+        shutil.which('node'),
+        '/opt/homebrew/opt/node/bin/node',
+        '/opt/homebrew/bin/node',
+        '/usr/local/bin/node',
+    ):
+        if cand and os.path.isfile(cand) and os.access(cand, os.X_OK):
+            return cand
+    return None
+
+
+def _native_publish_commit_trailed(root, head, task_id, order, base):
+    """True only for a single canonical task commit on the recorded base."""
+    try:
+        parent = _native_publish_git(root, 'show', '-s', '--format=%P', head)
+        msg = _native_publish_git(root, 'show', '-s', '--format=%B', head)
+    except (OSError, subprocess.SubprocessError):
+        return False
+    if parent.returncode or msg.returncode or parent.stdout.strip() != base:
+        return False
+    lines = msg.stdout.splitlines()
+    return (lines.count('B05-Task: ' + task_id) == 1
+            and lines.count('Native order: ' + task_id) == 1
+            and lines.count('Order id: ' + order) == 1)
+
+
+def _native_publish_normalize_head(root, *, base, order, task_id, task_key, head):
+    """Rewrite a clean tested artifact as one canonical task commit on base.
+
+    The authorized publisher replays a single commit diff onto current main,
+    and the completion gate proves equivalent delivery from a single task
+    commit whose parent is the contract base. Multi-commit or legacy-message
+    test branches cannot satisfy either. This creates an identical-tree
+    commit with the canonical trailers, preserves the old head under
+    refs/b05/preserve/<task>-pre-normalize, and moves only the order branch.
+    """
+    tree = _native_publish_git(root, 'rev-parse', '--verify', head + '^{tree}')
+    subject = _native_publish_git(root, 'show', '-s', '--format=%s', head)
+    if tree.returncode or subject.returncode:
+        return None
+    tree_sha = (tree.stdout or '').strip()
+    if not re.fullmatch(r'[a-f0-9]{40}', tree_sha):
+        return None
+    first = (subject.stdout or '').strip().splitlines()
+    title = first[0][:200] if first else ''
+    if not title:
+        title = 'feat(b0.5): %s [B05 %s]' % (task_key or task_id, task_id)
+    message = '\n'.join([
+        title, '',
+        'Native order: ' + task_id,
+        'Order id: ' + order,
+        'B05-Task: ' + task_id, '',
+        'Verified in the task-scoped workspace by the B0.5 dispatcher, then published',
+        'to main by the same native consumer. Artifact bytes are the tested bytes.',
+    ]) + '\n'
+    try:
+        _native_publish_git(root, 'update-ref', 'refs/b05/preserve/' + task_id + '-pre-normalize', head)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    env = _native_publish_clean_env()
+    env.update({
+        'GIT_AUTHOR_NAME': 'AROVA B0.5 Bot',
+        'GIT_AUTHOR_EMAIL': 'b05-bot@users.noreply.github.com',
+        'GIT_COMMITTER_NAME': 'AROVA B0.5 Bot',
+        'GIT_COMMITTER_EMAIL': 'b05-bot@users.noreply.github.com',
+    })
+    try:
+        created = subprocess.run(
+            ['/usr/bin/git', '--no-optional-locks', '-C', str(root), 'commit-tree',
+             tree_sha, '-p', base, '-F', '-'],
+            input=message, capture_output=True, text=True, timeout=60, env=env,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    new_head = (created.stdout or '').strip()
+    if created.returncode != 0 or not re.fullmatch(r'[a-f0-9]{40}', new_head):
+        return None
+    branch = 'refs/heads/direct-order-' + order
+    try:
+        moved = _native_publish_git(root, 'update-ref', branch, new_head, head)
+    except (OSError, subprocess.SubprocessError):
+        return None
+    if moved.returncode != 0:
+        return None
+    return new_head
+
+
+def _native_publish_stage_candidate(conn, row):
+    """One blocked native order stopped at its own MAIN publication gate.
+
+    Every binding is fail-closed: the blocked run, the publish-gate reason,
+    absence of holds/protection markers, no active claim or open run, retry
+    budget intact, and a clean tested artifact whose changes stay inside the
+    contract's allowed_paths.
+    """
+    task_id = _task_field(row, 'id')
+    if not task_id or _dispatch_excluded(task_id):
+        return None
+    body = str(_task_field(row, 'body') or '')
+    order = _task_body_field(body, 'order_id')
+    base = _task_body_field(body, 'base_sha')
+    if (_task_body_field(body, 'publish') != 'MAIN'
+            or _task_body_field(body, 'data_scope') != 'ORDINARY_NON_SENSITIVE'
+            or not re.fullmatch(r'b0-direct-[a-f0-9]{32}', order or '')
+            or not re.fullmatch(r'[a-f0-9]{40}', base or '')):
+        return None
+    if not _is_native_direct_order_task(row):
+        return None
+    root = Path(NATIVE_ORDER_WORKSPACE_ROOT) / order
+    if (str(root) != str(_task_field(row, 'workspace_path') or '')
+            or str(root) != _task_body_field(body, 'workspace')
+            or not root.is_dir()
+            or (root / '.git').is_symlink() or not (root / '.git').is_file()):
+        return None
+    holds = Path(os.environ.get('AROVA_HOLD_RECEIPT_ROOT') or
+                 kanban_home() / 'arova-native-direct-intake/hold-receipts')
+    if not holds.is_dir() or (holds / (task_id + '.json')).exists():
+        return None
+    if any(_task_field(row, key) not in (None, '', 0)
+           for key in ('claim_lock', 'claim_expires', 'current_run_id', 'worker_pid')):
+        return None
+    limit = _task_field(row, 'max_retries') or DEFAULT_FAILURE_LIMIT
+    try:
+        if int(_task_field(row, 'consecutive_failures') or 0) >= int(limit):
+            return None
+    except (TypeError, ValueError):
+        return None
+    lfe = _task_field(row, 'last_failure_error')
+    if lfe and lfe != 'provider quota/entitlement wall; requeued without counting a failure':
+        return None
+    if conn.execute(
+        "SELECT 1 FROM task_runs WHERE task_id=? AND ended_at IS NULL LIMIT 1", (task_id,)
+    ).fetchone():
+        return None
+    latest_run = conn.execute(
+        "SELECT id, outcome, ended_at FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if latest_run is None or latest_run['outcome'] != 'blocked' or latest_run['ended_at'] is None:
+        return None
+    blocked = conn.execute(
+        "SELECT id, run_id, payload FROM task_events WHERE task_id=? AND kind='blocked' "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if blocked is None or blocked['run_id'] not in (None, latest_run['id']):
+        return None
+    reason = (_contract_event_payload(blocked) or {}).get('reason')
+    if not isinstance(reason, str) or not _NATIVE_PUBLISH_GATE_REASON.search(reason):
+        return None
+    if _NATIVE_PUBLISH_PROTECTED_REASON.search(reason):
+        return None
+    noise = ','.join("'%s'" % kind for kind in _NATIVE_PUBLISH_STAGE_NOISE if kind != _NATIVE_PUBLISH_STAGE_EVENT)
+    noise += ",'%s'" % _NATIVE_PUBLISH_STAGE_EVENT
+    last = conn.execute(
+        "SELECT kind FROM task_events WHERE task_id=? AND kind NOT IN (" + noise + ") "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if last is None or last['kind'] not in ('blocked', 'exception_classified', 'completion_blocked_acceptance'):
+        return None
+    allowed = set(_native_allowed_paths(body))
+    if not allowed:
+        return None
+    try:
+        git = _publication_reader(root)
+        if git('symbolic-ref', 'HEAD') != 'refs/heads/direct-order-' + order:
+            return None
+        if git('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'):
+            return None
+        head = git('rev-parse', '--verify', 'HEAD')
+        if not re.fullmatch(r'[a-f0-9]{40}', head or '') or head == base:
+            return None
+        if _native_publish_git(root, 'merge-base', '--is-ancestor', base, head).returncode != 0:
+            return None
+        diff = _native_publish_git(
+            root, 'diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', base, head)
+        if diff.returncode != 0:
+            return None
+        changed = sorted(part for part in (diff.stdout or '').split('\0') if part)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return None
+    if not changed or not set(changed) <= allowed:
+        return None
+    return {'task_id': task_id, 'body': body, 'order': order, 'base': base, 'root': root,
+            'run_id': latest_run['id'], 'blocked_event': blocked['id'],
+            'head': head, 'changed': changed}
+
+
+def _native_publish_stage_publish(conn, state):
+    """Publish one verified artifact through the authorized publisher, then
+    requalify the order. Returns the task id only after every binding holds."""
+    root, base, order, task_id = state['root'], state['base'], state['order'], state['task_id']
+    body = state['body']
+    head = state['head']
+    if not _native_publish_commit_trailed(root, head, task_id, order, base):
+        head = _native_publish_normalize_head(
+            root, base=base, order=order, task_id=task_id,
+            task_key=_task_body_field(body, 'task_key') or task_id, head=head)
+        if not head or not _native_publish_commit_trailed(root, head, task_id, order, base):
+            return None
+        state = dict(state, head=head)
+    repo = _native_publish_stage_repo_root(root)
+    node = _native_publish_node_binary()
+    if repo is None or node is None:
+        return None
+    payload = {
+        'repo': str(repo),
+        'taskId': task_id,
+        'taskKey': _task_body_field(body, 'task_key') or task_id,
+        'orderId': order,
+        'workspace': str(root),
+        'allowedPaths': _native_allowed_paths(body),
+        'changedPaths': state['changed'],
+    }
+    try:
+        proc = subprocess.run(
+            [node, '--input-type=module', '-e', _B05_PUBLISH_RUNNER],
+            input=json.dumps(payload), capture_output=True, text=True,
+            cwd=str(repo), timeout=240, env=_native_publish_clean_env(),
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    output = proc.stdout.strip().splitlines()
+    try:
+        verdict = json.loads(output[-1]) if output else {}
+    except ValueError:
+        verdict = {}
+    if proc.returncode != 0 or verdict.get('ok') is not True:
+        _log.warning(
+            'native publish stage: %s publisher refused (%s)',
+            task_id, str(verdict.get('error') or 'PUBLISH_FAILED')[:80],
+        )
+        return None
+    delivery = verdict.get('delivery') or {}
+    published = str(delivery.get('commit') or '')
+    if not re.fullmatch(r'[a-f0-9]{40}', published):
+        return None
+    try:
+        from hermes_cli import kanban_delivery as _delivery
+        git = _publication_reader(root)
+        main = git('rev-parse', '--verify', 'refs/remotes/origin/main')
+        git('merge-base', '--is-ancestor', published, main)
+        proof = _delivery._same_order_publication(root, body, task_id, order)
+    except Exception:
+        proof = None
+    if not proof or proof[0] != state['head'] or proof[1] != published:
+        return None
+    with write_txn(conn):
+        upd = conn.execute(
+            "UPDATE tasks SET status = 'ready', claim_lock = NULL, claim_expires = NULL, "
+            "worker_pid = NULL WHERE id = ? AND status = 'blocked'", (task_id,))
+        if upd.rowcount != 1:
+            return None
+        _append_event(conn, task_id, _NATIVE_PUBLISH_STAGE_EVENT, {
+            'actor': 'native-gateway-tick',
+            'order': order,
+            'base': base,
+            'head': state['head'],
+            'published_head': published,
+            'prior_run': state['run_id'],
+            'blocked_event': state['blocked_event'],
+            'publisher': 'scripts/arova-b05-publish-v0.mjs',
+            'at': int(time.time()),
+        })
+    return task_id
+
+
+def _native_publish_requalified_stage(conn, *, limit: int = 1) -> list[str]:
+    """Run the native publish stage for at most ``limit`` blocked native orders."""
+    if os.environ.get(_NATIVE_PUBLISH_STAGE_ENV, '').strip().lower() in (
+            '0', 'off', 'false', 'no', 'disabled'):
+        return []
+    try:
+        limit = max(1, int(limit))
+    except (TypeError, ValueError):
+        limit = 1
+    rows = conn.execute(
+        "SELECT id, title, status, body, workspace_kind, workspace_path, assignee, "
+        "consecutive_failures, max_retries, last_failure_error, claim_lock, claim_expires, "
+        "current_run_id, worker_pid FROM tasks WHERE status = 'blocked' "
+        "ORDER BY priority DESC, created_at ASC"
+    ).fetchall()
+    requalified: list[str] = []
+    for row in rows:
+        if len(requalified) >= limit:
+            break
+        try:
+            state = _native_publish_stage_candidate(conn, row)
+            if state is None:
+                continue
+            task_id = _native_publish_stage_publish(conn, state)
+        except Exception:
+            _log.exception('native publish stage: %s failed', _task_field(row, 'id'))
+            continue
+        if task_id:
+            requalified.append(task_id)
+    return requalified
+
+
+def _native_publish_requalified_proof(conn, task_id, task):
+    """Claim proof for an order the native publish stage requalified.
+
+    Bound to the append-only ``publish_requalified`` event, the exact tested
+    workspace commit and the task-bound publication already on main. The
+    completion gate re-runs the declared tests on that published commit.
+    """
+    body = str(_task_field(task, 'body') or '')
+    order = _task_body_field(body, 'order_id')
+    base = _task_body_field(body, 'base_sha')
+    if (not re.fullmatch(r'b0-direct-[a-f0-9]{32}', order or '')
+            or not re.fullmatch(r'[a-f0-9]{40}', base or '')):
+        return None
+    row = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind=? ORDER BY id DESC LIMIT 1",
+        (task_id, _NATIVE_PUBLISH_STAGE_EVENT),
+    ).fetchone()
+    if row is None:
+        return None
+    payload = _contract_event_payload(row) or {}
+    head = str(payload.get('head') or '')
+    published = str(payload.get('published_head') or '')
+    if (payload.get('actor') != 'native-gateway-tick' or payload.get('order') != order
+            or payload.get('base') != base
+            or not re.fullmatch(r'[a-f0-9]{40}', head)
+            or not re.fullmatch(r'[a-f0-9]{40}', published)):
+        return None
+    noise = ','.join("'%s'" % kind for kind in _NATIVE_PUBLISH_STAGE_NOISE if kind != _NATIVE_PUBLISH_STAGE_EVENT)
+    last = conn.execute(
+        "SELECT kind FROM task_events WHERE task_id=? AND kind NOT IN (" + noise + ") "
+        "ORDER BY id DESC LIMIT 1", (task_id,),
+    ).fetchone()
+    if last is None or last['kind'] != _NATIVE_PUBLISH_STAGE_EVENT:
+        return None
+    run = conn.execute(
+        "SELECT id, outcome, ended_at FROM task_runs WHERE task_id=? ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    if (run is None or run['id'] != payload.get('prior_run')
+            or run['outcome'] != 'blocked' or run['ended_at'] is None):
+        return None
+    root = Path(NATIVE_ORDER_WORKSPACE_ROOT) / order
+    if (str(root) != str(_task_field(task, 'workspace_path') or '')
+            or str(root) != _task_body_field(body, 'workspace')
+            or root.resolve(strict=True) != root
+            or (root / '.git').is_symlink() or not (root / '.git').is_file()):
+        return None
+    try:
+        git = _publication_reader(root)
+        if git('symbolic-ref', 'HEAD') != 'refs/heads/direct-order-' + order:
+            return None
+        if git('rev-parse', '--verify', 'HEAD') != head:
+            return None
+        if git('show', '-s', '--format=%P', head) != base:
+            return None
+        if git('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none'):
+            return None
+        if conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id=? AND kind='claimed' AND json_valid(payload) "
+            "AND json_extract(payload,'$.publish_resume.head')=? LIMIT 1", (task_id, head)
+        ).fetchone():
+            return None
+    except (OSError, subprocess.SubprocessError, ValueError, sqlite3.Error):
+        return None
+    try:
+        from hermes_cli import kanban_delivery as _delivery
+        proof = _delivery._same_order_publication(root, body, task_id, order)
+    except Exception:
+        proof = None
+    if not proof or proof[0] != head or proof[1] != published:
+        return None
+    return {'head': head, 'base': base, 'prior_run': run['id'],
+            'failure_event': payload.get('blocked_event'),
+            'published_head': published, 'main_delivery_verified': True}
+
+
+def _native_publish_continuation(conn, task_id, task):
+    """Prove one interrupted MAIN publication. No promotion, reset or new order.
+
+    Only the original isolated checkout can continue. A publish rejection is
+    bound to the latest reclaimed or explicitly unblocked run; a successful claim consumes
+    the proof in the same transaction. Never infer authority from Git alone.
+    """
+    quota = task['last_failure_error'] == 'provider quota/entitlement wall; requeued without counting a failure'
+    body = task['body']
+    base = _task_body_field(body, 'base_sha')
+    order = _task_body_field(body, 'order_id')
+    if (not re.fullmatch(r'b0-direct-[a-f0-9]{32}', order or '')
+            or not re.fullmatch(r'[a-f0-9]{40}', base or '')
+            or _task_body_field(body, 'publish') != 'MAIN'
+            or _task_body_field(body, 'data_scope') != 'ORDINARY_NON_SENSITIVE'
+            or task['status'] != 'ready' or task['workspace_kind'] != 'dir'
+            or any(task[k] is not None for k in ('worker_pid', 'current_run_id', 'claim_lock', 'claim_expires'))
+            or task['consecutive_failures'] >= (task['max_retries'] or DEFAULT_FAILURE_LIMIT)
+            or (task['last_failure_error'] and not quota)):
+        return None
+    root = Path(NATIVE_ORDER_WORKSPACE_ROOT) / order
+    if (str(root) != task['workspace_path'] or str(root) != _task_body_field(body, 'workspace')
+            or root.resolve(strict=True) != root or (root / '.git').is_symlink()
+            or not (root / '.git').is_file()):
+        return None
+    holds = Path(os.environ.get('AROVA_HOLD_RECEIPT_ROOT') or
+                 kanban_home() / 'arova-native-direct-intake/hold-receipts')
+    if not holds.is_dir() or (holds / (task_id + '.json')).exists():
+        return None
+    if conn.execute("SELECT 1 FROM task_runs WHERE task_id=? AND ended_at IS NULL LIMIT 1",
+                    (task_id,)).fetchone():
+        return None
+    requalified = _native_publish_requalified_proof(conn, task_id, task)
+    if requalified is not None:
+        return requalified
+    events = conn.execute(
+        "SELECT id,kind,run_id,payload FROM task_events WHERE task_id=? AND kind NOT IN ('claim_preflight_deferred','unblock_deferred','reassigned','heartbeat') ORDER BY id DESC LIMIT 3",
+        (task_id,)).fetchall()
+    correction = None
+    explicit = False
+    verified_unpublished = _native_verified_unpublished_run(conn, task_id, body)
+    resolution = _native_verified_publish_conflict(conn, task_id, base)
+    # last_failure_error can outlive a later publication block. The latest
+    # classified Run is authoritative, not the stale quota projection.
+    if quota and events and events[0]['kind'] == 'unblocked':
+        quota = False
+    if quota:
+        # Quota ended a Run, not an implementation. Reuse the verifier's
+        # existing exact same-order publication proof; never authorize a push.
+        chain = conn.execute(
+            "SELECT id,kind,run_id,payload FROM task_events WHERE task_id=? AND kind NOT IN "
+            "('claim_preflight_deferred','unblock_deferred','reassigned','heartbeat','commented','spawned','respawn_guarded') ORDER BY id DESC LIMIT 2",
+            (task_id,)).fetchall()
+        if [e['kind'] for e in chain] != ['rate_limited','claimed']:
+            return None
+        failure, claim = chain
+        run = claim['run_id']
+        if (not run or failure['run_id'] != run or not conn.execute(
+                "SELECT 1 FROM task_runs WHERE task_id=? AND id=? AND outcome='rate_limited' "
+                "AND ended_at IS NOT NULL AND id=(SELECT max(id) FROM task_runs WHERE task_id=?)",
+                (task_id, run, task_id)).fetchone()):
+            return None
+    elif resolution:
+        failure, run, source_head = resolution
+    elif verified_unpublished:
+        failure, run, retry_publication = verified_unpublished
+    elif [e['kind'] for e in events] == ['reclaimed', 'completion_blocked_acceptance', 'claimed']:
+        reclaim, failure, claim = events
+        run = claim['run_id']
+        if (not run or reclaim['run_id'] != run or failure['run_id'] not in (None, run)
+                or json.loads(failure['payload']).get('code') != 'not_published'
+                or not conn.execute("SELECT 1 FROM task_runs WHERE id=? AND task_id=? AND outcome='reclaimed' AND ended_at IS NOT NULL",
+                                    (run, task_id)).fetchone()):
+            return None
+    else:
+        # An explicit network block is a different terminal path. It must
+        # already have been released by the native lifecycle, never by us.
+        chain = conn.execute(
+            "SELECT id,kind,run_id,payload FROM task_events WHERE task_id=? AND kind NOT IN "
+            "('claim_preflight_deferred','unblock_deferred','reassigned','heartbeat','commented','spawned') ORDER BY id DESC LIMIT 4",
+            (task_id,)).fetchall()
+        if [e['kind'] for e in chain] != ['unblocked','exception_classified','blocked','claimed']:
+            return None
+        release, classified, failure, claim = chain
+        run = claim['run_id']
+        verdict = _contract_event_payload(classified)
+        if (not run or failure['run_id'] != run or classified['run_id'] not in (None,run)
+                or not isinstance(verdict, dict)
+                or verdict.get('exceptionGroup') != 'DEFECT_PUBLISH_WORKTREE'
+                or verdict.get('causeKnown') is not True or verdict.get('effectKnown') is not True
+                or verdict.get('needsReconciliation') is not False
+                or not conn.execute("SELECT 1 FROM task_runs WHERE task_id=? AND id=? AND outcome='blocked' "
+                                    "AND ended_at IS NOT NULL AND id=(SELECT MAX(id) FROM task_runs WHERE task_id=?)",
+                                    (task_id,run,task_id)).fetchone()):
+            return None
+        prior = (_contract_event_payload(claim) or {}).get('publish_resume') or {}
+        if prior.get('main_delivery_verified') is True and prior.get('published_head'):
+            from hermes_cli import kanban_delivery as delivery
+            reason = (_contract_event_payload(failure) or {}).get('reason', '')
+            if (not delivery._cwb_declared(body) or prior.get('base') != base
+                    or not reason.startswith('Blocked (needs authorized publisher/dispatcher):')
+                    or re.search(r'\b(?:OWNER_HOLD|SAFETY_HOLD|NO_RESUME|UNKNOWN_EFFECT|RETRIES_EXHAUSTED)\b', reason, re.I)):
+                return None
+            correction = prior
+        else:
+            explicit = True
+    git = _publication_reader(root)
+    if git('symbolic-ref', 'HEAD') != 'refs/heads/direct-order-' + order:
+        return None
+    head = git('rev-parse', '--verify', 'HEAD')
+    parent = git('show', '-s', '--format=%P', head)
+    message = git('show', '-s', '--format=%B', head).splitlines()
+    main = git('rev-parse', '--verify', 'refs/remotes/origin/main')
+    on_main = not git('rev-list', '--max-count=1', head, '--not', main)
+    if (message.count('B05-Task: ' + task_id) != 1
+            or (resolution and not on_main)
+            or (on_main and not (resolution or verified_unpublished))
+            or (verified_unpublished and not (on_main or retry_publication))):
+        return None
+    allowed = set(_native_allowed_paths(body))
+    paths = set(git('diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', parent, head).split('\0')) - {''}
+    if not paths or not paths.issubset(allowed):
+        return None
+    if resolution:
+        if (message.count('Native order: ' + task_id) != 1
+                or message.count('Order id: ' + order) != 1):
+            return None
+        if (head == source_head or git('show', '-s', '--format=%P', source_head) != base
+                or git('show', '-s', '--format=%B', source_head).splitlines().count('B05-Task: ' + task_id) != 1):
+            return None
+        original_paths = set(git('diff', '--no-ext-diff', '--no-renames', '--name-only', '-z', base, source_head).split('\0')) - {''}
+        if not paths.issubset(original_paths) or not original_paths.issubset(allowed):
+            return None
+        for path in original_paths - paths:
+            if git('ls-tree', parent, '--', path) != git('ls-tree', source_head, '--', path):
+                return None
+    elif correction:
+        revisions = git('rev-list', '--reverse', '--max-count=10', base+'..'+head).splitlines()
+        if (len(revisions) < 3 or revisions[0] != correction['head'] or revisions[1] not in reason
+                or git('show','-s','--format=%B',revisions[2]).splitlines().count(
+                    'Supersedes-MAIN: '+correction['published_head']) != 1 or paths != allowed):
+            return None
+        # The existing native binder validates lineage, paths, both tree
+        # versions and deployment SHA. PASS is run only by the completion gate.
+        target, post, original, pre = delivery._cwb_artifact_headers(
+            (root / delivery._cwb_patch_path(body)).read_text())
+        if target != original or target != delivery._CWB_ARTIFACT_TARGET:
+            return None
+        revision = delivery._cwb_bind_trusted_source(
+            root, body, task_id, post, delivery._CWB_RUNNER_SHA, pre, None)
+        moved = (head, revision['tested_main_commit'])
+    elif parent != base:
+        return None
+    changes = git('status', '--porcelain', '--untracked-files=all', '--ignore-submodules=none')
+    if changes not in ('', '?? .opencode/opencode.json') or (root / '.opencode/opencode.json').is_symlink():
+        return None
+    # The publication failure must independently name this exact candidate.
+    if explicit:
+        reason = _contract_event_payload(failure).get('reason', '')
+        if (not isinstance(reason,str) or not reason.startswith('Publish blocked (network): MAIN publish not completed.')
+                or not re.search(r'\bLocal commit ' + head + r'\b', reason)
+                or not re.search(r'git fetch origin main .*?(?:unable to connect|timeout|ETIMEDOUT)', reason, re.I)
+                or not re.search(r'\bB05-Task: ' + re.escape(task_id) + r'\b', reason)):
+            return None
+    if quota:
+        from hermes_cli.kanban_delivery import _same_order_publication
+        moved = _same_order_publication(root, body, task_id, order)
+        if not moved or moved[0] != head:
+            return None
+    elif not correction:
+        blocked = failure if explicit or verified_unpublished or resolution else conn.execute("SELECT payload FROM task_events WHERE task_id=? AND kind='blocked' AND id<? ORDER BY id DESC LIMIT 1",
+                               (task_id, claim['id'])).fetchone()
+        if not blocked or re.search(r'\b(?:OWNER_HOLD|SAFETY_HOLD|NO_RESUME|UNKNOWN_EFFECT|RETRIES_EXHAUSTED)\b',
+                                    json.loads(blocked['payload']).get('reason', ''), re.I):
+            return None
+        reported_head = source_head if resolution else head
+        if not re.search(r'(?<![0-9a-f])' + reported_head[:8] + r'(?![0-9a-f])|\b' + reported_head + r'\b',
+                         json.loads(blocked['payload']).get('reason', '')):
+            return None
+        if verified_unpublished and git('rev-parse', '--verify', head[:8]) != head:
+            return None
+    fields = parse_contract_body(body)
+    body_anchor = _body_contract_hash(body)
+    # Dual-hash v2 cards keep the creation fingerprint in body contract_hash
+    # while PASS-only amendments advance the normalized contract_fingerprint.
+    # Verify the chain reaches the current fingerprint without touching the
+    # original ACK anchor or weakening the PASS-only/body-bytes checks.
+    intake_anchor = _body_intake_contract_hash(body)
+    fingerprint = contract_fingerprint(fields)
+    if intake_anchor is None and fingerprint != body_anchor:
+        return None
+    ack_path = _contract_ack_root() / (order + '.json')
+    if ack_path.is_symlink() or not ack_path.is_file():
+        return None
+    ack = json.loads(ack_path.read_text())
+    legacy_receipt = (on_main and bool(verified_unpublished) and intake_anchor == body_anchor
+                      and not ack.get('contract_fingerprint'))
+    _verify_amendment_chain(conn, task_id, body, fingerprint, legacy_single_hash=legacy_receipt)
+    _verify_contract_ack(
+        task_id, body, fields, fields.get('authorization_ref'),
+        legacy_single_hash=legacy_receipt,
+        require_authorization_ref=not (verified_unpublished or resolution or quota or correction) or fingerprint != body_anchor,
+    )
+    if ack.get('workspace') != str(root) or ack.get('base_sha') != base:
+        return None
+
+    if conn.execute("SELECT 1 FROM task_events WHERE task_id=? AND kind='claimed' AND json_valid(payload) AND json_extract(payload,'$.publish_resume.head')=? LIMIT 1",
+                    (task_id, head)).fetchone():
+        return None
+    if git('rev-parse', 'HEAD') != head:
+        return None
+    proof = {'head': head, 'base': base, 'prior_run': run, 'failure_event': failure['id']}
+    if resolution:
+        proof['source_head'] = source_head
+    if quota or correction:
+        proof.update(published_head=moved[1], main_delivery_verified=True)
+    if on_main:
+        _check_main_tree(git, head, original_paths if resolution else paths, main, base)
+        proof['main_delivery_verified'] = True
+    return proof
+
+
+def _dispatch_excluded(task_id):
+    """Owner exclusions are additional denials only, never authorization."""
+    try:
+        raw = (kanban_home() / 'kanban' / 'dispatch-exclusions.json').read_text()
+    except FileNotFoundError:
+        return False
+    except (OSError, UnicodeError):
+        return True
+    try:
+        ids = json.loads(raw)
+        return not isinstance(ids, list) or not all(isinstance(x, str) for x in ids) or task_id in ids
+    except (ValueError, RecursionError):
+        return True
+
+
+def _defer_once(conn, task_id, kind, reason):
+    last = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id=? AND kind=? ORDER BY id DESC LIMIT 1",
+        (task_id, kind)).fetchone()
+    if not last or (_contract_event_payload(last) or {}).get('reason') != reason:
+        _append_event(conn, task_id, kind, {'reason': reason})
+
+
+def _native_claim_preflight(conn, task_id, task, *, deferred=None):
+    if _dispatch_excluded(task_id):
+        return 'OWNER_EXCLUDED', None
+    reason = _native_order_promotion_block_reason(task)
+    if reason == 'WORKSPACE_HEAD_MISMATCH':
+        try:
+            proof = _native_publish_continuation(conn, task_id, task)
+            if proof:
+                return '', proof
+        except _ArtifactDiverged as exc:
+            if deferred is not None:
+                deferred.update(head=exc.args[0], main=exc.args[1])
+            return 'MAIN_ARTIFACT_DIVERGED', None
+        except (OSError, ValueError, TypeError, KeyError, AttributeError, RuntimeError,
+                IndexError, sqlite3.Error, subprocess.SubprocessError, ContractAmendError):
+            pass
+    return reason, None
+
+
+def _native_allowed_paths(body):
+    raw = _task_body_field(body, 'allowed_paths')
+    return [part.strip() for part in str(raw or '').split(',') if part.strip()]
+
+
+def _native_paths_overlap(left, right):
+    return left == right or left.startswith(right + '/') or right.startswith(left + '/')
+
+
+def _native_order_write_domain_block_reason(conn, task_id, title, body):
+    """Claim-boundary write-domain mutex for native direct orders.
+
+    Supply planning may queue a real order beside one that is waiting but not
+    writing. Once a task is about to become ``running`` it must own its exact
+    allowed-path domain exclusively: if any other live/claimed/running native
+    order overlaps, fail closed and leave this READY task waiting in the queue.
+    Unknown/non-native rows without allowed_paths are unaffected.
+    """
+    task = {'title': title, 'body': body}
+    if not _is_native_direct_order_task(task):
+        return ''
+    paths = _native_allowed_paths(body)
+    if not paths:
+        return ''
+    rows = conn.execute(
+        "SELECT id, title, body FROM tasks WHERE id != ? AND ("
+        "status IN ('running', 'claiming', 'claimed')"
+        " OR claim_lock IS NOT NULL OR worker_pid IS NOT NULL"
+        " OR current_run_id IS NOT NULL)",
+        (task_id,),
+    ).fetchall()
+    for row in rows:
+        other = {'title': row['title'], 'body': row['body']}
+        if not _is_native_direct_order_task(other):
+            continue
+        other_paths = _native_allowed_paths(row['body'])
+        if any(_native_paths_overlap(a, b) for a in paths for b in other_paths):
+            return 'WRITE_DOMAIN_BUSY:' + str(row['id'])
+    return ''
+
+
 def recompute_ready(
     conn: sqlite3.Connection, failure_limit: int = None,
 ) -> int:
@@ -3104,11 +4457,12 @@ def recompute_ready(
     promoted = 0
     with write_txn(conn):
         todo_rows = conn.execute(
-            "SELECT id, status, consecutive_failures, max_retries "
-            "FROM tasks WHERE status IN ('todo', 'blocked')"
+            "SELECT * FROM tasks WHERE status IN ('todo', 'blocked')"
         ).fetchall()
         for row in todo_rows:
             task_id = row["id"]
+            if _dispatch_excluded(task_id):
+                continue
             cur_status = row["status"]
             if cur_status == "blocked" and _has_sticky_block(conn, task_id):
                 # Worker / operator asked for human review — do not
@@ -3116,6 +4470,14 @@ def recompute_ready(
                 # legitimate exit (it emits ``"unblocked"`` which flips
                 # this predicate back).
                 continue
+            deferred = None
+            if cur_status == 'blocked':
+                event = conn.execute(
+                    "SELECT kind,payload FROM task_events WHERE task_id=? "
+                    "AND kind IN ('publish_deferred','publish_requalified','claimed','blocked','unblocked') "
+                    "ORDER BY id DESC LIMIT 1", (task_id,)).fetchone()
+                if event and event['kind'] == 'publish_deferred':
+                    deferred = _contract_event_payload(event)
             parents = conn.execute(
                 "SELECT t.status FROM tasks t "
                 "JOIN task_links l ON l.parent_id = t.id "
@@ -3123,6 +4485,23 @@ def recompute_ready(
                 (task_id,),
             ).fetchall()
             if all(p["status"] in ("done", "archived") for p in parents):
+                # B0.5 workspace guard: native direct orders must not be auto-promoted
+                # before bound workspace is prepared and verified.
+                candidate = row
+                if deferred:
+                    try:
+                        git = _publication_reader(candidate['workspace_path'])
+                        if git('rev-parse', '--verify', 'refs/remotes/origin/main') == deferred['main']:
+                            continue
+                    except (KeyError, ValueError, OSError, TypeError, subprocess.SubprocessError):
+                        continue
+                    reason, proof = _native_claim_preflight(
+                        conn, task_id, dict(candidate, status='ready'))
+                    if (reason or not proof or proof.get('head') != deferred['head']
+                            or not proof.get('main_delivery_verified')):
+                        continue
+                elif _native_order_promotion_block_reason(candidate):
+                    continue
                 if cur_status == "blocked":
                     # Don't auto-recover tasks that have hit the
                     # circuit-breaker failure limit.  Without this
@@ -3150,7 +4529,7 @@ def recompute_ready(
                         "UPDATE tasks SET status = 'ready' WHERE id = ? AND status = 'todo'",
                         (task_id,),
                     )
-                _append_event(conn, task_id, "promoted", None)
+                _append_event(conn, task_id, "publish_requalified" if deferred else "promoted", None)
                 promoted += 1
     return promoted
 
@@ -3175,6 +4554,35 @@ def claim_task(
     lock = claimer or _claimer_id()
     expires = now + _resolve_claim_ttl_seconds(ttl_seconds)
     with write_txn(conn):
+        # Only claim may consume a proven publication handoff.
+        _publish_resume = None
+        _claim_row = conn.execute(
+            "SELECT * FROM tasks WHERE id = ? AND status = 'ready'",
+            (task_id,),
+        ).fetchone()
+        if _claim_row:
+            deferred = {}
+            _block_reason, _publish_resume = _native_claim_preflight(
+                conn, task_id, _claim_row, deferred=deferred)
+            if deferred:
+                # Same native transaction as claim. No worker, synthetic Run,
+                # failure-budget change or operator unblock.
+                deferred['reason'] = _block_reason
+                conn.execute("UPDATE tasks SET status='blocked' WHERE id=? AND status='ready'",
+                             (task_id,))
+                _append_event(conn, task_id, 'publish_deferred', deferred)
+                return None
+            if _block_reason:
+                if _block_reason != 'OWNER_EXCLUDED':
+                    _defer_once(conn, task_id, 'claim_preflight_deferred', _block_reason)
+                return None
+            _domain_reason = _native_order_write_domain_block_reason(
+                conn, task_id, _claim_row["title"], _claim_row["body"]
+            )
+            if _domain_reason:
+                if _domain_reason != 'OWNER_EXCLUDED':
+                    _defer_once(conn, task_id, 'claim_preflight_deferred', _domain_reason)
+                return None
         # Structural invariant: never transition ready -> running while any
         # parent is not yet 'done'. This is the single enforcement point
         # regardless of which writer (create_task, link_tasks, unblock_task,
@@ -3238,10 +4646,40 @@ def claim_task(
         # Look up the current task row so we can populate the run with
         # its assignee / step / runtime cap.
         trow = conn.execute(
-            "SELECT assignee, max_runtime_seconds, current_step_key "
-            "FROM tasks WHERE id = ?",
+            "SELECT assignee, max_runtime_seconds, current_step_key, "
+            "model_override, session_id FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
+        # Native run identity (AROVA #590): seed a durable, readable
+        # selected/actual record on the run at claim time. ``selected``
+        # carries only facts already known from the task row (assignee /
+        # profile, selected model override, originating session); ``actual``
+        # starts UNKNOWN and is NEVER guessed from configuration — it is
+        # filled later by ``bind_run_identity`` once the real session/model
+        # evidence lands. No identity hard gate: ordinary production claims
+        # keep working exactly as before.
+        run_identity = {
+            "worker": trow["assignee"] if trow else None,
+            "profile": trow["assignee"] if trow else None,
+            "run_id": None,  # filled below once the run row exists
+            "task_id": task_id,
+            "selected": {
+                "model": trow["model_override"] if trow else None,
+                "session_id": trow["session_id"] if trow else None,
+            },
+            "actual": {
+                "session_id": "UNKNOWN",
+                "model": "UNKNOWN",
+                "provider": "UNKNOWN",
+                "channel": "UNKNOWN",
+                "resource": "UNKNOWN",
+                # Observed-only layer: a client session name may be shown,
+                # but it is never the actual identity until attested.
+                "observedModel": "UNKNOWN",
+                "modelAttestation": "UNKNOWN",
+                "resourceId": "UNKNOWN",
+            },
+        }
         run_cur = conn.execute(
             """
             INSERT INTO task_runs (
@@ -3261,16 +4699,24 @@ def claim_task(
             ),
         )
         run_id = run_cur.lastrowid
+        run_identity["run_id"] = run_id
+        conn.execute(
+            "UPDATE task_runs SET metadata = ? WHERE id = ?",
+            (json.dumps({"run_identity": run_identity}, ensure_ascii=False), run_id),
+        )
         conn.execute(
             "UPDATE tasks SET current_run_id = ? WHERE id = ?",
             (run_id, task_id),
         )
         _append_event(
             conn, task_id, "claimed",
-            {"lock": lock, "expires": expires, "run_id": run_id},
+            {"lock": lock, "expires": expires, "run_id": run_id,
+             **({"publish_resume": _publish_resume} if _publish_resume else {})},
             run_id=run_id,
         )
         claimed = get_task(conn, task_id)
+        if claimed and (_publish_resume or {}).get('main_delivery_verified') is True:
+            claimed._receipt_only = True
     _fire_kanban_lifecycle_hook(
         "kanban_task_claimed",
         task_id,
@@ -3387,6 +4833,22 @@ def heartbeat_claim(
         return False
 
 
+def _matching_local_worker(pid, task_id):
+    """After a gateway restart a live worker can have an older host label.
+    Only defer reclaim on an exact local match. Never grant signal rights.
+    """
+    import subprocess
+    if not pid or pid <= 0 or not _pid_alive(pid):
+        return False
+    try:
+        cmd = subprocess.check_output(
+            ["ps", "-ww", "-p", str(int(pid)), "-o", "command="],
+            timeout=2, text=True, stderr=subprocess.DEVNULL).strip()
+        return ("/hermes " in cmd and cmd.endswith(" chat -q work kanban task " + task_id))
+    except (OSError, subprocess.SubprocessError):
+        return False
+
+
 def release_stale_claims(
     conn: sqlite3.Connection,
     *,
@@ -3430,6 +4892,8 @@ def release_stale_claims(
     for row in stale:
         lock = row["claim_lock"] or ""
         host_local = lock.startswith(host_prefix)
+        if not host_local and _matching_local_worker(row["worker_pid"], row["id"]):
+            continue
         hb = row["last_heartbeat_at"]
         # Heartbeat staleness backstop: if we have a heartbeat at all
         # and it's older than the max-stale threshold, the worker is
@@ -3643,9 +5107,11 @@ def _verify_created_cards(
     A card is "verified" iff a row exists in ``tasks`` AND at least one
     of the following holds:
 
-    * ``created_by`` matches the completing task's ``assignee`` profile
-      (the common case: worker A spawns a card via ``kanban_create``,
-      which stamps ``created_by=A``).
+    * ``created_by`` belongs to the completing task's real worker lineage
+      (current ``assignee`` plus profiles recorded on this task's own
+      ``task_runs`` / ``assigned`` events). Outcome-driven worker handoff
+      (B0.5-F2): a successor worker may cite cards created by a predecessor
+      on the same original order without re-verifying predecessor identity.
     * ``created_by`` matches the completing task's id (edge case where
       a worker passed its own task id as the ``created_by`` value).
     * The card is linked as a ``task_links.child`` of the completing
@@ -3655,7 +5121,7 @@ def _verify_created_cards(
       the completing task by the worker.
 
     ``phantom`` returns ids that either don't exist at all, or exist
-    but don't satisfy any of the three trust conditions. The caller
+    but don't satisfy any of these trust conditions. The caller
     decides what to do with each bucket; this helper never mutates.
     """
     claimed = [str(x).strip() for x in (claimed_ids or []) if str(x).strip()]
@@ -3689,6 +5155,28 @@ def _verify_created_cards(
     # Cheap: one query, indexed on parent_id.
     linked_children: set[str] = set(child_ids(conn, completing_task_id))
 
+    # Real execution lineage of THIS order (audit facts, never a handoff gate):
+    # the current assignee plus profiles observed in this task's runs and
+    # assignment events. Cards created by any of these workers belong to the
+    # same original order and survive worker substitution.
+    lineage: set[str] = {completing_assignee} if completing_assignee else set()
+    for r in conn.execute(
+        "SELECT DISTINCT profile FROM task_runs WHERE task_id = ? AND profile IS NOT NULL",
+        (completing_task_id,),
+    ):
+        if r[0]:
+            lineage.add(str(r[0]))
+    for r in conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind IN ('assigned', 'claimed')",
+        (completing_task_id,),
+    ):
+        payload = _contract_event_payload(r)
+        if isinstance(payload, dict):
+            for key in ("assignee", "profile"):
+                value = payload.get(key)
+                if isinstance(value, str) and value.strip():
+                    lineage.add(value.strip())
+
     verified: list[str] = []
     phantom: list[str] = []
     for cid in ordered:
@@ -3696,8 +5184,8 @@ def _verify_created_cards(
         if created_by is None:
             phantom.append(cid)
             continue
-        # Accept if any of the three trust conditions holds.
-        if completing_assignee and created_by == completing_assignee:
+        # Accept if any of the trust conditions holds.
+        if created_by in lineage:
             verified.append(cid)
         elif created_by == completing_task_id:
             verified.append(cid)
@@ -3819,6 +5307,413 @@ def _material_section_for_completion(
     )
 
 
+def _adoption_receipt_line(adoption: dict) -> str:
+    """Machine receipt for an adopted delivery: adoption facts only.
+
+    The source commit was already live on main from another order, so this
+    order never published it: no publish_ref, publish_commit or publish_at is
+    written. The full verified facts stay on the acceptance event payload.
+    """
+    fields = (
+        ("adopt_ref", adoption.get("adopt_ref")),
+        ("adopt_main_head", adoption.get("adopt_main_head")),
+        ("adopted_from_task", adoption.get("adopted_from_task")),
+        ("adopted_from_order", adoption.get("adopted_from_order")),
+        ("adopted_from_commit", adoption.get("adopted_from_commit")),
+    )
+    if any(not isinstance(value, str) or not value for _, value in fields):
+        return ""
+    return "|".join(f"{key}={value}" for key, value in fields)
+
+
+# ---------------------------------------------------------------------------
+# In-flight material receipt (B0.5-F3)
+#
+# ``complete_task`` above only writes a ``material_section`` when a run
+# terminates, so a worker that is still working (or is interrupted/crashed)
+# leaves the projection at UNKNOWN forever.  ``record_material_progress`` is
+# the in-flight producer: it writes the same one-line receipt into the native
+# task body (the existing outcome projection reads exactly that line) and
+# records the write as an event scoped to the actual run, so the receipt is
+# durable across worker exit and deduplicable across retries.
+#
+# It is NOT a second ledger and NOT an acceptance signal: no status change, no
+# PUBLISHED/ACCEPTED, no terminal transition and no inference from free text.
+# A receipt is only accepted from the task's *current* run; stale runs, wrong
+# runs, other tasks, duplicates and unvalidated values are refused.
+# ---------------------------------------------------------------------------
+
+_MATERIAL_RECEIPT_KEYS = (
+    "implemented",
+    "artifact_refs",
+    "version",
+    "tests_run",
+    "remaining_gap",
+    "next_action",
+    "dependencies",
+    "blockers",
+)
+_MATERIAL_RECEIPT_REQUIRED = ("implemented", "artifact_refs")
+_MATERIAL_RECEIPT_MAX_LEN = 400
+# Values that could forge extra key=value tokens in the projection line.
+_MATERIAL_RECEIPT_FORBIDDEN_CHARS = ("|", ";", "\n", "\r")
+# Credential shapes are refused outright; the rejection event never carries the
+# offending value (only the field name and a reason code).
+_MATERIAL_SECRET_PATTERNS = (
+    re.compile(r"gh[pousr]_[A-Za-z0-9]{20,}"),
+    re.compile(r"github_pat_[A-Za-z0-9_]{20,}"),
+    re.compile(r"AKIA[0-9A-Z.]{8,}"),
+    re.compile(r"sk-[A-Za-z0-9_-]{16,}"),
+    re.compile(r"xox[baprs]-[A-Za-z0-9-]{10,}"),
+    re.compile(r"-----BEGIN [A-Z ]*PRIVATE KEY"),
+    re.compile(r"(?i)bearer\s+[A-Za-z0-9._-]{20,}"),
+)
+
+
+def _material_value_text(value: Any) -> Optional[str]:
+    """Normalise one receipt value to text, or ``None`` for unsupported types."""
+    if value is None:
+        return ""
+    if isinstance(value, (list, tuple, set)):
+        return ", ".join(str(v).strip() for v in value if str(v).strip())
+    if isinstance(value, (str, int, float, bool)):
+        return str(value)
+    return None
+
+
+def _material_text_is_sensitive(text: str) -> bool:
+    return any(pattern.search(text or "") for pattern in _MATERIAL_SECRET_PATTERNS)
+
+
+def _clean_material_text(text: str, limit: int = _MATERIAL_RECEIPT_MAX_LEN) -> str:
+    return " ".join(str(text).split())[:limit]
+
+
+def _validate_material_receipt(
+    materials: Any,
+) -> tuple[Optional[dict[str, str]], Optional[str], Optional[str]]:
+    """Validate a receipt dict.
+
+    Returns ``(cleaned, reason, field_name)``.  ``cleaned`` is set only when
+    the receipt is acceptable; otherwise ``reason`` is a stable rejection code
+    and ``field_name`` names the offending key (never its value).
+    """
+    if not isinstance(materials, dict):
+        return None, "invalid_materials", None
+    cleaned: dict[str, str] = {}
+    for raw_key, raw_value in materials.items():
+        key = str(raw_key)
+        if key not in _MATERIAL_RECEIPT_KEYS:
+            return None, "unknown_key", key[:64]
+        text = _material_value_text(raw_value)
+        if text is None:
+            return None, "invalid_value", key
+        if _material_text_is_sensitive(text):
+            return None, "sensitive", key
+        if any(ch in text for ch in _MATERIAL_RECEIPT_FORBIDDEN_CHARS):
+            return None, "invalid_value", key
+        cleaned[key] = _clean_material_text(text)
+    for key in _MATERIAL_RECEIPT_REQUIRED:
+        if not cleaned.get(key, "").strip():
+            return None, "missing_required", key
+    return cleaned, None, None
+
+
+def _material_section_line(materials: dict[str, str]) -> str:
+    """Render the canonical one-line receipt for an accepted receipt dict."""
+    fields = [
+        (key, _clean_material_text(materials.get(key) or "") or "UNKNOWN")
+        for key in _MATERIAL_RECEIPT_KEYS
+    ]
+    return "material_section " + "; ".join(
+        f"{key}={value}" for key, value in fields
+    )
+
+
+def _material_section_from_body(body: Optional[str]) -> Optional[str]:
+    """Return the last ``material_section`` line in ``body`` (projection source)."""
+    for line in reversed(str(body or "").splitlines()):
+        if line.strip().lower().startswith("material_section "):
+            return line.strip()
+    return None
+
+
+def _replace_material_section(body: Optional[str], section: str) -> str:
+    """Replace any existing receipt line so only the newest run's line remains."""
+    lines = [
+        line
+        for line in str(body or "").splitlines()
+        if not line.strip().lower().startswith("material_section ")
+    ]
+    lines.append(section)
+    return "\n".join(lines)
+
+
+def _record_material_rejection(
+    conn: sqlite3.Connection,
+    task_id: str,
+    reason: str,
+    run_id: Optional[int],
+    field_name: Optional[str] = None,
+) -> None:
+    """Record a refused receipt as an auditable event (never the raw value)."""
+    payload: dict[str, Any] = {"reason": reason}
+    if isinstance(run_id, int):
+        payload["run_id"] = run_id
+    if field_name:
+        payload["field"] = str(field_name)[:64]
+    try:
+        with write_txn(conn):
+            _append_event(
+                conn,
+                task_id,
+                "record_material_receipt_rejected",
+                payload,
+                run_id=run_id if isinstance(run_id, int) else None,
+            )
+    except sqlite3.Error:
+        # Audit is best-effort; a refusal must still be reported to the caller.
+        pass
+
+
+def record_material_progress(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: Optional[int] = None,
+    materials: Optional[dict] = None,
+) -> bool:
+    """Persist a structured in-flight material receipt for the active run.
+
+    Writes the receipt into the task body as the single ``material_section``
+    line the outcome projection already consumes, and records it as a
+    ``material_progress`` event scoped to ``run_id`` so it survives worker exit
+    and can be de-duplicated on retries.
+
+    Returns ``True`` only when the receipt is (already) the canonical receipt of
+    the task's current run.  Returns ``False`` for every refusal: no active run,
+    stale/ended run, run belonging to another task, missing/unknown/invalid or
+    sensitive values, and a *different* receipt for a run that already recorded
+    one (duplicate).  Refusals never touch the body; refusals that are
+    interesting for audit are recorded as ``record_material_receipt_rejected``
+    events without the offending values.
+    """
+    cleaned, reason, field_name = _validate_material_receipt(materials)
+    if isinstance(run_id, str):
+        try:
+            run_id = int(run_id)
+        except ValueError:
+            run_id = None
+    if cleaned is None:
+        # Empty/comment-only input is a no-op; a non-empty bad receipt is
+        # refused and audited (without the offending values).
+        if materials:
+            _record_material_rejection(
+                conn, task_id, reason or "invalid", run_id, field_name
+            )
+        return False
+    section = _material_section_line(cleaned)
+    with write_txn(conn):
+        row = conn.execute(
+            "SELECT body, current_run_id FROM tasks WHERE id = ?", (task_id,),
+        ).fetchone()
+        if row is None:
+            return False
+        current = int(row["current_run_id"]) if row["current_run_id"] else None
+        if run_id is None or current is None or int(run_id) != current:
+            _append_event(
+                conn, task_id, "record_material_receipt_rejected",
+                {"reason": "stale_or_wrong_run", "run_id": run_id},
+                run_id=int(run_id) if isinstance(run_id, int) else None,
+            )
+            return False
+        run_row = conn.execute(
+            "SELECT task_id, ended_at FROM task_runs WHERE id = ?", (int(run_id),),
+        ).fetchone()
+        if run_row is None or run_row["task_id"] != task_id or run_row["ended_at"] is not None:
+            _append_event(
+                conn, task_id, "record_material_receipt_rejected",
+                {"reason": "stale_or_wrong_run", "run_id": int(run_id)},
+                run_id=int(run_id),
+            )
+            return False
+        last = conn.execute(
+            "SELECT payload FROM task_events "
+            "WHERE task_id = ? AND kind = 'material_progress' "
+            "ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        prior: Optional[dict] = None
+        if last is not None and last["payload"]:
+            try:
+                parsed = json.loads(last["payload"])
+                prior = parsed if isinstance(parsed, dict) else None
+            except (TypeError, ValueError):
+                prior = None
+        if prior is not None and prior.get("run_id") == int(run_id):
+            if prior.get("material_section") == section:
+                return True  # idempotent: same receipt, no second write
+            _append_event(
+                conn, task_id, "record_material_receipt_rejected",
+                {"reason": "duplicate", "run_id": int(run_id)},
+                run_id=int(run_id),
+            )
+            return False
+        conn.execute(
+            "UPDATE tasks SET body = ? WHERE id = ?",
+            (_replace_material_section(row["body"], section), task_id),
+        )
+        _append_event(
+            conn, task_id, "material_progress",
+            {"run_id": int(run_id), "material_section": section},
+            run_id=int(run_id),
+        )
+        return True
+
+
+
+def _canonical_delivery_receipt(
+    acceptance: Optional[dict], task_id: str, run_id: Optional[int], body: str
+) -> Optional[str]:
+    """One machine-readable delivery receipt built from gate-proven facts.
+
+    Emitted once at the native completion gate: exact MAIN-ancestor commit,
+    version timestamp, explicit full-passing test tally when the real runner
+    output supplied one, and same-task/run identity. Never a bare self-reported
+    PASS or short SHA; when the count is unavailable the provenance is stated
+    explicitly instead of inventing a number.
+    """
+    if not isinstance(acceptance, dict) or acceptance.get("gate") != "passed":
+        return None
+    commit = acceptance.get("tested_main_commit")
+    if not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)):
+        return None
+    if acceptance.get("tested_native_task") != task_id:
+        return None
+    if not isinstance(run_id, int) or run_id <= 0:
+        return None
+    publish = acceptance.get("publish") or {}
+    if (publish.get("status") != "published" or publish.get("sha") != commit
+            or publish.get("publish") != "MAIN"):
+        return None
+    tally = acceptance.get("test_tally")
+    if isinstance(tally, dict) and (
+        tally.get("passed") != tally.get("total")
+        or tally.get("failed") not in (0, None)
+    ):
+        return None  # explicit partial/failing tally contradicts a passed gate
+    tally_ok = (
+        isinstance(tally, dict)
+        and isinstance(tally.get("tally"), str)
+        and re.fullmatch(r"[1-9][0-9]*/[1-9][0-9]*", tally["tally"])
+        and tally.get("passed") == tally.get("total")
+        and tally.get("failed") == 0
+        and tally.get("exit_code") == 0
+    )
+    # Single whitespace-free token: every existing key=value consumer reads
+    # the same evidence without a second parser or prose inference.
+    test_token = (
+        f"test=PASS:{tally['tally']}" if tally_ok else f"test=PASS:GATE_RUN_{run_id}"
+    )
+    parts = ["publish_ref=refs/heads/main", f"publish_commit={commit}"]
+    published_at = publish.get("published_at")
+    if isinstance(published_at, str) and published_at.strip():
+        parts.append(f"publish_at={published_at.strip()}")
+    parts.append(test_token)
+    try:
+        from hermes_cli import kanban_delivery as _delivery_mod
+        order_id = _delivery_mod.contract_field(body or "", "order_id").strip()
+    except Exception:
+        order_id = ""
+    if order_id:
+        parts.append(f"order_id={order_id}")
+    parts.append(f"run_id={run_id}")
+    parts.append(f"evidence_source=native.acceptance_passed.run_{run_id}")
+    return "|".join(parts)
+
+
+def _delivery_evidence_record(
+    acceptance: Optional[dict], task_id: str, run_id: Optional[int],
+    body: str, metadata: Optional[dict],
+) -> Optional[dict]:
+    """Single structured evidence capture reused by existing consumers."""
+    if not isinstance(acceptance, dict) or acceptance.get("gate") != "passed":
+        return None
+    commit = acceptance.get("tested_main_commit")
+    if not (isinstance(commit, str) and re.fullmatch(r"[0-9a-f]{40}", commit)):
+        return None
+    if acceptance.get("tested_native_task") != task_id or not isinstance(run_id, int) or run_id <= 0:
+        return None
+    publish = acceptance.get("publish") or {}
+    if (publish.get("status") != "published" or publish.get("sha") != commit
+            or publish.get("publish") != "MAIN"):
+        return None
+    md = metadata if isinstance(metadata, dict) else {}
+    tally = acceptance.get("test_tally")
+    if isinstance(tally, dict) and (
+        tally.get("passed") != tally.get("total")
+        or tally.get("failed") not in (0, None)
+    ):
+        return None
+    tally_ok = (
+        isinstance(tally, dict)
+        and tally.get("passed") == tally.get("total")
+        and tally.get("failed") == 0
+        and isinstance(tally.get("tally"), str)
+    )
+    commands = acceptance.get("commands") or (
+        [acceptance.get("command")] if acceptance.get("command") else []
+    )
+    try:
+        from hermes_cli import kanban_delivery as _delivery_mod
+        order_id = _delivery_mod.contract_field(body or "", "order_id").strip() or None
+        outcome_ref = _delivery_mod.contract_field(body or "", "outcome_ref").strip() or None
+        gap_key = _delivery_mod.contract_field(body or "", "gap_key").strip() or None
+        contract_version = (
+            _delivery_mod.contract_field(body or "", "contract_hash").strip()
+            or _delivery_mod.contract_field(body or "", "intake_contract_hash").strip()
+            or None
+        )
+        milestone = (
+            _delivery_mod.contract_field(body or "", "milestone").strip()
+            or _delivery_mod.contract_field(body or "", "milestone_id").strip()
+            or None
+        )
+    except Exception:
+        order_id = None
+        outcome_ref = None
+        gap_key = None
+        contract_version = None
+        milestone = None
+    changed = md.get("changed_files") or md.get("changed_paths") or md.get("artifacts")
+    return {
+        "schema": "AROVA-NATIVE-DELIVERY-EVIDENCE-V1",
+        "task_id": task_id,
+        "run_id": run_id,
+        "order_id": order_id,
+        "outcome_ref": outcome_ref,
+        "gap_key": gap_key,
+        "contract_version": contract_version,
+        "milestone": milestone,
+        "publish_ref": "refs/heads/main",
+        "publish_commit": commit,
+        "publish_at": publish.get("published_at"),
+        "ancestry": "ANCESTOR",
+        "test_command": " ; ".join(" ".join(str(a) for a in cmd) for cmd in commands) or None,
+        "exit_code": 0,
+        "passed": tally["passed"] if tally_ok else None,
+        "failed": 0 if tally_ok else None,
+        "total": tally["total"] if tally_ok else None,
+        "test_tally": tally["tally"] if tally_ok else "UNKNOWN",
+        "tally_source": tally.get("source") if tally_ok else None,
+        "changed_paths": [str(p) for p in changed] if isinstance(changed, (list, tuple)) else None,
+        "deployment_source": acceptance.get("deployment_source"),
+        "source_sha": acceptance.get("source_sha"),
+        "pass_satisfied": ["declared_tests", "publish=MAIN"],
+        "remaining_gap": str(md.get("remaining_gap") or md.get("remaining") or "UNKNOWN"),
+    }
+
+
 def complete_task(
     conn: sqlite3.Connection,
     task_id: str,
@@ -3899,15 +5794,25 @@ def complete_task(
         _delivery = None
     if _delivery is not None and _delivery.acceptance_enabled():
         row = conn.execute(
-            "SELECT status, body, workspace_path, current_run_id FROM tasks WHERE id = ?",
+            "SELECT id, title, status, body, workspace_path, current_run_id FROM tasks WHERE id = ?",
             (task_id,),
         ).fetchone()
         if row is not None and row["status"] == "running":
             receipt_run_id = row["current_run_id"]
             try:
                 acceptance = _delivery.evaluate_completion(
-                    row["body"] or "", row["workspace_path"]
+                    row["body"] or "",
+                    row["workspace_path"],
+                    delivery_receipt=result,
+                    task_id=task_id,
+                    run_id=receipt_run_id,
+                    order_id=(
+                        _delivery.contract_field(row["body"] or "", "order_id").strip()
+                        or None
+                    ),
                 )
+                _check_receipt_handoff(conn, row, acceptance)
+                _verify_native_main_receipt(row, acceptance)
             except _delivery.DeliveryEvidenceError as ded:
                 with write_txn(conn):
                     _append_event(
@@ -3916,7 +5821,10 @@ def complete_task(
                             "code": ded.code,
                             "command": ded.command,
                             "output_tail": (ded.output or "")[-4000:],
+                            "repair_targets": getattr(ded, "repair_targets", []),
+                            "body_sha256": hashlib.sha256((row["body"] or "").encode()).hexdigest(),
                         },
+                        run_id=receipt_run_id,
                     )
                 raise
 
@@ -3963,8 +5871,41 @@ def complete_task(
                 and active["workspace_path"] == row["workspace_path"]
                 and tokens.isdisjoint({"publish_ref", "publish_commit", "publish_at", "test"})
             ):
-                receipt = f"publish_ref=refs/heads/main|publish_commit={tested_commit}|test=PASS"
-                result = f"{result}\n{receipt}" if result else receipt
+                receipt = _canonical_delivery_receipt(acceptance, task_id, receipt_run_id, row["body"])
+                if receipt:
+                    result = f"{result}\n{receipt}" if result else receipt
+        adoption = (acceptance or {}).get("adoption")
+        adoption_line = (
+            _adoption_receipt_line(adoption) if isinstance(adoption, dict) else ""
+        )
+        if adoption_line and receipt_run_id is not None:
+            # Same Run/contract/workspace scoping as the publication receipt,
+            # but the source commit is never reattributed to this order.
+            active = conn.execute(
+                "SELECT t.body, t.workspace_path FROM tasks t "
+                "JOIN task_runs r ON r.id = t.current_run_id AND r.task_id = t.id "
+                "WHERE t.id = ? AND t.current_run_id = ? "
+                "AND t.status = 'running' AND r.status = 'running'",
+                (task_id, receipt_run_id),
+            ).fetchone()
+            tokens = {
+                token.split("=", 1)[0]
+                for token in (result or "").replace("|", " ").split()
+                if "=" in token
+            }
+            if (
+                active is not None
+                and (expected_run_id is None or expected_run_id == receipt_run_id)
+                and active["body"] == row["body"]
+                and active["workspace_path"] == row["workspace_path"]
+                and tokens.isdisjoint({"publish_ref", "publish_commit", "publish_at"})
+            ):
+                kept = "\n".join(
+                    line
+                    for line in (result or "").splitlines()
+                    if "adopt_ref=" not in line
+                ).strip()
+                result = f"{kept}\n{adoption_line}" if kept else adoption_line
         if expected_run_id is None:
             cur = conn.execute(
                 """
@@ -4001,6 +5942,14 @@ def complete_task(
             )
         if cur.rowcount != 1:
             return False
+        # Persist the same proven evidence on the closing Run so consumers
+        # that read task_runs.metadata can reuse it without re-running tests.
+        if isinstance(metadata, dict):
+            _run_evidence = _delivery_evidence_record(
+                acceptance, task_id, receipt_run_id, row["body"], metadata,
+            )
+            if _run_evidence is not None:
+                metadata = {**metadata, "delivery_evidence": _run_evidence}
         # Persist the acceptance audit event atomically with the successful
         # completion and at most once per (task, run, kind). A rejected or
         # duplicate completion attempt can therefore never emit a second
@@ -4025,9 +5974,16 @@ def complete_task(
                     event_payload["tested_main_commit"] = acceptance.get("tested_main_commit")
                 if acceptance.get("tested_native_task"):
                     event_payload["tested_native_task"] = acceptance.get("tested_native_task")
+                if acceptance.get("adoption"):
+                    event_payload["adoption"] = acceptance.get("adoption")
                 if acceptance.get("deployment_source"):
                     event_payload["deployment_source"] = acceptance.get("deployment_source")
                     event_payload["source_sha"] = acceptance.get("source_sha")
+                structured = _delivery_evidence_record(
+                    acceptance, task_id, receipt_run_id, row["body"], metadata,
+                )
+                if structured is not None:
+                    event_payload["delivery_evidence"] = structured
             else:
                 event_kind = "acceptance_not_applicable"
                 event_payload = acceptance
@@ -4068,6 +6024,12 @@ def complete_task(
             "result_len": len(result) if result else 0,
             "summary": ev_summary or None,
         }
+        _event_section = (
+            _receipt if _append_receipt
+            else _material_section_from_body(_existing_body)
+        )
+        if _event_section:
+            completed_payload["material_section"] = _event_section
         if verified_cards:
             completed_payload["verified_cards"] = verified_cards
         # Carry artifact paths in the event payload so the gateway
@@ -4124,6 +6086,12 @@ def complete_task(
     # quota-wall cooldown recorded by a prior failed attempt.
     if _done_task and _done_task.assignee:
         clear_provider_quota_cooldown(_done_task.assignee)
+        try:
+            from hermes_cli import elastic_concurrency as _elastic
+
+            _elastic.note_clean_completion(_done_task.assignee)
+        except Exception:
+            pass
     _fire_kanban_lifecycle_hook(
         "kanban_task_completed",
         task_id,
@@ -4480,9 +6448,26 @@ def edit_completed_task_result(
                 (handoff_summary, run_id),
             )
             if metadata is not None:
+                # Native run identity (AROVA #590): merge caller metadata
+                # with the existing identity record instead of clobbering it.
+                prior = conn.execute(
+                    "SELECT metadata FROM task_runs WHERE id = ?",
+                    (run_id,),
+                ).fetchone()
+                prior_meta = {}
+                if prior and prior["metadata"]:
+                    try:
+                        parsed = json.loads(prior["metadata"])
+                    except Exception:
+                        parsed = None
+                    if isinstance(parsed, dict):
+                        prior_meta = parsed
+                merged_meta = dict(prior_meta)
+                if isinstance(metadata, dict):
+                    merged_meta.update(metadata)
                 conn.execute(
                     "UPDATE task_runs SET metadata = ? WHERE id = ?",
-                    (json.dumps(metadata, ensure_ascii=False), run_id),
+                    (json.dumps(merged_meta, ensure_ascii=False), run_id),
                 )
         ev_summary = (
             handoff_summary.strip().splitlines()[0][:400]
@@ -4899,12 +6884,1692 @@ class _ReopenRace(Exception):
 
 
 
+# --- AROVA native contract amendment (PASS-only) ---
+
+# Text fields AROVA's direct-native intake reads back from a card body
+# (``scripts/arova-native-direct-intake-v0.mjs``: ``taskBodyField`` /
+# ``parseTaskContractFromBody``). Order is the fingerprint's JSON key order.
+_CONTRACT_TEXT_FIELDS = (
+    "task_key", "GOAL", "PASS", "allowed_paths", "billing_policy", "data_scope",
+    "authorization_ref", "WHO", "BOUNDARY", "RETURN", "outcome_ref", "gap_key",
+    "milestone_id", "publish", "priority", "difficulty", "worker_max_turns",
+    "worker_timeout_ms",
+)
+# Optional fields AROVA renders through ``Number()``. Only plain integers keep
+# JS and Python JSON byte-identical, so anything else is refused.
+_CONTRACT_NUMERIC_FIELDS = ("priority", "worker_max_turns", "worker_timeout_ms")
+_CONTRACT_REQUIRED_FIELDS = ("task_key", "GOAL", "PASS", "allowed_paths")
+# A card is pre-acceptance only in these columns. ``review`` waits for a
+# verdict, ``done``/``archived`` are closed and any custom workflow column is
+# unknown to this kernel, so all of them are refused (fail closed) instead of
+# guessing that an amendment is still meaningful.
+_CONTRACT_AMENDABLE_STATUSES = frozenset({"triage", "todo", "scheduled", "ready", "blocked"})
+_CONTRACT_AMENDABLE_FIELDS = frozenset({"PASS", "BILLING_POLICY"})
+_BILLING_POLICY_AUTHORIZED_REF = "#568/7309189798"
+# Legacy no-order-id/no-ACK re-anchor: only an exact trusted Owner decision
+# reference may authorize the one-time CAS re-anchor. No ACK is fabricated.
+_TRUSTED_OWNER_DECISION_REFS = frozenset({"#568/7309189798"})
+_BILLING_POLICY_VALUES = frozenset({"FREE_ONLY", "AUTHORIZED_SPEND"})
+_CONTRACT_AMEND_EVENT = "contract_amended"
+# v2 payload: chain-anchored, caller-context separated from the claimed actor.
+_CONTRACT_AMEND_SCHEMA_VERSION = 2
+_CONTRACT_AMEND_ACK_SCHEMA = "AROVA-NATIVE-DIRECT-INTAKE-ACK-V1"
+_CONTRACT_ACK_ROOT_ENV = "AROVA_DIRECT_INTAKE_ACK_ROOT"
+_PASS_MIN_CHARS = 8
+_PASS_MAX_CHARS = 4000
+_MAX_AUTHORIZATION_REF_CHARS = 512
+PASS_AMEND_FILE_MAX_BYTES = 64 * 1024
+_JS_SAFE_INT = 2 ** 53 - 1
+
+
+class ContractAmendError(ValueError):
+    """A PASS-only contract amendment was refused; nothing was written."""
+
+
+# ECMAScript WhiteSpace + LineTerminator: exactly the set String.prototype.trim
+# removes. Python's str.strip() differs on U+001C..U+001F and U+0085 (it strips
+# them, JS does not) and U+FEFF (JS strips it, Python does not).
+_JS_WHITESPACE = (
+    "\t\n\v\f\r \u00a0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000\ufeff"
+)
+
+
+def _js_trim(value: Any) -> str:
+    """JS ``trimString``: only strings are trimmed; every other type reads as ''."""
+    return value.strip(_JS_WHITESPACE) if isinstance(value, str) else ""
+
+
+def _body_content(line: str) -> tuple[str, str]:
+    """``(line without its ending, ending)`` for one line of a body."""
+    for ending in ("\r\n", "\n", "\r"):
+        if line.endswith(ending):
+            return line[:-len(ending)], ending
+    return line, ""
+
+
+def _field_matches(content: str, key: str) -> bool:
+    """AROVA accepts both ``key=value`` and ``key:value`` on any line."""
+    return content.startswith(key + "=") or content.startswith(key + ":")
+
+
+def parse_contract_body(body: Optional[str]) -> dict[str, str]:
+    """Rebuild AROVA's contract text fields from a task body.
+
+    Mirrors ``taskBodyField`` (first matching line wins, value trimmed) but
+    refuses an ambiguous body: a field repeated on several lines has no
+    lossless reading, so the amendment stops instead of guessing.
+    """
+    lines = [_body_content(line)[0] for line in (body or "").split("\n")]
+
+    def one(key: str) -> str:
+        hits = [line for line in lines if _field_matches(line, key)]
+        if len(hits) > 1:
+            raise ContractAmendError(
+                f"contract body repeats {key!r} on {len(hits)} lines; refusing an ambiguous amendment"
+            )
+        return _js_trim(hits[0][len(key) + 1:]) if hits else ""
+
+    fields = {key: one(key) for key in _CONTRACT_TEXT_FIELDS}
+    if not fields["task_key"]:
+        fields["task_key"] = one("task_id/work_key")
+    for key in _CONTRACT_NUMERIC_FIELDS:
+        raw = fields[key]
+        if raw and (not re.fullmatch(r"-?[0-9]+", raw) or abs(int(raw)) > _JS_SAFE_INT):
+            raise ContractAmendError(
+                f"contract field {key}={raw!r} is not a JS-safe integer; "
+                "a byte-compatible fingerprint is impossible"
+            )
+    missing = [key for key in _CONTRACT_REQUIRED_FIELDS if not fields[key]]
+    if missing:
+        raise ContractAmendError(
+            f"body is not a complete AROVA contract (missing {', '.join(missing)})"
+        )
+    return fields
+
+
+def _js_sort_key(value: str) -> bytes:
+    """JS ``Array.sort`` compares UTF-16 code units; compare the same units."""
+    return value.encode("utf-16-be", "surrogatepass")
+
+
+def normalize_contract(fields: Mapping[str, str]) -> dict[str, Any]:
+    """The exact object AROVA's ``contractFingerprint`` hashes, in insertion order."""
+    raw_paths = fields.get("allowed_paths") or ""
+    values = raw_paths if isinstance(raw_paths, (list, tuple)) else str(raw_paths).split(",")
+    allowed_paths = sorted({_js_trim(p) for p in values if _js_trim(p)}, key=_js_sort_key)
+    norm: dict[str, Any] = {
+        "task_key": _js_trim(fields.get("task_key")),
+        "GOAL": _js_trim(fields.get("GOAL")),
+        "PASS": _js_trim(fields.get("PASS")),
+        "allowed_paths": allowed_paths,
+        "billing_policy": _js_trim(fields.get("billing_policy")) or "AUTHORIZED_SPEND",
+        "data_scope": _js_trim(fields.get("data_scope")) or "ORDINARY_NON_SENSITIVE",
+        "authorization_ref": _js_trim(fields.get("authorization_ref")),
+        "WHO": _js_trim(fields.get("WHO")),
+        "BOUNDARY": _js_trim(fields.get("BOUNDARY")),
+        "RETURN": _js_trim(fields.get("RETURN")),
+    }
+    for key in ("outcome_ref", "gap_key", "milestone_id", "publish"):
+        value = _js_trim(fields.get(key))
+        if value:
+            norm[key] = value
+    for key in ("priority", "difficulty", "worker_max_turns", "worker_timeout_ms"):
+        value = _js_trim(fields.get(key))
+        if value:
+            norm[key] = value if key == "difficulty" else int(value)
+    return norm
+
+
+def _js_json(value: Any) -> str:
+    """``JSON.stringify`` for the fingerprint object: compact, raw unicode, insertion order."""
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def contract_fingerprint(fields: Mapping[str, str]) -> str:
+    """AROVA ``contractFingerprint`` sha256, byte-compatible with the intake script."""
+    return hashlib.sha256(_js_json(normalize_contract(fields)).encode("utf-8")).hexdigest()
+
+
+def _is_contract_hash(value: Any) -> bool:
+    return bool(re.fullmatch(r"[0-9a-f]{64}", _js_trim(value)))
+
+
+def _contract_db_text(value: Any) -> str:
+    """Decode a SQLite text value without letting an odd row crash the check."""
+    if value is None:
+        return ""
+    if isinstance(value, bytes):
+        return value.decode("utf-8", "replace")
+    return str(value)
+
+
+def _contract_event_payload(row: sqlite3.Row) -> Any:
+    raw = row["payload"]
+    if raw is None:
+        return None
+    text = _contract_db_text(raw)
+    if not text:
+        return None
+    try:
+        return json.loads(text)
+    except (TypeError, ValueError):
+        return None
+
+
+def _body_field_value(body: Optional[str], key: str, *, required: bool = True) -> str:
+    """Read exactly one ``key=value`` / ``key:value`` body line (fail closed)."""
+    hits = [
+        _body_content(line)[0] for line in (body or "").split("\n")
+        if _field_matches(_body_content(line)[0], key)
+    ]
+    if len(hits) > 1:
+        raise ContractAmendError(
+            f"body has {len(hits)} {key} lines; exactly one is required"
+        )
+    if not hits:
+        if required:
+            raise ContractAmendError(
+                f"body has no {key} line; contract amendment is refused"
+            )
+        return ""
+    value = _js_trim(hits[0][len(key) + 1:])
+    if required and not value:
+        raise ContractAmendError(
+            f"body {key} line is empty; contract amendment is refused"
+        )
+    return value
+
+
+def _body_contract_hash(body: Optional[str], *, required: bool = True) -> str:
+    """The ``contract_hash=`` line: the normalized body fingerprint anchor.
+
+    On new dual-hash cards ``contract_hash=`` is the normalized card-body
+    fingerprint and the ACK canonical hash is carried separately on
+    ``intake_contract_hash=``. It is deliberately not part of
+    :func:`contract_fingerprint` (the original anchor is kept after an
+    amendment), so it is read separately and never treated as the current
+    contract hash.
+    """
+    value = _body_field_value(body, "contract_hash", required=required)
+    if not value and not required:
+        return ""
+    if not _is_contract_hash(value):
+        raise ContractAmendError("body contract_hash line is not a 64 lowercase hex fingerprint")
+    return value
+
+
+def _body_intake_contract_hash(body: Optional[str], *, allow_legacy: bool = False) -> str:
+    """The ``intake_contract_hash=`` line: the ACK canonical contract hash.
+
+    New dual-hash cards carry it explicitly. Legacy cards created before the
+    dual-hash intake fix did not carry this field; they stay read-only unless
+    the caller is the explicit one-time Owner-authorized legacy re-anchor
+    (``allow_legacy``, still bound to a matching ACK).
+    """
+    value = _body_field_value(body, "intake_contract_hash", required=False)
+    if not value:
+        if allow_legacy:
+            return ""
+        raise ContractAmendError(
+            "legacy card has no intake_contract_hash anchor; contract amendment is refused (read-only)"
+        )
+    if not _is_contract_hash(value):
+        raise ContractAmendError(
+            "body intake_contract_hash line is not a 64 lowercase hex fingerprint"
+        )
+    return value
+
+
+def _contract_ack_root(ack_root: Optional[str] = None) -> Path:
+    """Trusted AROVA direct-intake ACK root (never caller-content authority)."""
+    if ack_root:
+        return Path(ack_root).expanduser()
+    override = os.environ.get(_CONTRACT_ACK_ROOT_ENV, "").strip()
+    if override:
+        return Path(override).expanduser()
+    return kanban_home() / "arova-native-direct-intake" / "acks"
+
+
+def _verify_contract_ack(
+    task_id: str,
+    body: str,
+    fields: Mapping[str, str],
+    authorization: str,
+    *,
+    ack_root: Optional[str] = None,
+    legacy_single_hash: bool = False,
+    require_authorization_ref: bool = True,
+    legacy_contract_fingerprint: Optional[str] = None,
+) -> dict[str, str]:
+    """Bind body identity, dual hashes and authorization_ref to the trusted ACK.
+
+    The ACK is the intake-produced file for the card's ``order_id``. It must
+    match the task identity, normalized body fingerprint, ACK canonical hash
+    and ``authorization_ref``; a missing/legacy/mismatched ACK is refused before
+    any write.
+    """
+    try:
+        order_id = _body_field_value(body, "order_id")
+    except ContractAmendError:
+        order_id = ""
+    trusted_owner_decision_ref = (
+        legacy_single_hash
+        and bool(_js_trim(authorization))
+        and _js_trim(authorization) in _TRUSTED_OWNER_DECISION_REFS
+        and _js_trim(fields.get("authorization_ref")) == _js_trim(authorization)
+    )
+    if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9._-]{0,191}", order_id):
+        if trusted_owner_decision_ref and not _body_intake_contract_hash(body, allow_legacy=True):
+            # Legacy no-order-id/no-ACK contract card: the card carries no
+            # intake ACK identity. Re-anchor is allowed only when the Owner
+            # decision reference is the exact trusted authorization evidence.
+            # No ACK is fabricated and no direct DB write is performed.
+            anchor = _body_contract_hash(body, required=False) or (legacy_contract_fingerprint or "")
+            if not _is_contract_hash(anchor):
+                raise ContractAmendError(
+                    "legacy no-order-id card has neither a contract_hash line nor a verified original fingerprint"
+                )
+            return {
+                "order_id": "",
+                "ack_contract_hash": anchor,
+                "anchor_contract_hash": anchor,
+                "legacy_single_hash": True,
+                "no_order_id_reanchor": True,
+            }
+        raise ContractAmendError("body order_id is not a safe ACK file identifier")
+    write_key = _body_field_value(body, "write_key")
+    body_fingerprint = _body_contract_hash(body)
+    if legacy_single_hash:
+        # Legacy single-hash cards stored the ACK canonical hash in
+        # ``contract_hash``; there is no separate intake anchor yet.
+        intake_hash = body_fingerprint
+    else:
+        intake_hash = _body_intake_contract_hash(body)
+    ack_path = _contract_ack_root(ack_root) / f"{order_id}.json"
+    if ack_path.is_symlink() or not ack_path.is_file():
+        if trusted_owner_decision_ref and not _body_intake_contract_hash(body, allow_legacy=True):
+            # Legacy no-ACK card (order_id present but no ACK file): allow
+            # one-time CAS re-anchor only with the exact trusted Owner
+            # decision reference. No ACK is fabricated.
+            anchor = _body_contract_hash(body)
+            return {
+                "order_id": order_id,
+                "ack_contract_hash": anchor,
+                "anchor_contract_hash": anchor,
+                "legacy_single_hash": True,
+                "no_order_id_reanchor": True,
+            }
+        raise ContractAmendError(
+            f"trusted ACK not found for {order_id}: {ack_path}"
+        )
+    try:
+        ack = json.loads(ack_path.read_text(encoding="utf-8"))
+    except (OSError, UnicodeDecodeError, json.JSONDecodeError) as exc:
+        raise ContractAmendError(
+            f"trusted ACK is unreadable for {order_id}: {exc}"
+        ) from exc
+    if not isinstance(ack, dict):
+        raise ContractAmendError(f"trusted ACK for {order_id} is not a JSON object")
+    ack_schema = _js_trim(ack.get("schema"))
+    if ack_schema != _CONTRACT_AMEND_ACK_SCHEMA:
+        raise ContractAmendError(
+            f"trusted ACK schema mismatch for {order_id}: {ack_schema!r}"
+        )
+    pairs = (
+        ("order_id", _js_trim(ack.get("order_id")), order_id, "order_id"),
+        ("native_task_id", _js_trim(ack.get("native_task_id")), task_id, "native_task_id"),
+        ("task_key", _js_trim(ack.get("task_key")), _js_trim(fields.get("task_key")), "task_key"),
+        ("write_key", _js_trim(ack.get("write_key")), write_key, "write_key"),
+        (
+            "contract_hash",
+            _js_trim(ack.get("contract_hash")),
+            intake_hash,
+            "contract_hash" if legacy_single_hash else "intake_contract_hash",
+        ),
+    )
+    for field, actual, expected, body_label in pairs:
+        if actual != expected:
+            raise ContractAmendError(
+                f"trusted ACK {field} does not match body {body_label}; amendment refused"
+            )
+    ack_fingerprint = _js_trim(ack.get("contract_fingerprint"))
+    if legacy_single_hash:
+        # Legacy ACKs predate the dual-hash intake and carry neither the
+        # normalized fingerprint nor authorization_ref. If either is present
+        # it must still agree with the body/caller; absence alone is the
+        # documented legacy shape the explicit Owner-authorized mode accepts.
+        if ack_fingerprint:
+            if not _is_contract_hash(ack_fingerprint):
+                raise ContractAmendError(
+                    "trusted ACK contract_fingerprint is malformed; amendment refused"
+                )
+            if ack_fingerprint != contract_fingerprint(fields):
+                raise ContractAmendError(
+                    "trusted ACK contract_fingerprint does not match the body; amendment refused"
+                )
+    else:
+        if not _is_contract_hash(ack_fingerprint):
+            raise ContractAmendError(
+                "trusted ACK has no valid normalized contract_fingerprint; legacy card is read-only"
+            )
+        if ack_fingerprint != body_fingerprint:
+            raise ContractAmendError(
+                "trusted ACK contract_fingerprint does not match body contract_hash; amendment refused"
+            )
+    ack_authorization = _js_trim(ack.get("authorization_ref"))
+    if legacy_single_hash:
+        if ack_authorization and ack_authorization != authorization:
+            raise ContractAmendError(
+                "authorization_ref does not match the trusted ACK authorization_ref"
+            )
+    else:
+        if not ack_authorization and require_authorization_ref:
+            raise ContractAmendError(
+                "trusted ACK has no authorization_ref; amendment refused"
+            )
+        if ack_authorization != _js_trim(authorization):
+            raise ContractAmendError(
+                "authorization_ref does not match the trusted ACK authorization_ref"
+            )
+    return {
+        "order_id": order_id,
+        "ack_contract_hash": intake_hash,
+        "anchor_contract_hash": body_fingerprint,
+        "legacy_single_hash": bool(legacy_single_hash),
+    }
+
+
+def _contract_snapshot_hash(snapshot: Mapping[str, Any]) -> str:
+    """``sha256(JSON.stringify(snapshot))`` exactly as AROVA consumers recompute it."""
+    return hashlib.sha256(_js_json(snapshot).encode("utf-8")).hexdigest()
+
+
+def _sha256_text(text: str) -> str:
+    return hashlib.sha256(text.encode("utf-8")).hexdigest()
+
+
+def _session_env_value(key: str, default: str = "") -> str:
+    try:
+        from gateway.session_context import get_session_env
+
+        value = get_session_env(key, default)
+        if value:
+            return str(value)
+    except Exception:
+        pass
+    return os.environ.get(key, default) or default
+
+
+def _in_delegated_child_call_stack() -> bool:
+    """Detect the runtime's in-process delegate child when no contextvar exists.
+
+    This runtime predates ``agent.delegation_context``; a delegate_task child
+    runs ``AIAgent.run_conversation`` inside the parent process with
+    ``tools/delegate_tool.py`` on the call stack. Refuse fail-closed there too.
+    """
+    try:
+        frame = sys._getframe(1)
+        while frame is not None:
+            filename = frame.f_code.co_filename.replace("\\", "/")
+            if filename.endswith("/tools/delegate_tool.py") and frame.f_code.co_name in {
+                "delegate_task", "_build_child_agent", "_run_single_child",
+            }:
+                return True
+            frame = frame.f_back
+    except Exception:
+        return False
+    return False
+
+
+def _contract_amend_caller_context() -> dict[str, Any]:
+    """Non-forgeable-by-argument call context recorded next to the authorization.
+
+    ``--actor`` is caller-supplied text and never proves anything; these markers
+    come from the process/context the call actually runs in.
+
+    This runtime predates ``agent.delegation_context``; when that module is
+    present it is authoritative, otherwise the dispatcher worker marker
+    (``HERMES_KANBAN_TASK``), the native child platform marker
+    (``HERMES_SESSION_PLATFORM`` / ``HERMES_DELEGATED_CHILD_CONTEXT``), and
+    the in-process delegate_task call stack are used fail-closed.
+    """
+    platform = _js_trim(_session_env_value("HERMES_SESSION_PLATFORM", ""))
+    try:
+        # Optional module: newer runtimes carry the delegation contextvars; this
+        # one may not. Imported dynamically so a missing module is a runtime
+        # fallback, not a static import error.
+        from importlib import import_module
+
+        delegation_context = import_module("agent.delegation_context")
+        owned_task = str(delegation_context.owned_kanban_task() or "").strip()
+        delegated = bool(delegation_context.is_delegated_child_process_context())
+    except Exception:
+        owned_task = _js_trim(_session_env_value("HERMES_KANBAN_TASK", ""))
+        delegated = bool(
+            _js_trim(_session_env_value("HERMES_DELEGATED_CHILD_CONTEXT", ""))
+        )
+    if platform.strip().lower() in {"subagent", "child", "delegated_child"}:
+        delegated = True
+    if not delegated and _in_delegated_child_call_stack():
+        delegated = True
+    return {
+        "dispatcher_owned_worker": bool(owned_task),
+        "delegated_child": bool(delegated),
+        "owned_kanban_task": owned_task or None,
+        "os_uid": os.getuid() if hasattr(os, "getuid") else None,
+    }
+
+
+def _trusted_caller_profile() -> str:
+    """Profile the call runs for, resolved from the runtime (not from ``--actor``)."""
+    for env in ("HERMES_PROFILE_NAME", "HERMES_PROFILE"):
+        value = os.environ.get(env)
+        if value:
+            return value
+    try:
+        from hermes_cli.profiles import get_active_profile_name
+
+        return get_active_profile_name() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _assert_contract_amend_authorized(task_id: str) -> dict[str, Any]:
+    """Fail closed for dispatcher workers and delegated children.
+
+    A worker owns a board task for the duration of its Run; it may never
+    re-contract a card (its own or another) from that context. The Owner-side
+    CLI runs outside the dispatcher's task context. This is the library-level
+    gate the CLI fast-fail is not.
+    """
+    context = _contract_amend_caller_context()
+    if context["owned_kanban_task"] or context["dispatcher_owned_worker"]:
+        raise ContractAmendError(
+            f"process is the dispatcher-owned worker for {context['owned_kanban_task'] or task_id}; "
+            "a worker cannot amend contracts (Owner-side authorization required)"
+        )
+    if context["delegated_child"]:
+        raise ContractAmendError(
+            "delegate_task child contexts cannot amend contracts (Owner-side authorization required)"
+        )
+    return context
+
+
+def _assert_body_history_is_amendable(conn: sqlite3.Connection, task_id: str) -> None:
+    """Refuse when a prior edit could have changed non-PASS contract fields.
+
+    ``edit --body`` writes an ``edited`` event naming ``body``; the dashboard
+    PATCH writes an ``edited`` event with a NULL payload; ``specify`` records
+    ``changed_fields``. A NULL/unnamed payload cannot be proven harmless, so it
+    is refused too (fail closed).
+    """
+    for row in conn.execute(
+        "SELECT id, kind, payload FROM task_events WHERE task_id = ? ORDER BY id", (task_id,),
+    ):
+        kind = _contract_db_text(row["kind"])
+        if kind not in ("edited", "specified"):
+            continue
+        payload = _contract_event_payload(row)
+        if payload is None:
+            raise ContractAmendError(
+                f"task {task_id} has an untyped {kind} event (event {row['id']}); "
+                "the body may have been changed outside PASS; amendment refused"
+            )
+        if not isinstance(payload, dict):
+            raise ContractAmendError(
+                f"task {task_id} has a malformed {kind} event (event {row['id']}); "
+                "the body may have been changed outside PASS; amendment refused"
+            )
+        fields = payload.get("fields") if kind == "edited" else payload.get("changed_fields")
+        if not isinstance(fields, (list, tuple)):
+            raise ContractAmendError(
+                f"task {task_id} has a malformed {kind} event (event {row['id']}); "
+                "the body may have been changed outside PASS; amendment refused"
+            )
+        if "body" in fields:
+            raise ContractAmendError(
+                f"task {task_id} body was edited (event {row['id']}); "
+                "only PASS may change before an amendment"
+            )
+
+
+def _verify_amendment_chain(
+    conn: sqlite3.Connection,
+    task_id: str,
+    body: str,
+    current_hash: str,
+    *,
+    legacy_single_hash: bool = False,
+    legacy_contract_fingerprint: Optional[str] = None,
+) -> str:
+    """Verify the existing v2 chain reaches *body*; return the body anchor.
+
+    Writer-side mirror of AROVA's ``contractAmendmentChain``: the card must
+    carry the dual-hash anchors (``contract_hash`` body fingerprint and
+    ``intake_contract_hash`` ACK canonical hash, no legacy single-hash cards),
+    every event must be PASS-only with four valid hashes and identical snapshot
+    key sets, pre/post contract and body hashes must be continuous, and the
+    last event must describe the exact current bytes/snapshot. A legacy event
+    (pre-v2 payload) cannot be extended because consumers cannot prove it
+    PASS-only.
+    """
+    anchor = _body_contract_hash(body, required=False) or (legacy_contract_fingerprint or "")
+    if not _is_contract_hash(anchor):
+        raise ContractAmendError("body has no valid contract_hash anchor")
+    if legacy_single_hash:
+        # A verified legacy-amended chain may be extended under the same Owner
+        # authorization; virgin cards keep the one-time re-anchor rule.
+        first = conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id LIMIT 1",
+            (task_id, _CONTRACT_AMEND_EVENT),
+        ).fetchone()
+        if first is None:
+            return anchor
+        first_payload = _contract_event_payload(first)
+        if not (isinstance(first_payload, dict)
+                and first_payload.get("legacy_single_hash") is True
+                and first_payload.get("ack_contract_hash") == anchor):
+            raise ContractAmendError(
+                f"task {task_id} already has a {_CONTRACT_AMEND_EVENT} event "
+                f"(event {first['id']}); the legacy re-anchor is one-time "
+                "and cannot extend a chain"
+            )
+    intake_anchor = (
+        _body_intake_contract_hash(body, allow_legacy=True) if legacy_single_hash
+        else _body_intake_contract_hash(body)
+    )
+    previous: Optional[dict] = None
+    for row in conn.execute(
+        "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
+        (task_id, _CONTRACT_AMEND_EVENT),
+    ):
+        payload = _contract_event_payload(row)
+        if not isinstance(payload, dict) or payload.get("schema_version") != _CONTRACT_AMEND_SCHEMA_VERSION:
+            raise ContractAmendError(
+                f"task {task_id} has a legacy {_CONTRACT_AMEND_EVENT} event (event {row['id']}); "
+                "its chain cannot be proven PASS-only, so it cannot be extended"
+            )
+        changed_fields = payload.get("changed_fields")
+        if (not isinstance(changed_fields, list) or len(changed_fields) != 1
+                or changed_fields[0] not in _CONTRACT_AMENDABLE_FIELDS):
+            raise ContractAmendError(f"event {row['id']} is not a single allowed amended field; amendment refused")
+        changed_field = changed_fields[0]
+        snapshot_key = "billing_policy" if changed_field == "BILLING_POLICY" else "PASS"
+        if changed_field == "BILLING_POLICY" and _js_trim(payload.get("authorization_ref")) != _BILLING_POLICY_AUTHORIZED_REF:
+            raise ContractAmendError(f"event {row['id']} carries an unauthorized billing_policy amendment")
+        pre, post = payload.get("pre_contract_hash"), payload.get("post_contract_hash")
+        pre_body, post_body = payload.get("pre_body_sha256"), payload.get("post_body_sha256")
+        if not all(_is_contract_hash(value) for value in (pre, post, pre_body, post_body)):
+            raise ContractAmendError(f"event {row['id']} has invalid contract/body hashes")
+        if pre == post:
+            raise ContractAmendError(f"event {row['id']} has unchanged contract hashes")
+        if payload.get("ack_contract_hash") != (anchor if (legacy_single_hash and not intake_anchor) else intake_anchor):
+            raise ContractAmendError(
+                f"event {row['id']} ack_contract_hash does not match the body intake_contract_hash"
+            )
+        if payload.get("anchor_contract_hash") != anchor:
+            raise ContractAmendError(
+                f"event {row['id']} anchor_contract_hash does not match the body contract_hash"
+            )
+        before, after = payload.get("before_contract"), payload.get("after_contract")
+        if not isinstance(before, dict) or not isinstance(after, dict):
+            raise ContractAmendError(f"event {row['id']} has no contract snapshots")
+        if set(before.keys()) != set(after.keys()):
+            raise ContractAmendError(f"event {row['id']} changed snapshot fields; amendment refused")
+        if _contract_snapshot_hash(before) != pre or _contract_snapshot_hash(after) != post:
+            raise ContractAmendError(f"event {row['id']} snapshots do not match its hashes")
+        if before.get(snapshot_key) == after.get(snapshot_key):
+            raise ContractAmendError(f"event {row['id']} changed no {changed_field} value; amendment refused")
+        before_other = {k: v for k, v in before.items() if k != snapshot_key}
+        after_other = {k: v for k, v in after.items() if k != snapshot_key}
+        if before_other != after_other:
+            # Narrow legacy re-anchor exception: a legacy single-hash card may
+            # lack an authorization_ref line; the one-time re-anchor binds the
+            # trusted Owner decision ref into the body. Only that exact fill
+            # (empty -> event authorization_ref) is tolerated.
+            if payload.get("legacy_single_hash") is True:
+                allowed = dict(before_other)
+                if not _js_trim(allowed.get("authorization_ref")) and _js_trim(payload.get("authorization_ref")):
+                    allowed["authorization_ref"] = _js_trim(payload.get("authorization_ref"))
+                if allowed != after_other:
+                    raise ContractAmendError(f"event {row['id']} changed an undeclared field; amendment refused")
+            else:
+                raise ContractAmendError(f"event {row['id']} changed an undeclared field; amendment refused")
+        if previous is None:
+            # A legacy re-anchor's pre-hash is the computed body fingerprint,
+            # while the card's anchor is the ACK canonical hash it was created
+            # with; both were verified when the event was written.
+            if pre != anchor and not (
+                payload.get("legacy_single_hash") and
+                (legacy_single_hash or payload.get("legacy_contract_fingerprint") == pre)
+            ):
+                raise ContractAmendError(
+                    f"first amendment starts at {pre}, not the creation contract {anchor}; "
+                    "the body was changed before it"
+                )
+        else:
+            if pre != previous.get("post_contract_hash"):
+                raise ContractAmendError(f"amendment chain is discontinuous at event {row['id']}")
+            if pre_body != previous.get("post_body_sha256"):
+                raise ContractAmendError(f"amendment body chain is discontinuous at event {row['id']}")
+        previous = payload
+    if previous is None:
+        if legacy_single_hash:
+            return anchor
+        if current_hash != anchor:
+            raise ContractAmendError(
+                "current contract does not match the body's creation contract_hash; "
+                "the body was changed outside the amendment path"
+            )
+    else:
+        if previous.get("post_contract_hash") != current_hash:
+            raise ContractAmendError("current contract does not continue the amendment chain")
+        if previous.get("post_body_sha256") != _sha256_text(body):
+            raise ContractAmendError("current body is not the bytes the amendment chain produced")
+        current_snapshot = normalize_contract(parse_contract_body(body))
+        if _js_json(current_snapshot) != _js_json(previous.get("after_contract")):
+            raise ContractAmendError("current contract snapshot does not match the amendment chain")
+    return anchor
+
+
+def _replace_contract_field_line(body: str, field: str, new_value: str) -> str:
+    """Rewrite ONLY one declared contract field line; every other byte is preserved."""
+    lines = body.split("\n")
+    hits = [i for i, line in enumerate(lines) if _field_matches(_body_content(line)[0], field)]
+    if len(hits) != 1:
+        raise ContractAmendError(f"body has {len(hits)} {field} lines; exactly one is required")
+    index = hits[0]
+    content, ending = _body_content(lines[index])
+    raw = content[len(field) + 1:]
+    # Preserve only characters that ECMAScript trim would remove. Python's
+    # default lstrip/rstrip also remove U+001C..U+001F and U+0085, which are
+    # contract data under AROVA's JavaScript fingerprint semantics.
+    lead = raw[: len(raw) - len(raw.lstrip(_JS_WHITESPACE))]
+    trail = raw[len(raw.rstrip(_JS_WHITESPACE)):]
+    lines[index] = content[: len(field) + 1] + lead + new_value + trail + ending
+    return "\n".join(lines)
+
+
+def _replace_pass_line(body: str, new_pass: str) -> str:
+    return _replace_contract_field_line(body, "PASS", new_pass)
+
+
+def _insert_contract_field_line(body: str, key: str, value: str) -> str:
+    """Add a missing ``key=value`` line to a contract body (append at end).
+
+    Only used by the explicit one-time legacy re-anchor so the re-anchored
+    dual-hash card gains the authorization_ref anchor. Existing lines and
+    every other byte are preserved.
+    """
+    if _body_field_value(body, key, required=False):
+        raise ContractAmendError(f"body already has a {key} line")
+    if _js_trim(value) == "":
+        raise ContractAmendError(f"{key} to write is empty")
+    text = body
+    if text.endswith("\n"):
+        text = text[:-1]
+    return text + "\n" + key + "=" + value
+
+
+def _insert_intake_contract_hash(body: str, value: str) -> str:
+    """Add the missing ``intake_contract_hash`` anchor after ``contract_hash``.
+
+    Only the explicit one-time legacy re-anchor uses this. Every other byte of
+    the body is preserved.
+    """
+    if not _is_contract_hash(value):
+        raise ContractAmendError(
+            "intake_contract_hash to write is not a 64 lowercase hex fingerprint"
+        )
+    if _body_field_value(body, "intake_contract_hash", required=False):
+        raise ContractAmendError("body already has an intake_contract_hash line")
+    lines = body.split("\n")
+    hits = [
+        i for i, line in enumerate(lines)
+        if _field_matches(_body_content(line)[0], "contract_hash")
+    ]
+    if len(hits) != 1:
+        raise ContractAmendError(
+            f"body has {len(hits)} contract_hash lines; exactly one is required"
+        )
+    index = hits[0]
+    _, ending = _body_content(lines[index])
+    lines.insert(index + 1, "intake_contract_hash=" + value + ending)
+    return "\n".join(lines)
+
+
+def _clean_new_pass(value: Any) -> str:
+    text = _js_trim(value)
+    if not text:
+        raise ContractAmendError("new PASS is empty")
+    # The amendment input is the PASS *value*; a caller that pastes the whole
+    # "PASS: ..." line must not double the label on the card.
+    text = re.sub(r"^PASS\s*[:：]\s*", "", text, count=1)
+    if not text:
+        raise ContractAmendError("new PASS is empty")
+    if "\n" in text or "\r" in text:
+        raise ContractAmendError("new PASS must be a single line (the body format is line-oriented)")
+    if not _PASS_MIN_CHARS <= len(text) <= _PASS_MAX_CHARS:
+        raise ContractAmendError(
+            f"new PASS must be {_PASS_MIN_CHARS}..{_PASS_MAX_CHARS} characters, got {len(text)}"
+        )
+    return text
+
+
+def amend_task_pass(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    new_pass: str,
+    expected_contract_hash: str,
+    authorization_ref: str,
+    actor: Optional[str] = None,
+    ack_root: Optional[str] = None,
+    legacy_single_hash: bool = False,
+    field: str = "PASS",
+) -> dict[str, Any]:
+    """Amend exactly one declared field of a dual-hash AROVA contract card, atomically.
+
+    The CAS key is ``(task_id, expected_contract_hash)`` where the hash is
+    AROVA's normalized ``contractFingerprint`` rebuilt from the card body
+    (the card's ``contract_hash`` line; the ACK canonical hash is carried on
+    ``intake_contract_hash``). The amended body and a ``contract_amended`` v2
+    event with before/after snapshots are written in one ``BEGIN IMMEDIATE``
+    transaction, then the same row and every non-body column are read back
+    before COMMIT.
+
+    ``authorization_ref`` must exactly match both the card body and the
+    trusted AROVA direct-intake ACK for the card's ``order_id``; the ACK must
+    bind the task/order identity, the normalized body fingerprint
+    (``contract_fingerprint``), the ACK canonical hash and the authorization
+    reference. Legacy single-hash cards without a valid ``intake_contract_hash``
+    and matching ACK are refused (read-only), unless the caller passes the
+    explicit ``legacy_single_hash=True`` one-time Owner-authorized re-anchor:
+    then ``expected_contract_hash`` must equal the card's ``contract_hash``
+    (its ACK canonical hash), the ACK must carry that same hash, and the
+    amended body gains the ``intake_contract_hash`` anchor. ``actor`` is only a
+    self-reported display claim: the trusted caller profile and process
+    context are recorded separately and a dispatcher-owned worker or delegated
+    child is refused.
+
+    Refused (``ContractAmendError``, nothing written): worker/delegated
+    context, missing/mismatched authorization or ACK binding, legacy card,
+    hash mismatch, active claim/run, terminal or review/custom card,
+    ambiguous/incomplete body, unanchored or legacy amendment chain, prior
+    body edit, non-round-tripping replacement.
+    """
+    if field not in _CONTRACT_AMENDABLE_FIELDS:
+        raise ContractAmendError(f"unsupported amendment field {field!r}")
+    billing_policy_amendment = field == "BILLING_POLICY"
+    if billing_policy_amendment:
+        if _js_trim(authorization_ref) != _BILLING_POLICY_AUTHORIZED_REF:
+            raise ContractAmendError(
+                "billing_policy amendment requires the unified resource authorization "
+                + _BILLING_POLICY_AUTHORIZED_REF
+            )
+        clean_pass = _js_trim(new_pass)
+        if clean_pass not in _BILLING_POLICY_VALUES:
+            raise ContractAmendError("new billing_policy must be FREE_ONLY or AUTHORIZED_SPEND")
+    else:
+        clean_pass = _clean_new_pass(new_pass)
+    expected = _js_trim(expected_contract_hash)
+    if not _is_contract_hash(expected):
+        raise ContractAmendError("expected_contract_hash must be 64 lowercase hex characters")
+    claimed_actor = _js_trim(actor) or None
+    authorization = _js_trim(authorization_ref)
+    if not authorization:
+        raise ContractAmendError(
+            "authorization_ref is required: an --actor string is not Owner authorization"
+        )
+    if (
+        len(authorization) > _MAX_AUTHORIZATION_REF_CHARS
+        or "\n" in authorization or "\r" in authorization
+    ):
+        raise ContractAmendError(
+            "authorization_ref must be one line of at most "
+            f"{_MAX_AUTHORIZATION_REF_CHARS} characters"
+        )
+    caller_context = _assert_contract_amend_authorized(task_id)
+    caller_profile = _trusted_caller_profile()
+
+    with write_txn(conn):
+        before_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if before_row is None:
+            raise ContractAmendError(f"unknown task {task_id}")
+        if _contract_db_text(before_row["claim_lock"]) or before_row["current_run_id"] is not None:
+            raise ContractAmendError(
+                f"task {task_id} has an active claim/run; contract amendment is refused"
+            )
+        if conn.execute(
+            "SELECT 1 FROM task_runs WHERE task_id = ? AND ended_at IS NULL LIMIT 1", (task_id,),
+        ).fetchone():
+            raise ContractAmendError(
+                f"task {task_id} has an open run; contract amendment is refused"
+            )
+        status = _contract_db_text(before_row["status"])
+        if status not in _CONTRACT_AMENDABLE_STATUSES:
+            raise ContractAmendError(
+                f"task {task_id} is in status {status!r}; only pre-acceptance cards "
+                f"({', '.join(sorted(_CONTRACT_AMENDABLE_STATUSES))}) may be amended"
+            )
+
+        body = _contract_db_text(before_row["body"])
+        before_fields = parse_contract_body(body)
+        before_hash = contract_fingerprint(before_fields)
+        prior_legacy_events = []
+        for row in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
+            (task_id, _CONTRACT_AMEND_EVENT),
+        ):
+            payload = _contract_event_payload(row)
+            if isinstance(payload, dict):
+                prior_legacy_events.append(payload)
+        legacy_anchor = ""
+        if legacy_single_hash:
+            # A card already re-anchored through a legacy_single_hash amendment
+            # carries intake_contract_hash but no authorization_ref line. Extend
+            # that verified PASS-only chain under the same Owner reference; all
+            # chain, ACK and CAS checks stay fail-closed.
+            if _body_intake_contract_hash(body, allow_legacy=True) and not any(
+                ev.get("legacy_single_hash") is True
+                and _js_trim(ev.get("authorization_ref") or "") == authorization
+                for ev in prior_legacy_events
+            ):
+                raise ContractAmendError(
+                    f"task {task_id} already carries an intake_contract_hash; "
+                    "the legacy re-anchor mode is only for single-hash cards"
+                )
+            current_anchor = _body_contract_hash(body, required=False)
+            if current_anchor:
+                if current_anchor != expected:
+                    raise ContractAmendError(
+                        f"expected_contract_hash mismatch for {task_id}: "
+                        f"expected {expected}, current legacy anchor {current_anchor}"
+                    )
+            else:
+                # Virgin legacy card without order_id, ACK or contract_hash line.
+                # Re-anchor CAS is the exact normalized fingerprint of the
+                # untouched original body, authorized only by an exact trusted
+                # Owner decision ref in both the call and the card body.
+                declared_auth = _js_trim(before_fields.get("authorization_ref"))
+                if (
+                    _body_field_value(body, "order_id", required=False)
+                    or _js_trim(authorization) not in _TRUSTED_OWNER_DECISION_REFS
+                    or declared_auth != authorization
+                    or before_hash != expected
+                    or prior_legacy_events
+                ):
+                    raise ContractAmendError(
+                        f"task {task_id} has no contract_hash anchor; one-time Owner-authorized "
+                        "re-anchor requires an exact trusted decision ref and the original body fingerprint"
+                    )
+                legacy_anchor = before_hash
+        elif before_hash != expected:
+            raise ContractAmendError(
+                f"expected_contract_hash mismatch for {task_id}: "
+                f"expected {expected}, current {before_hash}"
+            )
+        _assert_body_history_is_amendable(conn, task_id)
+        anchor = _verify_amendment_chain(
+            conn, task_id, body, before_hash,
+            legacy_single_hash=legacy_single_hash,
+            legacy_contract_fingerprint=legacy_anchor or None,
+        )
+        declared_authorization = _js_trim(before_fields.get("authorization_ref"))
+        if legacy_single_hash:
+            # Legacy cards predate authorization_ref in the body; the caller's
+            # reference is still required and recorded in the event.
+            if declared_authorization and declared_authorization != authorization:
+                raise ContractAmendError(
+                    "authorization_ref does not match the contract body authorization_ref"
+                )
+            if not declared_authorization and prior_legacy_events and not any(
+                _js_trim(ev.get("authorization_ref") or "") == authorization
+                for ev in prior_legacy_events
+            ):
+                raise ContractAmendError(
+                    "contract has no authorization_ref; amendment refused"
+                )
+        else:
+            if not declared_authorization:
+                raise ContractAmendError(
+                    "contract has no authorization_ref; amendment refused"
+                )
+            if declared_authorization != authorization:
+                raise ContractAmendError(
+                    "authorization_ref does not match the contract body authorization_ref"
+                )
+        ack_binding = _verify_contract_ack(
+            task_id, body, before_fields, authorization, ack_root=ack_root,
+            legacy_single_hash=legacy_single_hash,
+            legacy_contract_fingerprint=legacy_anchor or None,
+        )
+
+        value_key = "billing_policy" if billing_policy_amendment else "PASS"
+        if billing_policy_amendment:
+            if _js_trim(before_fields.get("billing_policy")) == clean_pass:
+                raise ContractAmendError("new billing_policy is identical to the current value; nothing to amend")
+        after_fields = {**before_fields, value_key: clean_pass}
+        if legacy_single_hash and not _js_trim(after_fields.get("authorization_ref")):
+            # A re-anchored legacy card must carry the trusted authorization_ref
+            # anchor (the exact Owner decision ref) for the dual-hash card.
+            after_fields["authorization_ref"] = authorization
+        after_hash = contract_fingerprint(after_fields)
+        if after_hash == before_hash:
+            raise ContractAmendError(f"new {field} is identical to the current {field}; nothing to amend")
+
+        # Reuse the existing contract_amended chain as the idempotency source:
+        # never let a later amendment oscillate back to a body SHA that already
+        # appeared in this task's amendment history (event 53595 class).
+        seen_body_shas = {_sha256_text(body)}
+        for ev in prior_legacy_events:
+            for sha_key in ("pre_body_sha256", "post_body_sha256"):
+                seen_sha = ev.get(sha_key)
+                if isinstance(seen_sha, str) and len(seen_sha) == 64:
+                    seen_body_shas.add(seen_sha)
+        after_body = _replace_contract_field_line(body, value_key, clean_pass)
+        if _sha256_text(after_body) in seen_body_shas:
+            raise ContractAmendError(
+                f"task {task_id} amended {field} revisits a prior body SHA; "
+                "contract amendment oscillation refused"
+            )
+        if legacy_single_hash and not _body_contract_hash(after_body, required=False):
+            line = "contract_hash=" + ack_binding["ack_contract_hash"]
+            lines = after_body.split("\n")
+            lines.append(line)
+            after_body = "\n".join(lines)
+        if legacy_single_hash and not _body_intake_contract_hash(after_body, allow_legacy=True):
+            after_body = _insert_intake_contract_hash(
+                after_body, ack_binding["ack_contract_hash"],
+            )
+        if legacy_single_hash and not _js_trim(before_fields.get("authorization_ref")):
+            after_body = _insert_contract_field_line(
+                after_body, "authorization_ref", authorization,
+            )
+        if parse_contract_body(after_body) != after_fields:
+            raise ContractAmendError("amended body does not round-trip; refusing")
+        if (
+            _body_contract_hash(after_body) != anchor
+            or _body_intake_contract_hash(after_body) != ack_binding["ack_contract_hash"]
+        ):
+            raise ContractAmendError("amended body changed a hash anchor; refusing")
+        cursor = conn.execute(
+            "UPDATE tasks SET body = ? "
+            " WHERE id = ? AND body IS ? AND claim_lock IS NULL AND current_run_id IS NULL",
+            (after_body, task_id, body),
+        )
+        if cursor.rowcount != 1:
+            raise ContractAmendError(f"task {task_id} changed concurrently; amendment aborted")
+
+        # In-transaction readback: prove the write landed on THIS task id and
+        # that every other column (title, assignee, workspace, status, budget,
+        # claim/run identity, ...) is still the pre-image. Any divergence
+        # raises and rolls the whole amendment back.
+        after_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if after_row is None:
+            raise ContractAmendError("post-write readback: task disappeared")
+        if _contract_db_text(after_row["body"]) != after_body:
+            raise ContractAmendError("post-write readback: body is not the amended body")
+        for column in before_row.keys():
+            if column == "body":
+                continue
+            if after_row[column] != before_row[column]:
+                raise ContractAmendError(
+                    f"post-write readback: column {column!r} changed during the amendment"
+                )
+
+        payload: dict[str, Any] = {
+            "schema_version": _CONTRACT_AMEND_SCHEMA_VERSION,
+            "actor": caller_profile,
+            "actor_claimed": claimed_actor,
+            "authorization_ref": authorization,
+            "caller_context": caller_context,
+            "ack_contract_hash": ack_binding["ack_contract_hash"],
+            "anchor_contract_hash": anchor,
+            "pre_contract_hash": before_hash,
+            "post_contract_hash": after_hash,
+            "pre_body_sha256": _sha256_text(body),
+            "post_body_sha256": _sha256_text(after_body),
+            "changed_fields": [field],
+            "before_contract": normalize_contract(before_fields),
+            "after_contract": normalize_contract(after_fields),
+        }
+        if legacy_single_hash:
+            payload["legacy_single_hash"] = True
+            payload["legacy_ack_contract_hash"] = ack_binding["ack_contract_hash"]
+            payload["legacy_contract_fingerprint"] = before_hash
+            payload["legacy_pre_body_sha256"] = _sha256_text(body)
+        _append_event(conn, task_id, _CONTRACT_AMEND_EVENT, payload)
+        event_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+
+    return {
+        "task_id": task_id,
+        "event_id": event_id,
+        "actor": caller_profile,
+        "actor_claimed": claimed_actor,
+        "authorization_ref": authorization,
+        "ack_contract_hash": ack_binding["ack_contract_hash"],
+        "anchor_contract_hash": anchor,
+        "pre_contract_hash": before_hash,
+        "post_contract_hash": after_hash,
+        "pre_body_sha256": payload["pre_body_sha256"],
+        "post_body_sha256": payload["post_body_sha256"],
+        "changed_fields": [field],
+        "legacy_single_hash": bool(legacy_single_hash),
+        "readback_verified": True,
+    }
+
+
+def amend_task_billing_policy(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    new_billing_policy: str,
+    expected_contract_hash: str,
+    authorization_ref: str,
+    actor: Optional[str] = None,
+    ack_root: Optional[str] = None,
+    legacy_single_hash: bool = False,
+) -> dict[str, Any]:
+    """Amend ONLY billing_policy under the separate unified resource authorization.
+
+    Reuses the exact same CAS, ACK, body-history, chain, in-flight, terminal,
+    readback and immutable event protections as amend_task_pass, but requires
+    the dedicated billing-policy authorization ref (#568/7309189798) so a
+    PASS-only grant can never rewrite fee policy.
+
+    ``legacy_single_hash=True`` is the explicit one-time Owner-authorized
+    re-anchor of a legacy single-hash card (expected_contract_hash must equal
+    the card's existing contract_hash), the same narrow mode the PASS-only
+    legacy re-anchor uses; it still binds the trusted billing authorization.
+    """
+    return amend_task_pass(
+        conn, task_id,
+        new_pass=new_billing_policy,
+        expected_contract_hash=expected_contract_hash,
+        authorization_ref=authorization_ref,
+        actor=actor,
+        ack_root=ack_root,
+        legacy_single_hash=legacy_single_hash,
+        field="BILLING_POLICY",
+    )
+
+
+def _base_sha_delivery_commit(task_id: str, order_id: str, old_base_sha: str,
+                              source_repo: Optional[str] = None) -> Optional[str]:
+    """Return the exact-bound authoritative origin/main delivery commit.
+
+    Fail closed: requires the exact native task identity AND exact order-id
+    token in the commit message, an explicit passing test tally, ancestry in
+    origin/main, and descent from the original immutable base_sha.
+    """
+    repo = (source_repo or os.environ.get("AROVA_HERMES_REPO")
+            or "/Users/lulu/Documents/默认项目/hermes")
+    if not repo or not os.path.isdir(repo):
+        return None
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("NODE_") and k not in ("ELECTRON_RUN_AS_NODE", "DYLD_INSERT_LIBRARIES")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    def git(*args):
+        try:
+            proc = subprocess.run(["git", "-C", repo, *args], capture_output=True,
+                                  text=True, timeout=10, env=env)
+            return proc.stdout.strip() if proc.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+    out = git("log", "origin/main", "-F", f"--grep={task_id}", "-n", "40",
+              "--format=%H%x1f%ct%x1f%s%x1f%b%x1e")
+    if not out:
+        return None
+    tally = re.compile(
+        r"(?:(?<![0-9])([1-9]\d*)\s*/\s*([1-9]\d*)\s*(?:tests?\s+)?(?:pass|passed|passing|ok)\b"
+        r"|\bPASS(?:ED)?\s+(\d+)\s*/\s*(\d+)\b)", re.I)
+    fail = re.compile(r"\b(?:failed|failures?|exit[_ ]?code\s*[:=]\s*[1-9]\d*)\b", re.I)
+    zero_fail = re.compile(
+        r"(?:,\s*)?\b(?:0\s*(?:failed|failures?)|(?:failed|failures?)\s*[:=]\s*0)\b", re.I)
+    best = None
+    for rec in out.split("\x1e"):
+        text = rec.strip()
+        if not text:
+            continue
+        try:
+            sha, epoch, subject, body = text.split("\x1f", 3)
+        except ValueError:
+            continue
+        if not re.fullmatch(r"[0-9a-f]{40}", sha):
+            continue
+        native_bound = bool(
+            re.search(r"\[(?:B05\s+)?" + re.escape(task_id) + r"\]", subject)
+            or re.search(r"(?m)^(?:B05-Task|Native order):\s*" + re.escape(task_id) + r"\s*$", body))
+        order_bound = bool(re.search(
+            r"(?<![A-Za-z0-9_-])" + re.escape(order_id) + r"(?![A-Za-z0-9_-])", body))
+        if not (native_bound and order_bound):
+            continue
+        clean_body = zero_fail.sub(" ", body)
+        passing = (not fail.search(clean_body)) and any(
+            (m.group(1) and m.group(2) and m.group(1) == m.group(2))
+            or (m.group(3) and m.group(4) and m.group(3) == m.group(4))
+            for m in tally.finditer(clean_body))
+        if not passing:
+            continue
+        if git("merge-base", "--is-ancestor", sha, "origin/main") is None:
+            continue
+        if git("merge-base", "--is-ancestor", old_base_sha, sha) is None:
+            # If the original immutable base still lives in main history, the
+            # delivery must descend from it. When main history was rewritten
+            # and the old base is no longer an ancestor of origin/main at all,
+            # the exact task/order/tally-bound main commit is the authoritative
+            # delivery; do not reject it for a severed lineage.
+            if git("merge-base", "--is-ancestor", old_base_sha, "origin/main") is not None:
+                continue
+        if best is None or int(epoch) > best[0]:
+            best = (int(epoch), sha)
+    return best[1] if best else None
+
+
+def amend_base_sha(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    new_base_sha: str,
+    expected_contract_hash: str,
+    expected_old_base_sha: str,
+    authorization_ref: str,
+    actor: Optional[str] = None,
+    ack_root: Optional[str] = None,
+    source_repo: Optional[str] = None,
+    legacy_single_hash: bool = False,
+) -> dict[str, Any]:
+    """Owner-authorized, CAS-guarded correction of ONLY `base_sha`.
+
+    Statuses of already-delivered native orders can become stale while the
+    authorized fix is published onto origin/main under the same task identity.
+    This restricted correction aligns `base_sha` with the exact-bound
+    authoritative main delivery commit so claim and evaluate_completion can
+    both operate on one workspace HEAD. GOAL/PASS/BOUNDARY/RETURN, hash
+    anchors, ACK binding, amendment chain and every non-body column are
+    preserved byte-for-byte; the original contract and old base_sha are
+    permanently recorded in an append-only `base_sha_corrected` event
+    (separate from the PASS-only `contract_amended` chain).
+    """
+    caller_context = _assert_contract_amend_authorized(task_id)
+    caller_profile = _trusted_caller_profile()
+    clean_new = _js_trim(new_base_sha)
+    expected = _js_trim(expected_contract_hash)
+    expected_old = _js_trim(expected_old_base_sha)
+    raw_authorization = "" if authorization_ref is None else str(authorization_ref)
+    authorization = _js_trim(raw_authorization)
+    claimed_actor = _js_trim(actor) or None
+    if not re.fullmatch(r"[0-9a-f]{40}", clean_new):
+        raise ContractAmendError("new_base_sha must be 40 lowercase hex characters")
+    if not _is_contract_hash(expected) or not re.fullmatch(r"[0-9a-f]{40}", expected_old):
+        raise ContractAmendError("expected_contract_hash and expected_old_base_sha are required")
+    if (not authorization or len(authorization) > _MAX_AUTHORIZATION_REF_CHARS
+            or "\n" in raw_authorization or "\r" in raw_authorization):
+        raise ContractAmendError("authorization_ref is required and must be a single line")
+
+    with write_txn(conn):
+        before_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if before_row is None:
+            raise ContractAmendError(f"unknown task {task_id}")
+        status = _contract_db_text(before_row["status"])
+        if status not in ("ready", "blocked"):
+            raise ContractAmendError(
+                f"task {task_id} is in status {status!r}; base_sha correction requires ready/blocked")
+        if (_contract_db_text(before_row["claim_lock"])
+                or before_row["current_run_id"] is not None
+                or before_row["worker_pid"] is not None):
+            raise ContractAmendError(f"task {task_id} has an active claim/run/worker; correction refused")
+        if conn.execute(
+            "SELECT 1 FROM task_runs WHERE task_id = ? AND ended_at IS NULL LIMIT 1", (task_id,),
+        ).fetchone():
+            raise ContractAmendError(f"task {task_id} has an open run; correction refused")
+        reason = _contract_db_text(before_row["last_failure_error"]) or ""
+        if re.search(r"\b(?:OWNER_HOLD|SAFETY_HOLD|NO_RESUME|WAITING|UNKNOWN_EFFECT|"
+                     r"HEALTHY_IN_FLIGHT|RETRIES_EXHAUSTED)\b", reason, re.I):
+            raise ContractAmendError(f"task {task_id} is under a protected status; correction refused")
+        limit = before_row["max_retries"] or DEFAULT_FAILURE_LIMIT
+        fails = before_row["consecutive_failures"]
+        if isinstance(fails, (int, float)) and int(fails) >= int(limit):
+            raise ContractAmendError(f"task {task_id} has exhausted retries; correction refused")
+        _assert_body_history_is_amendable(conn, task_id)
+        body = _contract_db_text(before_row["body"])
+        before_fields = parse_contract_body(body)
+        anchor = _body_contract_hash(body)
+        # Outcome-driven worker-identity decoupling (B0.5-F2): legacy
+        # single-hash cards carry only the ACK canonical hash on contract_hash.
+        # A verified PASS-only amendment chain under an Owner decision is the
+        # authorization authority, so intake-time dual-hash / body
+        # authorization_ref is NOT re-required on worker handoff. Fail-closed
+        # ACK, amendment-chain, exact-bound delivery and active-state guards
+        # below stay intact; no second manual approval is demanded.
+        intake_anchor = _body_intake_contract_hash(body, allow_legacy=True)
+        prior_amendment_events = []
+        for row in conn.execute(
+            "SELECT payload FROM task_events WHERE task_id = ? AND kind = ?",
+            (task_id, _CONTRACT_AMEND_EVENT),
+        ):
+            payload = _contract_event_payload(row)
+            if isinstance(payload, dict):
+                prior_amendment_events.append(payload)
+        if legacy_single_hash:
+            # A card re-anchored through a verified legacy_single_hash PASS
+            # amendment keeps its original ACK canonical hash on contract_hash
+            # while the chain records the computed contract fingerprint. Mirror
+            # amend_pass: expected_contract_hash is that legacy anchor, and the
+            # legacy re-anchor must be one-time and under the same authorization.
+            verified_owner_amendment = any(
+                ev.get("legacy_single_hash") is True
+                and _js_trim(ev.get("authorization_ref") or "") == authorization
+                and authorization in _TRUSTED_OWNER_DECISION_REFS
+                for ev in prior_amendment_events
+            )
+            if intake_anchor and not verified_owner_amendment:
+                raise ContractAmendError(
+                    f"task {task_id} already carries an intake_contract_hash; "
+                    "the legacy re-anchor mode is only for single-hash cards"
+                )
+            if anchor != expected:
+                raise ContractAmendError(
+                    "expected_contract_hash does not match the legacy card contract_hash")
+            chain_hash = contract_fingerprint(before_fields)
+        elif intake_anchor:
+            # Dual-hash v2 cards keep the creation fingerprint in body
+            # contract_hash; PASS-only amendments advance the normalized
+            # contract_fingerprint (the chain tip). Require the caller to bind
+            # that exact current fingerprint, then let _verify_amendment_chain
+            # prove continuity, PASS-only scope and body bytes unchanged.
+            chain_hash = contract_fingerprint(before_fields)
+            if chain_hash != expected:
+                raise ContractAmendError(
+                    "expected_contract_hash does not match the dual-hash amendment chain tip")
+        else:
+            if anchor != expected:
+                raise ContractAmendError("expected_contract_hash does not match the card body contract_hash")
+            chain_hash = anchor
+        # A previous Owner-authorized base_sha correction changes only that
+        # one line. Reconstruct the exact pre-correction body bytes so the
+        # PASS-only amendment chain remains verifiable on idempotent replay
+        # without treating a worker-agnostic binding correction as a new
+        # contract edit. Any other body drift fails the byte check below.
+        prior_correction = conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = 'base_sha_corrected' "
+            "ORDER BY id DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        chain_body = body
+        if prior_correction is not None:
+            prior_payload = _contract_event_payload(prior_correction) or {}
+            prior_new = _js_trim(prior_payload.get("new_base_sha") or "")
+            prior_old = _js_trim(prior_payload.get("old_base_sha") or "")
+            if (prior_new and prior_old
+                    and _body_field_value(body, "base_sha") == prior_new):
+                reconstructed = body.replace(f"base_sha={prior_new}", f"base_sha={prior_old}", 1)
+                if (_sha256_text(reconstructed) == prior_payload.get("pre_body_sha256")
+                        and _body_field_value(reconstructed, "base_sha") == prior_old):
+                    chain_body = reconstructed
+        anchor = _verify_amendment_chain(
+            conn, task_id, chain_body, chain_hash,
+            legacy_single_hash=legacy_single_hash,
+        )
+        declared_authorization = _js_trim(before_fields.get("authorization_ref") or "")
+        if legacy_single_hash:
+            if declared_authorization and declared_authorization != authorization:
+                raise ContractAmendError("authorization_ref does not match the card body authorization_ref")
+            if not declared_authorization:
+                if authorization not in _TRUSTED_OWNER_DECISION_REFS:
+                    raise ContractAmendError(
+                        "legacy card without authorization_ref requires a trusted Owner decision reference")
+                if not verified_owner_amendment:
+                    raise ContractAmendError(
+                        "contract has no authorization_ref; base_sha correction refused")
+        elif declared_authorization != authorization:
+            raise ContractAmendError("authorization_ref does not match the card body authorization_ref")
+        ack_binding = _verify_contract_ack(
+            task_id, body, before_fields, authorization, ack_root=ack_root,
+            legacy_single_hash=legacy_single_hash)
+        old_base = _body_field_value(body, "base_sha")
+        order_id = _body_field_value(body, "order_id")
+        delivery_commit = _base_sha_delivery_commit(task_id, order_id, old_base, source_repo)
+        if delivery_commit is None or delivery_commit != clean_new:
+            raise ContractAmendError(
+                f"new_base_sha {clean_new} is not the exact-bound authoritative origin/main "
+                "delivery commit with passing tests")
+        prior = prior_correction
+        if old_base == clean_new and prior is not None:
+            payload = _contract_event_payload(prior) or {}
+            if (payload.get("new_base_sha") == clean_new
+                    and payload.get("authorization_ref") == authorization
+                    and payload.get("expected_old_base_sha", payload.get("old_base_sha")) == expected_old
+                    and payload.get("body_authorization_ref", declared_authorization) == declared_authorization
+                    and payload.get("anchor_contract_hash") == anchor
+                    and (payload.get("intake_contract_hash") or "") == intake_anchor
+                    and payload.get("delivery_commit") == delivery_commit):
+                return {"task_id": task_id, "event_id": prior["id"], "changed_fields": ["base_sha"],
+                        "old_base_sha": payload.get("old_base_sha"), "new_base_sha": clean_new,
+                        "delivery_commit": delivery_commit, "authorization_ref": authorization,
+                        "idempotent": True, "readback_verified": True}
+            raise ContractAmendError("prior base_sha correction does not match the current contract/CAS")
+        if old_base != expected_old:
+            raise ContractAmendError("expected_old_base_sha does not match the card body base_sha")
+        if old_base == clean_new:
+            raise ContractAmendError("base_sha already equals new_base_sha without a matching correction event")
+        if prior is not None:
+            raise ContractAmendError("task already has a base_sha correction; further changes require new Owner decision")
+
+        lines = body.split("\n")
+        hits = [i for i, line in enumerate(lines)
+                if _field_matches(_body_content(line)[0], "base_sha")]
+        if len(hits) != 1:
+            raise ContractAmendError(f"body has {len(hits)} base_sha lines; exactly one is required")
+        index = hits[0]
+        content, ending = _body_content(lines[index])
+        raw = content[len("base_sha") + 1:]
+        lead = raw[: len(raw) - len(raw.lstrip(_JS_WHITESPACE))]
+        trail = raw[len(raw.rstrip(_JS_WHITESPACE)):]
+        lines[index] = content[: len("base_sha") + 1] + lead + clean_new + trail + ending
+        after_body = "\n".join(lines)
+        after_fields = parse_contract_body(after_body)
+        if {k: v for k, v in after_fields.items() if k != "base_sha"} != before_fields:
+            raise ContractAmendError("corrected body changed a contract field; refusing")
+        if _body_field_value(after_body, "base_sha") != clean_new:
+            raise ContractAmendError("corrected body does not round-trip; refusing")
+        if (_body_contract_hash(after_body) != anchor
+                or _body_intake_contract_hash(after_body, allow_legacy=True) != intake_anchor):
+            raise ContractAmendError("base_sha correction changed a contract hash anchor; refusing")
+
+        cursor = conn.execute(
+            "UPDATE tasks SET body = ? "
+            " WHERE id = ? AND body IS ? AND claim_lock IS NULL AND current_run_id IS NULL",
+            (after_body, task_id, body),
+        )
+        if cursor.rowcount != 1:
+            raise ContractAmendError("task changed concurrently; base_sha correction aborted")
+        after_row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if after_row is None or _contract_db_text(after_row["body"]) != after_body:
+            raise ContractAmendError("post-write readback: body is not the corrected body")
+        for column in before_row.keys():
+            if column != "body" and after_row[column] != before_row[column]:
+                raise ContractAmendError(f"post-write readback: column {column!r} changed")
+        payload = {
+            "schema_version": _CONTRACT_AMEND_SCHEMA_VERSION,
+            "kind": "OWNER_AUTHORIZED_BASE_SHA_CORRECTION",
+            "actor": caller_profile,
+            "actor_claimed": claimed_actor,
+            "caller_context": caller_context,
+            "authorization_ref": authorization,
+            "ack_contract_hash": ack_binding["ack_contract_hash"],
+            "anchor_contract_hash": anchor,
+            "intake_contract_hash": intake_anchor or None,
+            "old_base_sha": old_base,
+            "expected_old_base_sha": expected_old,
+            "body_authorization_ref": declared_authorization,
+            "new_base_sha": clean_new,
+            "delivery_commit": delivery_commit,
+            "pre_body_sha256": _sha256_text(body),
+            "post_body_sha256": _sha256_text(after_body),
+            "before_contract": normalize_contract(before_fields),
+            "after_contract": normalize_contract(after_fields),
+            "changed_fields": ["base_sha"],
+            "pass_only_chain_preserved": True,
+        }
+        _append_event(conn, task_id, "base_sha_corrected", payload)
+        event_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+    return {
+        "task_id": task_id, "event_id": event_id, "actor": caller_profile,
+        "actor_claimed": claimed_actor, "authorization_ref": authorization,
+        "ack_contract_hash": ack_binding["ack_contract_hash"],
+        "anchor_contract_hash": anchor, "intake_contract_hash": intake_anchor or None,
+        "old_base_sha": old_base, "new_base_sha": clean_new,
+        "delivery_commit": delivery_commit, "changed_fields": ["base_sha"],
+        "pre_body_sha256": payload["pre_body_sha256"],
+        "post_body_sha256": payload["post_body_sha256"],
+        "readback_verified": True, "idempotent": False,
+    }
+
+
+# --- Model-neutral root-cause requalification after retry exhaustion ---
+# A blocked order whose consecutive-failure counter hit the native limit may
+# only resume after the recorded root cause is *verified eliminated in code*.
+# This never clears a counter by elapsed time or operator assertion; it emits
+# an audited retry_requalified event carrying the prior count and evidence.
+
+REQUALIFY_EVENT = "retry_requalified"
+_REQUALIFY_PROTECTED_MARKERS = (
+    "owner_hold", "safety_hold", "no_resume", "unknown_effect",
+    "effect_unknown", "b05_worker_effect_unknown",
+)
+
+
+class RequalifyError(ValueError):
+    """Root-cause requalification refused; nothing was written."""
+
+
+def _requalification_evidence(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    evidence_kind: str,
+    evidence_commit: Optional[str],
+    diagnosis_at: int,
+) -> dict[str, Any]:
+    """Verify root-cause elimination evidence; never trust a bare assertion."""
+    kind = _js_trim(evidence_kind).upper()
+    if kind not in ("ROUTE_LIVE_VALIDATION", "EXACT_MAIN_COMMIT"):
+        raise RequalifyError("evidence_kind must be ROUTE_LIVE_VALIDATION or EXACT_MAIN_COMMIT")
+    if kind == "ROUTE_LIVE_VALIDATION":
+        task = get_task(conn, task_id)
+        profile = _contract_db_text(task.assignee) if task is not None else ""
+        if not profile:
+            raise RequalifyError("task has no assignee profile for live route validation")
+        try:
+            from hermes_cli.resource_eligibility import (
+                is_managed_profile, resolve_profile_route,
+            )
+        except Exception as exc:  # noqa: BLE001
+            raise RequalifyError(f"managed route resolver unavailable: {exc}") from exc
+        if not is_managed_profile(profile):
+            raise RequalifyError("assignee is not a managed profile; live route validation refused")
+        route = resolve_profile_route(profile)
+        if not route.get("eligible"):
+            raise RequalifyError("live ledger route not eligible: " + str(route.get("reason") or "UNKNOWN"))
+        provider, err, _default_model = _validate_managed_profile_route(
+            profile, str(kanban_home()), route,
+        )
+        if err is not None or provider is None:
+            raise RequalifyError("live managed profile route validation failed: " + str(err))
+        return {
+            "kind": kind,
+            "ref": f"{provider}|{route.get('provider')}|{route.get('baseUrl')}|{profile}",
+            "verifiedAt": int(time.time()),
+        }
+    sha = _js_trim(evidence_commit or "")
+    if not re.fullmatch(r"[0-9a-f]{40}", sha):
+        raise RequalifyError("evidence_commit must be a 40 lowercase hex SHA")
+    repo = os.environ.get("AROVA_HERMES_REPO") or "/Users/lulu/Documents/默认项目/hermes"
+    if not os.path.isdir(repo):
+        raise RequalifyError("authoritative source repo unavailable for commit verification")
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("NODE_") and k not in ("ELECTRON_RUN_AS_NODE", "DYLD_INSERT_LIBRARIES")}
+    env["GIT_NO_LAZY_FETCH"] = "1"
+    env["GIT_TERMINAL_PROMPT"] = "0"
+
+    def git(*args: str) -> Optional[str]:
+        try:
+            proc = subprocess.run(["git", "-C", repo, *args], capture_output=True,
+                                  text=True, timeout=10, env=env)
+            return proc.stdout.strip() if proc.returncode == 0 else None
+        except (OSError, subprocess.SubprocessError):
+            return None
+
+    info = git("log", "origin/main", "-1", "--format=%H%x1f%ct%x1f%s%x1f%b", sha)
+    if info is None:
+        raise RequalifyError("evidence_commit is not an exact-bound commit in origin/main")
+    try:
+        got_sha, epoch, _subject, body = info.split("", 3)
+    except ValueError as exc:
+        raise RequalifyError("evidence_commit metadata malformed") from exc
+    if got_sha != sha or int(epoch) <= int(diagnosis_at):
+        raise RequalifyError("evidence_commit is not newer than the exhaustion diagnosis")
+    if task_id not in body:
+        raise RequalifyError("evidence_commit is not bound to this native task_id")
+    tally = re.compile(
+        r"(?:(?<![0-9])([1-9]\d*)\s*/\s*([1-9]\d*)\s*(?:tests?\s+)?(?:pass|passed|passing|ok)"
+        r"|PASS(?:ED)?\s+(\d+)\s*/\s*(\d+))", re.I)
+    clean_body = re.sub(r"(?:,\s*)?(?:0\s*(?:failed|failures?)|(?:failed|failures?)\s*[:=]\s*0)", " ", body)
+    if re.search(r"(?:failed|failures?|exit[_ ]?code\s*[:=]\s*[1-9]\d*)", clean_body, re.I):
+        raise RequalifyError("evidence_commit reports failures; refusing")
+    if not any((m.group(1) and m.group(2) and m.group(1) == m.group(2))
+               or (m.group(3) and m.group(4) and m.group(3) == m.group(4))
+               for m in tally.finditer(clean_body)):
+        raise RequalifyError("evidence_commit has no explicit passing test tally")
+    return {"kind": kind, "ref": sha, "verifiedAt": int(time.time())}
+
+
+def requalify_task_after_root_cause_fix(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    authorization_ref: str,
+    evidence_kind: str = "ROUTE_LIVE_VALIDATION",
+    evidence_commit: Optional[str] = None,
+    actor: Optional[str] = None,
+) -> dict[str, Any]:
+    """Lawfully requalify one exhausted ordinary-block order after verified fix.
+
+    Fail closed (nothing written) on worker/delegated context, protected holds,
+    unknown effect, active claim/run, missing workspace, unsatisfied parents,
+    unverified authorization ACK, mismatched exception fingerprint, or
+    unverified root-cause evidence. Emits an append-only retry_requalified
+    event carrying priorConsecutiveFailures; the CAS transition to ready is
+    the only place the failure counter is cleared.
+    """
+    caller_context = _assert_contract_amend_authorized(task_id)
+    caller_profile = _trusted_caller_profile()
+    claimed_actor = _js_trim(actor) or None
+    authorization = _js_trim(authorization_ref)
+    if not authorization or len(authorization) > _MAX_AUTHORIZATION_REF_CHARS or "\n" in authorization:
+        raise RequalifyError("authorization_ref is required and must be one bounded line")
+
+    with write_txn(conn):
+        row = conn.execute("SELECT * FROM tasks WHERE id = ?", (task_id,)).fetchone()
+        if row is None:
+            raise RequalifyError(f"unknown task {task_id}")
+        status = _contract_db_text(row["status"])
+        if status != "blocked":
+            raise RequalifyError(f"task {task_id} is {status!r}; requalification requires blocked")
+        if (_contract_db_text(row["claim_lock"]) or row["current_run_id"] is not None
+                or row["worker_pid"] is not None):
+            raise RequalifyError(f"task {task_id} has an active claim/run/worker")
+        if conn.execute("SELECT 1 FROM task_runs WHERE task_id = ? AND ended_at IS NULL LIMIT 1",
+                        (task_id,)).fetchone():
+            raise RequalifyError(f"task {task_id} has an open run")
+        prior_failures = int(row["consecutive_failures"] or 0)
+        if prior_failures < 1:
+            raise RequalifyError(f"task {task_id} is not retry-exhausted")
+        reason = _contract_db_text(row["last_failure_error"])
+        if any(marker in reason.lower() for marker in _REQUALIFY_PROTECTED_MARKERS):
+            raise RequalifyError(f"task {task_id} is under a protected/unknown-effect block")
+        undone = conn.execute(
+            "SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
+            "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if undone:
+            raise RequalifyError(f"task {task_id} has unsatisfied parent dependencies")
+        workspace = _contract_db_text(row["workspace_path"])
+        if workspace and not os.path.isdir(os.path.expanduser(workspace)):
+            raise RequalifyError(f"task {task_id} workspace missing")
+
+        body = _contract_db_text(row["body"])
+        fields = parse_contract_body(body)
+        declared_authorization = _js_trim(fields.get("authorization_ref"))
+        if declared_authorization and declared_authorization != authorization:
+            raise RequalifyError("authorization_ref does not match contract body")
+        legacy = not _body_field_value(body, "intake_contract_hash", required=False)
+        ack_binding = _verify_contract_ack(
+            task_id, body, fields, authorization, legacy_single_hash=legacy,
+        )
+
+        exc_row = conn.execute(
+            "SELECT payload, created_at FROM task_events WHERE task_id = ? "
+            "AND kind = 'exception_classified' ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if exc_row is None:
+            raise RequalifyError(f"task {task_id} has no classified exhaustion diagnosis")
+        exc = _contract_event_payload(exc_row)
+        if not isinstance(exc, dict) or exc.get("class") != EXCEPTION_CLASS_DEFECT:
+            raise RequalifyError("requalification requires a classified DEFECT exhaustion")
+        fingerprint = _js_trim(exc.get("causeFingerprint") or "")
+        if not fingerprint:
+            raise RequalifyError("exhaustion diagnosis has no cause fingerprint")
+
+        prior_events = list(conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
+            (task_id, REQUALIFY_EVENT),
+        ))
+        if prior_events:
+            last = _contract_event_payload(prior_events[-1]) or {}
+            if int(last.get("at") or 0) > int(exc_row["created_at"] or 0):
+                raise RequalifyError("task already requalified after this diagnosis; no new exhaustion")
+
+        evidence = _requalification_evidence(
+            conn, task_id, evidence_kind=evidence_kind,
+            evidence_commit=evidence_commit,
+            diagnosis_at=int(exc_row["created_at"] or 0),
+        )
+        attempts = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'retry_scheduled'",
+            (task_id,),
+        ).fetchone()[0]
+        payload = {
+            "actor": caller_profile,
+            "actor_claimed": claimed_actor,
+            "caller_context": caller_context,
+            "authorization_ref": authorization,
+            "ack_contract_hash": ack_binding["ack_contract_hash"],
+            "causeFingerprint": fingerprint,
+            "evidenceKind": evidence["kind"],
+            "evidenceRef": evidence["ref"],
+            "evidenceVerifiedAt": evidence["verifiedAt"],
+            "priorConsecutiveFailures": prior_failures,
+            "priorAttempts": attempts,
+            "at": int(time.time()),
+        }
+        upd = conn.execute(
+            "UPDATE tasks SET status = 'ready', consecutive_failures = 0, "
+            "last_failure_error = NULL, claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
+            "WHERE id = ? AND status = 'blocked' AND consecutive_failures = ?",
+            (task_id, prior_failures),
+        )
+        if upd.rowcount != 1:
+            raise RequalifyError("task changed concurrently; requalification aborted")
+        after = conn.execute("SELECT status, consecutive_failures FROM tasks WHERE id = ?",
+                             (task_id,)).fetchone()
+        if after["status"] != "ready" or int(after["consecutive_failures"]) != 0:
+            raise RequalifyError("post-write readback mismatch")
+        _append_event(conn, task_id, REQUALIFY_EVENT, payload)
+        event_id = int(conn.execute("SELECT last_insert_rowid()").fetchone()[0])
+    return {
+        "task_id": task_id, "event_id": event_id, "status": "ready",
+        "actor": caller_profile, "actor_claimed": claimed_actor,
+        "authorization_ref": authorization, "causeFingerprint": fingerprint,
+        "evidenceKind": evidence["kind"], "evidenceRef": evidence["ref"],
+        "priorConsecutiveFailures": prior_failures, "priorAttempts": attempts,
+        "readback_verified": True, "idempotent": False,
+    }
+
+
 def block_task(
     conn: sqlite3.Connection,
     task_id: str,
     *,
     reason: Optional[str] = None,
     expected_run_id: Optional[int] = None,
+    metadata: Optional[dict] = None,
 ) -> bool:
     """Transition ``running -> blocked``."""
     with write_txn(conn):
@@ -4941,6 +8606,7 @@ def block_task(
             conn, task_id,
             outcome="blocked", status="blocked",
             summary=reason,
+            metadata=metadata,
         )
         # Synthesize a run when blocking a never-claimed task so the
         # reason is preserved in attempt history.
@@ -5046,6 +8712,16 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
     """
     now = int(time.time())
     with write_txn(conn):
+        if _dispatch_excluded(task_id):
+            return False
+        original = conn.execute(
+            "SELECT * FROM tasks WHERE id=? AND status IN ('blocked','scheduled')",
+            (task_id,)).fetchone()
+        if original is None:
+            return False
+        # Publication proof needs the real unblocked event. Keep the
+        # transition provisional until the claim preflight accepts it.
+        conn.execute("SAVEPOINT native_unblock")
         stale = conn.execute(
             "SELECT current_run_id FROM tasks WHERE id = ? AND status IN ('blocked', 'scheduled')",
             (task_id,),
@@ -5087,6 +8763,14 @@ def unblock_task(conn: sqlite3.Connection, task_id: str) -> bool:
             conn, task_id, "unblocked",
             {"status": new_status} if new_status != "ready" else None,
         )
+        if new_status == "ready" and _is_native_direct_order_task(original):
+            barrier, proof = _native_claim_preflight(conn, task_id, dict(original, status="ready"))
+            if barrier:
+                conn.execute("ROLLBACK TO native_unblock")
+                conn.execute("RELEASE native_unblock")
+                _defer_once(conn, task_id, 'unblock_deferred', barrier)
+                return False
+        conn.execute("RELEASE native_unblock")
         return True
 
 
@@ -5583,6 +9267,26 @@ def _is_linked_worktree_checkout(path: Path) -> bool:
     return git_dir != common_dir
 
 
+def _main_repo_root_from_linked_worktree(path: Path) -> Optional[Path]:
+    """Return the primary checkout root behind a linked worktree, or None.
+
+    ``git rev-parse --path-format=absolute --git-common-dir`` inside a linked
+    worktree points at ``<primary-checkout>/.git``; its parent is the primary
+    checkout root. Used so a linked worktree passed as a workspace anchor is
+    never shared directly between tasks.
+    """
+    common_dir = _git_common_dir(path)
+    if common_dir is None:
+        return None
+    try:
+        candidate = common_dir.parent.resolve()
+    except Exception:
+        candidate = common_dir.parent
+    if (common_dir / "HEAD").is_file() and _git_toplevel(candidate) == candidate:
+        return candidate
+    return None
+
+
 def _nearest_existing_path(path: Path) -> Path:
     current = path
     while not current.exists() and current != current.parent:
@@ -5819,6 +9523,22 @@ def _resolve_worktree_workspace(
     requested_resolved = requested.resolve(strict=False)
 
     if requested.exists() and _is_linked_worktree_checkout(requested):
+        # A linked worktree used as an anchor must never be handed to the worker
+        # as-is: that would let multiple tasks share one checkout and destroy
+        # write isolation. Only accept it when it is already THIS task's own
+        # persisted linked worktree; otherwise resolve the primary checkout
+        # root and materialize <root>/.worktrees/<task-id> for this task.
+        if (
+            requested_resolved.parent.name == ".worktrees"
+            and requested_resolved.name == task.id
+        ):
+            actual_branch = _git_current_branch(requested)
+            return requested_resolved, actual_branch or branch_name
+        repo_root = _main_repo_root_from_linked_worktree(requested)
+        if repo_root is not None:
+            target = repo_root / ".worktrees" / task.id
+            _ensure_git_worktree(repo_root, target, branch_name)
+            return target, branch_name
         actual_branch = _git_current_branch(requested)
         return requested_resolved, actual_branch or branch_name
 
@@ -6065,6 +9785,10 @@ class DispatchResult:
     was available. Entry is ``(task_id, assignee, pool_status_reason)``.
     Prevents the dispatcher from burning paid/free quota on a lane the
     operator has already taken out of the candidate set."""
+    skipped_write_domain_conflict: list[tuple[str, str]] = field(default_factory=list)
+    """Tasks deferred because another running/same-tick worker already owns
+    the same explicit write domain (workspace path). Entry is
+    ``(task_id, write_domain_key)``. Prevents duplicate concurrent writes."""
     crashed: list[str] = field(default_factory=list)
     """Task ids reclaimed because their worker PID disappeared."""
     auto_blocked: list[str] = field(default_factory=list)
@@ -6079,6 +9803,9 @@ class DispatchResult:
     stale: list[str] = field(default_factory=list)
     """Task ids reclaimed because no progress (heartbeat) was seen
     within ``dispatch_stale_timeout_seconds``."""
+    synthetic_archived: list[str] = field(default_factory=list)
+    """Explicitly provenance-tagged synthetic test orders archived by the
+    native dispatcher. Never inferred from worker names or NULL workspaces."""
     respawn_guarded: list[tuple[str, str]] = field(default_factory=list)
     """Tasks skipped by the respawn guard, as ``(task_id, reason)`` pairs.
 
@@ -6617,6 +10344,8 @@ def detect_stale_running(
         tid = row["id"]
         lock = row["claim_lock"] or ""
 
+        if not lock.startswith(host_prefix) and _matching_local_worker(pid, tid):
+            continue
         # Terminate the worker if it's still host-local.
         termination = _terminate_reclaimed_worker(
             pid, lock, signal_fn=signal_fn,
@@ -7171,6 +10900,29 @@ def _failure_error_run_attribution(
     return best_id if best_score >= 0.75 else None
 
 
+def _independent_rate_handoff(conn, task_id, target):
+    """Only a different, uniquely identified free quota can take over early."""
+    last = conn.execute(
+        "SELECT profile, outcome FROM task_runs WHERE task_id=? AND ended_at IS NOT NULL "
+        "ORDER BY ended_at DESC, id DESC LIMIT 1", (task_id,)
+    ).fetchone()
+    if not last or last["outcome"] != "rate_limited" or not last["profile"] or last["profile"] == target:
+        return False
+    try:
+        from hermes_cli.resource_eligibility import eligibility, pool_profiles, pool_quota_identity
+        ledger = json.loads(_ledger_path().read_text())
+        if _b05_ledger_validation_error(ledger) or _b05_ledger_identity_conflicts(ledger):
+            return False
+        if not eligibility(ledger, profile=target, now=time.time(), allow_paid=False)["eligible"]:
+            return False
+        def group_ids(profile):
+            return {pool_quota_identity(p) for p in ledger["pools"] if profile in pool_profiles(p)}
+        old, new = group_ids(last["profile"]), group_ids(target)
+        return None not in old | new and len(old) == len(new) == 1 and old.isdisjoint(new)
+    except (KeyError, ValueError, TypeError, OSError, RuntimeError):
+        return False
+
+
 def check_respawn_guard(conn: sqlite3.Connection, task_id: str) -> Optional[str]:
     """Return a guard reason if ``task_id`` should NOT be re-spawned, else None.
 
@@ -7388,6 +11140,7 @@ RETRYABLE_BLOCK_PREFIXES: tuple[str, ...] = (
     "B05_ORPHANED_CLAIM_DEAD_WORKER",
     "B05_WORKER_EFFECT_UNKNOWN",
     "B05_VERIFIER_REPAIR_EXHAUSTED",
+    "PASS_AMENDMENT_VERIFIER_DEFECT_ELIMINATED",
     "Iteration budget exhausted",
     "Contract deliverable missing",
     "delivery acceptance failed",
@@ -7416,12 +11169,261 @@ RETRYABLE_BLOCK_MARKERS: tuple[str, ...] = (
 NON_RETRYABLE_MARKERS: tuple[str, ...] = (
     "PASS cannot be verified",
     "unauthorized",
+    "authentication required",
+    "provider authentication required",
+    "session/prompt failed",
     "401",
     "403",
     "invalid api key",
     "quota exhausted",
     "B05_ELIGIBILITY",
 )
+
+# Closed, desensitised exception classes for blocked-event reconciliation.
+# The dispatcher records only the class, a cause fingerprint and the next
+# action; raw cause text is never copied into the classification event.
+EXCEPTION_CLASS_SAFE_TRANSIENT = "SAFE_TRANSIENT"
+EXCEPTION_CLASS_WAITING_RESOURCE = "WAITING_RESOURCE"
+EXCEPTION_CLASS_DEFECT = "CONTRACT_VERIFIER_WORKSPACE_DEPENDENCY"
+EXCEPTION_CLASS_PROTECTED = "OWNER_SAFETY_NO_RESUME"
+EXCEPTION_CLASS_RETRY_EXHAUSTED = "RETRY_EXHAUSTED"
+EXCEPTION_CLASS_UNKNOWN_EFFECT = "UNKNOWN_EFFECT"
+EXCEPTION_CLASS_UNKNOWN = "UNKNOWN"
+
+EXCEPTION_NEXT_ACTIONS: dict[str, str] = {
+    EXCEPTION_CLASS_SAFE_TRANSIENT: "EXISTING_NATIVE_RETRY_WITHIN_CAP",
+    EXCEPTION_CLASS_WAITING_RESOURCE: "APPLY_EXISTING_RESOURCE_COOLDOWN_OR_WAIT",
+    EXCEPTION_CLASS_DEFECT: "FIX_CONTRACT_VERIFIER_WORKSPACE_OR_DEPENDENCY",
+    EXCEPTION_CLASS_PROTECTED: "KEEP_OWNER_SAFETY_NO_RESUME_HOLD",
+    EXCEPTION_CLASS_RETRY_EXHAUSTED: "STOP_AUTO_RETRY_REQUIRES_ROOT_CAUSE_FIX",
+    EXCEPTION_CLASS_UNKNOWN_EFFECT: "RECONCILE_UNKNOWN_EFFECT_NO_RETRY",
+    EXCEPTION_CLASS_UNKNOWN: "WAKE_EXISTING_HERMES_BOT_INVESTIGATION",
+}
+
+# Ordered high-to-low precedence: a safe-transient prefix never overrides a
+# concrete protected, unknown-effect, waiting/resource, or defect marker.
+EXCEPTION_CLASS_MARKERS: tuple[tuple[str, tuple[str, ...]], ...] = (
+    (EXCEPTION_CLASS_UNKNOWN_EFFECT, (
+        "unknown_effect", "unknown effect", "effect_unknown",
+        "effect unknown", "b05_worker_effect_unknown",
+    )),
+    (EXCEPTION_CLASS_PROTECTED, (
+        "owner_hold", "owner hold", "safety_hold", "safety hold",
+        "no_resume", "no resume", "safety stop", "owner decision",
+    )),
+    (EXCEPTION_CLASS_RETRY_EXHAUSTED, (
+        "retry_cap_exhausted", "retry cap exhausted", "retries exhausted",
+        "retry budget exhausted", "retry limit reached", "attempts exhausted",
+    )),
+    (EXCEPTION_CLASS_WAITING_RESOURCE, (
+        "authentication required", "provider authentication required",
+        "session/prompt failed", "no longer owns this run",
+        "quota wall", "quota exhausted", "rate limit", "rate-limit",
+        "round_credit_cap_exhausted", "frequency limit", "usage limit",
+        "429", "cooling", "cooldown",
+        "provider quota", "at capacity", "capacity reached", "entitlement",
+        "unauthorized", "invalid api key", "permission denied",
+        "credential rejected", "credential expired", "credential unavailable",
+        "missing credential", "api key rejected", "waiting", "parked",
+        "scheduled",
+    )),
+    (EXCEPTION_CLASS_DEFECT, (
+        "pass cannot be verified", "missing_test_verifier",
+        "missing test verifier", "verifier", "contract", "workspace",
+        "worktree", "allowed_paths", "allowed paths", "base_sha",
+        "dependency", "missing dependency", "not_published",
+        "publish=main", "publish failed", "review-required",
+        "test conflict", "adoption consumer", "worktree gitdir",
+        "skipped_not_a_repo", "canary", "unproven", "not executed",
+        "provider_mismatch", "publish_rebase_conflict", "publish_blocked",
+        "publish not authorized",
+        "pass boundaries", "pass boundary", "empty card", "worktree metadata",
+        "npx vitest", "tests_not_executed", "not alive", "pid ",
+    )),
+)
+
+EXCEPTION_GROUPS: dict[str, str] = {
+    EXCEPTION_CLASS_UNKNOWN_EFFECT: "UNKNOWN_EFFECT_RECONCILE",
+    EXCEPTION_CLASS_PROTECTED: "PROTECTED_HOLD",
+    EXCEPTION_CLASS_RETRY_EXHAUSTED: "RETRY_BUDGET_EXHAUSTED",
+    EXCEPTION_CLASS_WAITING_RESOURCE: "RESOURCE_WAITING_WALL",
+    EXCEPTION_CLASS_DEFECT: "DEFECT_CONTRACT_VERIFIER_WORKSPACE",
+    EXCEPTION_CLASS_SAFE_TRANSIENT: "SAFE_TRANSIENT",
+    EXCEPTION_CLASS_UNKNOWN: "UNKNOWN_CAUSE",
+}
+
+
+def exception_group(klass: str, cause_low: str) -> str:
+    """Deterministic same-cause grouping key for aggregate governance.
+
+    Keeps the closed seven-class taxonomy while letting the native dispatcher
+    merge identical root causes without creating new orders or repeating work.
+    """
+    if klass == EXCEPTION_CLASS_DEFECT:
+        if "missing_test_verifier" in cause_low or "test verifier" in cause_low or "npx vitest" in cause_low:
+            return "DEFECT_MISSING_TEST_VERIFIER"
+        if "provider_mismatch" in cause_low:
+            return "DEFECT_PROVIDER_MISMATCH"
+        if "publish" in cause_low or "worktree" in cause_low or "gitdir" in cause_low or "not_published" in cause_low:
+            return "DEFECT_PUBLISH_WORKTREE"
+        if "empty card" in cause_low:
+            return "DEFECT_EMPTY_CARD"
+        if "not alive" in cause_low or "pid " in cause_low:
+            return "DEFECT_WORKER_CRASH"
+        return "DEFECT_CONTRACT_VERIFIER_WORKSPACE"
+    if klass == EXCEPTION_CLASS_WAITING_RESOURCE:
+        if any(_has_marker(cause_low, m) for m in ("authentication required", "unauthorized", "401", "403")):
+            return "RESOURCE_WAITING_AUTH"
+        if any(_has_marker(cause_low, m) for m in ("429", "quota", "rate limit", "cooling", "cooldown")):
+            return "RESOURCE_WAITING_QUOTA"
+    return EXCEPTION_GROUPS.get(klass, "UNKNOWN_CAUSE")
+
+
+def _has_marker(low: str, marker: str) -> bool:
+    """Match a marker without mistaking hex IDs / order IDs for HTTP status."""
+    if len(marker) == 3 and marker.isdigit():
+        return re.search(
+            r"(?<![0-9a-f])" + re.escape(marker) + r"(?![0-9a-f])", low
+        ) is not None
+    return marker in low
+
+
+def _cause_fingerprint_text(low: str) -> str:
+    """Strip volatile request/session identifiers before hashing a root cause.
+
+    Production 429 walls (t_95d95d9b events 53491/53565) carry a fresh
+    ``request_id: chatcmpl-<hex>`` every attempt. Hashing the raw text gave
+    two different ``causeFingerprint`` values for one identical quota wall,
+    so ``exception_classified`` and ``record_provider_quota_wall`` were
+    replayed instead of being idempotent. HTTP status codes and the stable
+    cause words are preserved.
+    """
+    text = re.sub(
+        r"(request[_\s-]?id\s*[:=]?\s*)[\w-]{6,}", r"\1<request_id>", low
+    )
+    text = re.sub(r"\bchatcmpl-[0-9a-f]+\b", "<request_id>", text)
+    text = re.sub(r"(?<![0-9a-z])[0-9a-f]{7,40}(?![0-9a-z])", "<hex>", text)
+    return re.sub(r"\s+", " ", text).strip()
+
+
+def classify_blocked_exception(cause: str) -> dict:
+    """Classify one blocked cause into the closed exception taxonomy.
+
+    Deterministic, side-effect free, and safe to replay. Only an explicit
+    SAFE_TRANSIENT match from the existing retry whitelist may enter the
+    native retry path; every other class is recorded and left untouched.
+    """
+    text = re.sub(r"\s+", " ", str(cause or "")).strip()
+    low = text.lower()
+    klass = EXCEPTION_CLASS_UNKNOWN
+    if text.startswith("PASS_AMENDMENT_VERIFIER_DEFECT_ELIMINATED"):
+        klass = EXCEPTION_CLASS_SAFE_TRANSIENT
+    elif low:
+        matched = False
+        for name, markers in EXCEPTION_CLASS_MARKERS:
+            if any(_has_marker(low, marker) for marker in markers):
+                klass = name
+                matched = True
+                break
+        if not matched and _is_retryable(text):
+            klass = EXCEPTION_CLASS_SAFE_TRANSIENT
+    stable = _cause_fingerprint_text(low)
+    fingerprint = (
+        hashlib.sha256(stable.encode("utf-8", "replace")).hexdigest()[:16]
+        if stable else "empty"
+    )
+    return {
+        "class": klass,
+        "nextAction": EXCEPTION_NEXT_ACTIONS[klass],
+        "fingerprint": fingerprint,
+        "causeKnown": klass != EXCEPTION_CLASS_UNKNOWN,
+        "effectKnown": klass != EXCEPTION_CLASS_UNKNOWN_EFFECT,
+        "exceptionGroup": exception_group(klass, low),
+        "needsReconciliation": klass == EXCEPTION_CLASS_UNKNOWN_EFFECT,
+    }
+
+
+_EXCEPTION_RESOURCE_WALL_MARKERS: tuple[str, ...] = (
+    "authentication required", "provider authentication required",
+    "session/prompt failed", "no longer owns this run", "quota wall",
+    "quota exhausted", "rate limit", "rate-limit", "frequency limit",
+    "usage limit", "429", "provider quota", "cooling", "cooldown",
+    "at capacity", "capacity reached", "entitlement", "unauthorized",
+    "invalid api key", "permission denied", "credential rejected",
+    "credential expired", "credential unavailable", "missing credential",
+    "api key rejected",
+)
+
+
+def _is_resource_wall_cause(cause: str) -> bool:
+    low = re.sub(r"\s+", " ", str(cause or "")).lower()
+    return any(_has_marker(low, marker) for marker in _EXCEPTION_RESOURCE_WALL_MARKERS)
+
+
+def _exception_event_exists(
+    conn: sqlite3.Connection, task_id: str, kind: str, dedupe_key: str
+) -> bool:
+    rows = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? AND kind = ? "
+        "ORDER BY id DESC LIMIT 100",
+        (task_id, kind),
+    ).fetchall()
+    for row in rows:
+        try:
+            payload = json.loads(row["payload"] or "{}")
+        except (TypeError, ValueError):
+            continue
+        if isinstance(payload, dict) and payload.get("dedupeKey") == dedupe_key:
+            return True
+    return False
+
+
+def _record_exception_event(
+    conn: sqlite3.Connection,
+    task_id: str,
+    kind: str,
+    payload: dict,
+    dedupe_key: str,
+) -> bool:
+    """Insert one idempotent classification event; replay is a no-op."""
+    with write_txn(conn):
+        if _exception_event_exists(conn, task_id, kind, dedupe_key):
+            return False
+        data = dict(payload)
+        data["dedupeKey"] = dedupe_key
+        _append_event(conn, task_id, kind, data)
+        return True
+
+
+def _qualified_rotation_candidates(
+    conn: sqlite3.Connection, candidates: Iterable[str]
+) -> list[str]:
+    """Filter executor rotation to profiles that are actually qualified now.
+
+    Reuses the existing resource ledger guards; an unmanaged profile with no
+    ledger entry remains eligible. A cooled/quota-blocked/capped profile must
+    not be chosen just to be bounced back by the resource-pool guard.
+    """
+    pool = [c for c in candidates if c]
+    if not pool:
+        return []
+    try:
+        blocked = _b05_blocked_profile_reasons(conn=conn)
+    except Exception:
+        blocked = {}
+    try:
+        limits = _b05_pool_dispatch_limits(conn)
+    except Exception:
+        limits = {}
+    out: list[str] = []
+    for profile in pool:
+        if profile in blocked:
+            continue
+        info = limits.get(profile) if isinstance(limits, dict) else None
+        if isinstance(info, dict) and int(info.get("available") or 0) <= 0:
+            continue
+        out.append(profile)
+    return out
 
 
 def _retry_cap_from_config() -> int:
@@ -7436,22 +11438,25 @@ def _retry_cap_from_config() -> int:
         return DEFAULT_RETRY_CAP
 
 
+def _terminal_cause_from_payload(payload) -> str:
+    try:
+        data = json.loads(payload or "{}")
+    except Exception:
+        return str(payload or "")
+    if isinstance(data, dict):
+        return str(data.get("reason") or data.get("error") or "")
+    return str(data)
+
+
 def _latest_block_reason(conn: sqlite3.Connection, task_id: str) -> str:
     row = conn.execute(
         "SELECT payload FROM task_events "
-        "WHERE task_id = ? AND kind IN ('blocked', 'auto_blocked') "
+        "WHERE task_id = ? AND kind IN ('blocked', 'auto_blocked', "
+        "'gave_up', 'spawn_failed', 'crashed') "
         "ORDER BY created_at DESC, id DESC LIMIT 1",
         (task_id,),
     ).fetchone()
-    if row is None:
-        return ""
-    try:
-        payload = json.loads(row["payload"] or "{}")
-    except Exception:
-        return str(row["payload"] or "")
-    if isinstance(payload, dict):
-        return str(payload.get("reason") or payload.get("error") or "")
-    return str(payload)
+    return _terminal_cause_from_payload(row["payload"]) if row is not None else ""
 
 
 def _is_retryable(cause: str) -> bool:
@@ -7470,15 +11475,424 @@ def _blocked_causes(conn: sqlite3.Connection, task_id: str) -> list[str]:
         "ORDER BY created_at DESC, id DESC LIMIT 4",
         (task_id,),
     ).fetchall()
-    causes = []
-    for row in rows:
-        try:
-            payload = json.loads(row["payload"] or "{}")
-        except Exception:
-            causes.append(str(row["payload"] or ""))
+    if not rows:
+        # Cards that end via gave_up/spawn_failed/crashed never wrote a
+        # blocked event; classify their deterministic terminal cause on the
+        # existing dispatcher tick instead of leaving them UNKNOWN.
+        rows = conn.execute(
+            "SELECT payload FROM task_events "
+            "WHERE task_id = ? AND kind IN ('gave_up', 'spawn_failed', 'crashed') "
+            "ORDER BY created_at DESC, id DESC LIMIT 4",
+            (task_id,),
+        ).fetchall()
+    return [_terminal_cause_from_payload(row["payload"]) for row in rows]
+
+
+# --- Stale verifier classification after a lawful PASS-only amendment ---
+# A chain-verified PASS-only amendment can eliminate the historical
+# missing_test_verifier / unsupported_verifier gate. Workers sometimes quote the
+# pre-amendment diagnosis (or another order's exhausted retry budget) in a later
+# blocked reason; reusing that historical text keeps emitting
+# DEFECT_MISSING_TEST_VERIFIER / RETRY_EXHAUSTED although the CURRENT contract
+# already parses cleanly. Only a v2 amendment whose post-image equals the
+# CURRENT body byte-for-byte can clear a stale verifier class.
+_STALE_VERIFIER_CAUSE_MARKERS: tuple[str, ...] = (
+    "missing_test_verifier",
+    "missing test verifier",
+    "pass cannot be verified",
+    "unsupported_verifier",
+    "unsupported verifier",
+    "no explicit supported verifier",
+    "acceptance_gate_missing_test_verifier",
+    "npx vitest run",
+)
+_AMENDMENT_INDEPENDENT_BLOCKER_MARKERS: tuple[str, ...] = (
+    "owner_hold", "owner hold", "safety_hold", "safety hold",
+    "no_resume", "no resume", "unknown_effect", "unknown effect",
+    "effect_unknown", "b05_worker_effect_unknown",
+    "429", "rate limit", "rate-limit", "quota wall", "quota exhausted",
+    "round_credit_cap_exhausted", "authentication required", "cooldown",
+    "cooling", "allowed_paths", "allowed paths", "base_sha",
+    "worktree gitdir", "workspace git broken", "not a git repository",
+    "not_published", "publish=main requires", "publish failed",
+    "publish_rebase_conflict", "publish_blocked",
+    "head is not contained in origin/main", "precondition+publish",
+    "required exact commit", "contract requires exact-commit",
+    "reviewer independence", "stale (external", "empty card",
+    "missing dependency",
+)
+_AMENDMENT_RECOVERY_CAUSE = (
+    "PASS_AMENDMENT_VERIFIER_DEFECT_ELIMINATED_AWAITING_NATIVE_RETRY"
+)
+
+
+def _verifier_amendment_event_id(conn: sqlite3.Connection, task_id: str, body: str) -> Optional[int]:
+    """Return the latest chain-verified PASS-only amendment ending at ``body``."""
+    from hermes_cli.kanban_delivery import parse_declared_tests
+    try:
+        fields = parse_contract_body(body)
+        current_fp = contract_fingerprint(fields)
+    except Exception:
+        return None
+    if parse_declared_tests(body).get("error") is not None:
+        return None
+    current_sha = _sha256_text(body)
+    verified: Optional[int] = None
+    for row in conn.execute(
+        "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
+        (task_id, _CONTRACT_AMEND_EVENT),
+    ):
+        payload = _contract_event_payload(row)
+        if not isinstance(payload, dict) or payload.get("schema_version") != 2:
             continue
-        causes.append(str(payload.get("reason") or payload.get("error") or ""))
-    return causes
+        if not _js_trim(payload.get("authorization_ref") or ""):
+            continue
+        if payload.get("changed_fields") != ["PASS"]:
+            continue
+        if payload.get("post_body_sha256") != current_sha:
+            continue
+        if payload.get("post_contract_hash") != current_fp:
+            continue
+        verified = int(row["id"])
+    return verified
+
+
+def _effective_retry_causes(
+    conn: sqlite3.Connection, task_id: str, body: str, raw_causes: list[str],
+) -> tuple[list[str], bool]:
+    """Re-evaluate the current root cause after a lawful PASS-only amendment.
+
+    Returns ``([cause, ...], amended)``. When a chain-verified amendment
+    postdates the historical blocked event that cited a verifier defect AND the
+    current PASS parses cleanly, a stale verifier or old-retry-budget diagnosis
+    is replaced by a canonical safe-transient retry cause. Protected holds,
+    unknown effects, active runs, retry exhaustion and any independent current
+    blocker keep the original raw cause and classification (fail closed).
+    """
+    if not raw_causes:
+        return raw_causes, False
+    amend_id = _verifier_amendment_event_id(conn, task_id, body)
+    if amend_id is None:
+        return raw_causes, False
+    stale_before_amend = False
+    for row in conn.execute(
+        "SELECT id, payload FROM task_events WHERE task_id = ? "
+        "AND kind IN ('blocked', 'auto_blocked', 'gave_up', 'spawn_failed', 'crashed') "
+        "ORDER BY id",
+        (task_id,),
+    ):
+        if int(row["id"]) >= amend_id:
+            continue
+        low = _terminal_cause_from_payload(row["payload"]).lower()
+        if any(marker in low for marker in _STALE_VERIFIER_CAUSE_MARKERS):
+            stale_before_amend = True
+            break
+    if not stale_before_amend:
+        return raw_causes, False
+    # Consider the newest terminal event of ANY kind (gave_up/spawn_failed can
+    # be newer than the last blocked event) and the task's last_failure_error,
+    # so a genuine credit/quota wall or publish conflict is never mistaken for
+    # an eliminated verifier defect.
+    latest_terminal = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? "
+        "AND kind IN ('blocked', 'auto_blocked', 'gave_up', 'spawn_failed', 'crashed') "
+        "ORDER BY created_at DESC, id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    task_row = conn.execute(
+        "SELECT last_failure_error FROM tasks WHERE id = ?", (task_id,)
+    ).fetchone()
+    independent_evidence = " ".join([
+        _terminal_cause_from_payload(latest_terminal["payload"]) if latest_terminal else "",
+        _contract_db_text(task_row["last_failure_error"]) if task_row else "",
+    ]).strip()
+    current_evidence = (raw_causes[0] + " " + independent_evidence).lower()
+    if any(marker in current_evidence for marker in _AMENDMENT_INDEPENDENT_BLOCKER_MARKERS):
+        # The amendment is real, but an independent current blocker remains.
+        # Classify THAT actual cause instead of the stale verifier text; no
+        # recovery is granted because the resulting class is not SAFE_TRANSIENT.
+        return [independent_evidence or raw_causes[0]], True
+    if (
+        any(marker in raw_causes[0].lower() for marker in _REQUALIFY_PROTECTED_MARKERS)
+        or any(marker in (body or "").lower() for marker in _REQUALIFY_PROTECTED_MARKERS)
+    ):
+        return raw_causes, False
+    exc = conn.execute(
+        "SELECT payload FROM task_events WHERE task_id = ? "
+        "AND kind = 'exception_classified' ORDER BY id DESC LIMIT 1",
+        (task_id,),
+    ).fetchone()
+    exc_payload = _contract_event_payload(exc) if exc is not None else None
+    if isinstance(exc_payload, dict) and exc_payload.get("class") in (
+        EXCEPTION_CLASS_PROTECTED, EXCEPTION_CLASS_UNKNOWN_EFFECT,
+    ):
+        return raw_causes, False
+    return [_AMENDMENT_RECOVERY_CAUSE], True
+
+
+# --- Automatic requalification after a verified root-cause elimination ---
+# Owner 2026-12-28 controlled-continuation policy: once a technical root cause
+# is verified eliminated in the live runtime, every exhausted ordinary order
+# blocked by that same cause is requalified once through the native Gateway
+# tick. This never clears a retry counter, never bypasses a protected hold,
+# never invents authorization, and never creates a new order or scheduler.
+
+AUTO_REQUALIFY_CAUSE_MARKERS: tuple[str, ...] = ("provider_mismatch",)
+AUTO_REQUALIFY_RESOURCE_WAIT_MARKERS: tuple[str, ...] = (
+    "429", "too many requests", "rate limit", "rate-limit", "quota",
+    "cooling", "cooldown", "free_campaign_global_limit",
+)
+
+
+def _resource_wait_requalification_target(
+    conn: sqlite3.Connection, task_id: str, row: sqlite3.Row, body: str,
+    *, diagnosis_at: int,
+) -> Optional[tuple[Optional[str], dict]]:
+    """Verify that a resource-waiting order now has a qualified live resource.
+
+    Returns ``(None, evidence)`` when the original profile's cooldown ended
+    and its live managed route validates cleanly; ``(replacement, evidence)``
+    when the original is still cooling but an interchangeable default-pool
+    member is qualified; ``None`` when no qualified resource exists (safe
+    wait). Uses ONLY the existing resource ledger and dispatcher pool guards.
+    """
+    original = _contract_db_text(row["assignee"])
+    blocked = _b05_blocked_profile_reasons(conn=conn)
+    limits = _b05_pool_dispatch_limits(conn)
+    original_available = (
+        bool(original)
+        and original not in blocked
+        and int((limits.get(original) or {}).get("available") or 0) > 0
+    )
+    if original_available:
+        try:
+            evidence = _requalification_evidence(
+                conn, task_id, evidence_kind="ROUTE_LIVE_VALIDATION",
+                evidence_commit=None, diagnosis_at=diagnosis_at,
+            )
+            return None, evidence
+        except RequalifyError:
+            pass
+    if _body_field_value(body, "model_override", required=False):
+        return None
+    try:
+        board = get_current_board()
+        defaults = read_board_metadata(board).get("default_assignees") or []
+    except Exception:
+        defaults = []
+    if not defaults:
+        try:
+            from hermes_cli.config import load_config
+            defaults = ((load_config() or {}).get("kanban") or {}).get("default_assignees") or []
+        except Exception:
+            defaults = []
+    if original not in defaults or len(defaults) < 2:
+        return None
+    candidates = _qualified_rotation_candidates(
+        conn, [p for p in defaults if p != original]
+    )
+    try:
+        from hermes_cli.resource_eligibility import resolve_profile_route
+    except Exception:
+        return None
+    for candidate in candidates:
+        route = resolve_profile_route(candidate)
+        if not isinstance(route, dict) or not route.get("eligible"):
+            continue
+        pool_id = (limits.get(candidate) or {}).get("pool_id") or route.get("poolId") or "UNKNOWN"
+        return candidate, {
+            "kind": "RESOURCE_POOL_QUALIFIED_REPLACEMENT",
+            "ref": f"{candidate}|{pool_id}|native-pool-guard",
+            "verifiedAt": int(time.time()),
+        }
+    return None
+
+
+def reconcile_root_cause_eliminated_blocks(
+    conn: sqlite3.Connection, *, retry_cap: Optional[int] = None
+) -> list[str]:
+    """Requalify blocked orders whose verified root cause is eliminated.
+
+    Scans the existing ``blocked`` set on the native Gateway tick. Two closed
+    root-cause families are handled through the same append-only
+    ``retry_requalified`` CAS transition: (1) a ``provider_mismatch`` DEFECT
+    whose live managed route now validates cleanly, and (2) a
+    ``WAITING_RESOURCE`` quota/cooldown wall whose original profile recovered
+    or whose default pool offers an interchangeable qualified replacement on
+    the SAME card. Contract ACK and ``authorization_ref`` must bind to the
+    card. ``consecutive_failures`` and all history are preserved. Protected
+    holds, unknown effects, active claims/runs, missing workspaces,
+    unsatisfied parents and missing authorization all fail closed; no
+    qualified resource keeps the card safely blocked.
+    """
+    cap = _retry_cap_from_config() if retry_cap is None else max(0, int(retry_cap))
+    if cap == 0:
+        return []
+    requalified: list[str] = []
+    rows = conn.execute(
+        "SELECT id, assignee, status, consecutive_failures, claim_lock, "
+        "current_run_id, worker_pid, workspace_path, last_failure_error "
+        "FROM tasks WHERE status = 'blocked' ORDER BY priority DESC, created_at ASC"
+    ).fetchall()
+    for row in rows:
+        task_id = row["id"]
+        if _dispatch_excluded(task_id):
+            continue
+        causes = _blocked_causes(conn, task_id)
+        evidence_text = " ".join(causes + [_contract_db_text(row["last_failure_error"])]).lower()
+        body = _contract_db_text(
+            conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()["body"]
+        )
+        exc_row = conn.execute(
+            "SELECT payload, created_at FROM task_events WHERE task_id = ? "
+            "AND kind = 'exception_classified' ORDER BY id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        exc = _contract_event_payload(exc_row) if exc_row is not None else None
+        is_defect = any(marker in evidence_text for marker in AUTO_REQUALIFY_CAUSE_MARKERS)
+        is_resource_wait = (
+            isinstance(exc, dict)
+            and exc.get("class") == EXCEPTION_CLASS_WAITING_RESOURCE
+            and any(_has_marker(evidence_text, m)
+                    for m in AUTO_REQUALIFY_RESOURCE_WAIT_MARKERS)
+        )
+        if not (is_defect or is_resource_wait):
+            continue
+        if any(marker in evidence_text for marker in _REQUALIFY_PROTECTED_MARKERS):
+            continue
+        if (row["claim_lock"] or row["current_run_id"] is not None
+                or row["worker_pid"] is not None):
+            continue
+        if conn.execute(
+            "SELECT 1 FROM task_runs WHERE task_id = ? AND ended_at IS NULL LIMIT 1",
+            (task_id,),
+        ).fetchone():
+            continue
+        undone = conn.execute(
+            "SELECT 1 FROM task_links l JOIN tasks p ON p.id = l.parent_id "
+            "WHERE l.child_id = ? AND p.status NOT IN ('done', 'archived') LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if undone:
+            continue
+        workspace = _contract_db_text(row["workspace_path"])
+        if workspace and not os.path.isdir(os.path.expanduser(workspace)):
+            continue
+        if exc_row is None or not isinstance(exc, dict):
+            continue
+        expected_class = EXCEPTION_CLASS_DEFECT if is_defect else EXCEPTION_CLASS_WAITING_RESOURCE
+        if exc.get("class") != expected_class:
+            continue
+        fingerprint = _js_trim(exc.get("causeFingerprint") or "")
+        if not fingerprint:
+            continue
+        prior = conn.execute(
+            "SELECT id, payload FROM task_events WHERE task_id = ? AND kind = ? ORDER BY id",
+            (task_id, REQUALIFY_EVENT),
+        ).fetchall()
+        if prior:
+            last = _contract_event_payload(prior[-1]) or {}
+            if int(last.get("at") or 0) > int(exc_row["created_at"] or 0):
+                continue
+        dedupe_key = f"{fingerprint}:{int(exc_row['created_at'] or 0)}"
+        if _exception_event_exists(conn, task_id, REQUALIFY_EVENT, dedupe_key):
+            continue
+        diagnosis_at = int(exc_row["created_at"] or 0)
+        replacement: Optional[str] = None
+        if is_resource_wait:
+            target = _resource_wait_requalification_target(
+                conn, task_id, row, body, diagnosis_at=diagnosis_at,
+            )
+            if target is None:
+                continue
+            replacement, evidence = target
+        else:
+            try:
+                evidence = _requalification_evidence(
+                    conn, task_id, evidence_kind="ROUTE_LIVE_VALIDATION",
+                    evidence_commit=None, diagnosis_at=diagnosis_at,
+                )
+            except RequalifyError:
+                continue
+        fields = parse_contract_body(body)
+        authorization = _js_trim(fields.get("authorization_ref"))
+        if not authorization:
+            _record_exception_event(
+                conn, task_id, "authorization_evidence_required",
+                {
+                    "class": expected_class,
+                    "causeFingerprint": fingerprint,
+                    "evidenceKind": evidence["kind"],
+                    "evidenceRef": evidence["ref"],
+                    "nextAction": "PROVIDE_EXISTING_AUTHORIZATION_REF_NO_AUTO_CLAIM",
+                },
+                dedupe_key,
+            )
+            continue
+        legacy = not _body_field_value(body, "intake_contract_hash", required=False)
+        try:
+            ack_binding = _verify_contract_ack(
+                task_id, body, fields, authorization, legacy_single_hash=legacy,
+            )
+        except ContractAmendError:
+            _record_exception_event(
+                conn, task_id, "authorization_evidence_required",
+                {
+                    "class": expected_class,
+                    "causeFingerprint": fingerprint,
+                    "evidenceKind": evidence["kind"],
+                    "evidenceRef": evidence["ref"],
+                    "nextAction": "TRUSTED_ACK_VERIFICATION_REQUIRED_NO_AUTO_CLAIM",
+                },
+                dedupe_key,
+            )
+            continue
+        attempts = conn.execute(
+            "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'retry_scheduled'",
+            (task_id,),
+        ).fetchone()[0]
+        payload = {
+            "actor": "native-gateway-tick",
+            "authorization_ref": authorization,
+            "ack_contract_hash": ack_binding["ack_contract_hash"],
+            "causeFingerprint": fingerprint,
+            "evidenceKind": evidence["kind"],
+            "evidenceRef": evidence["ref"],
+            "evidenceVerifiedAt": evidence["verifiedAt"],
+            "priorConsecutiveFailures": int(row["consecutive_failures"] or 0),
+            "priorAttempts": attempts,
+            "retryCap": cap,
+            "recoveryKind": "RESOURCE_WAIT" if is_resource_wait else "PROVIDER_MISMATCH_DEFECT",
+            "targetAssignee": replacement or row["assignee"],
+            "at": int(time.time()),
+            "dedupeKey": dedupe_key,
+        }
+        with write_txn(conn):
+            if replacement:
+                upd = conn.execute(
+                    "UPDATE tasks SET status = 'ready', assignee = ?, "
+                    "claim_lock = NULL, claim_expires = NULL, worker_pid = NULL "
+                    "WHERE id = ? AND status = 'blocked'",
+                    (replacement, task_id),
+                )
+            else:
+                upd = conn.execute(
+                    "UPDATE tasks SET status = 'ready', claim_lock = NULL, "
+                    "claim_expires = NULL, worker_pid = NULL "
+                    "WHERE id = ? AND status = 'blocked'",
+                    (task_id,),
+                )
+            if upd.rowcount != 1:
+                continue
+            if replacement:
+                _append_event(conn, task_id, "reassigned", {
+                    "from": row["assignee"], "to": replacement,
+                    "source": "kanban.resource_wait_requalification",
+                    "reason": evidence["ref"],
+                })
+            _append_event(conn, task_id, REQUALIFY_EVENT, payload)
+        requalified.append(task_id)
+    return requalified
 
 
 def _next_executor(current: Optional[str], candidates: Iterable[str]) -> Optional[str]:
@@ -7519,21 +11933,123 @@ def reconcile_retryable_blocks(
 
     retried: list[tuple[str, str, str]] = []
     rows = conn.execute(
-        "SELECT id, assignee FROM tasks WHERE status = 'blocked' "
+        "SELECT id, assignee, model_override, claim_lock, current_run_id, worker_pid "
+        "FROM tasks WHERE status = 'blocked' "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
     for row in rows:
         task_id = row["id"]
-        causes = _blocked_causes(conn, task_id)
-        if not causes:
+        if _dispatch_excluded(task_id):
             continue
+        raw_causes = _blocked_causes(conn, task_id)
+        if not raw_causes:
+            continue
+        body = _contract_db_text(
+            conn.execute("SELECT body FROM tasks WHERE id = ?", (task_id,)).fetchone()["body"]
+        )
+        causes, amended = _effective_retry_causes(conn, task_id, body, raw_causes)
         cause = causes[0]
-        if not _is_retryable(cause):
+        # Protected holds, unknown effects and healthy in-flight runs never
+        # enter the native retry path, even when a PASS amendment exists.
+        if (
+            row["claim_lock"] or row["current_run_id"] is not None
+            or row["worker_pid"] is not None
+        ):
+            continue
+        if conn.execute(
+            "SELECT 1 FROM task_runs WHERE task_id = ? AND ended_at IS NULL LIMIT 1",
+            (task_id,),
+        ).fetchone():
+            continue
+        if any(marker in raw_causes[0].lower() for marker in _REQUALIFY_PROTECTED_MARKERS):
             continue
         attempts = conn.execute(
             "SELECT COUNT(*) FROM task_events WHERE task_id = ? AND kind = 'retry_scheduled'",
             (task_id,),
         ).fetchone()[0]
+        classification = classify_blocked_exception(cause)
+        exhausted_event = conn.execute(
+            "SELECT 1 FROM task_events WHERE task_id = ? "
+            "AND kind = 'retry_cap_exhausted' LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if (
+            exhausted_event and not amended
+            and classification["class"] == EXCEPTION_CLASS_SAFE_TRANSIENT
+        ):
+            classification = {
+                **classification,
+                "class": EXCEPTION_CLASS_RETRY_EXHAUSTED,
+                "nextAction": EXCEPTION_NEXT_ACTIONS[EXCEPTION_CLASS_RETRY_EXHAUSTED],
+                "exceptionGroup": EXCEPTION_GROUPS[EXCEPTION_CLASS_RETRY_EXHAUSTED],
+                "needsReconciliation": False,
+            }
+        dedupe_key = f"{classification['class']}:{classification['fingerprint']}"
+        classified_new = _record_exception_event(
+            conn, task_id, "exception_classified",
+            {
+                "class": classification["class"],
+                "nextAction": classification["nextAction"],
+                "causeFingerprint": classification["fingerprint"],
+                "causeKnown": classification["causeKnown"],
+                "effectKnown": classification["effectKnown"],
+                "exceptionGroup": classification["exceptionGroup"],
+                "needsReconciliation": classification["needsReconciliation"],
+                "attempts": attempts,
+                "retryCap": cap,
+            },
+            dedupe_key,
+        )
+        if (
+            classified_new
+            and classification["class"] == EXCEPTION_CLASS_WAITING_RESOURCE
+            and _is_resource_wall_cause(cause)
+            and row["assignee"]
+        ):
+            # Feed the existing resource ledger once per cause fingerprint so
+            # the credential/quota wall cools this profile instead of letting
+            # rotation pick the same wall again on the next tick. Replay of the
+            # same fingerprint is a no-op and cannot extend/inflate the cooldown.
+            try:
+                record_provider_quota_wall(
+                    row["assignee"],
+                    detail="native blocked-exception resource wall",
+                )
+            except Exception:
+                pass
+        if classification["class"] == EXCEPTION_CLASS_UNKNOWN:
+            # Unknown causes are the only class that asks the existing
+            # Hermes Bot investigation/notification consumer for attention.
+            # It is an idempotent event on the SAME card; no new task,
+            # dispatcher, queue or state ledger is created.
+            _record_exception_event(
+                conn, task_id, "investigation_requested",
+                {
+                    "class": classification["class"],
+                    "nextAction": classification["nextAction"],
+                    "causeFingerprint": classification["fingerprint"],
+                    "causeKnown": classification["causeKnown"],
+                    "exceptionGroup": classification["exceptionGroup"],
+                },
+                dedupe_key,
+            )
+        if classification["class"] == EXCEPTION_CLASS_UNKNOWN_EFFECT:
+            # Effect unknown: reconcile from credible terminal evidence before
+            # any recovery. Never retry, unblock or promote on this class.
+            _record_exception_event(
+                conn, task_id, "effect_reconciliation_required",
+                {
+                    "class": classification["class"],
+                    "nextAction": classification["nextAction"],
+                    "causeFingerprint": classification["fingerprint"],
+                    "exceptionGroup": classification["exceptionGroup"],
+                },
+                dedupe_key,
+            )
+        if classification["class"] != EXCEPTION_CLASS_SAFE_TRANSIENT:
+            continue
+        if not _is_retryable(cause):
+            continue
         # Two consecutive identical causes means the retry did not change
         # anything; stop and say so instead of pretending elapsed time fixed it.
         if len(causes) >= 2 and causes[0][:160] == causes[1][:160]:
@@ -7566,7 +12082,10 @@ def reconcile_retryable_blocks(
                         {"cause": cause[:400], "attempts": attempts},
                     )
             continue
-        new_assignee = _next_executor(row["assignee"], defaults) or row["assignee"]
+        new_assignee = row["assignee"]
+        if not row["model_override"] and new_assignee in defaults:
+            qualified = _qualified_rotation_candidates(conn, defaults)
+            new_assignee = _next_executor(new_assignee, qualified) or new_assignee
         with write_txn(conn):
             cur = conn.execute(
                 "UPDATE tasks SET status = 'todo', claim_lock = NULL, "
@@ -7644,8 +12163,15 @@ def record_provider_quota_wall(
                     failures = int(prior.get("failures") or 0) + 1
                 except (TypeError, ValueError):
                     failures = 1
+            # Repeated quota walls against the same exhausted bucket use a
+            # bounded one-step backoff (base 30m -> doubled, capped at 1h) so
+            # cooldown expiry does not blindly re-hit an unrecovered wall every
+            # 30 minutes; the first wall keeps the caller's exact cooldown.
+            base = max(60, int(cooldown_seconds))
+            effective = base if failures <= 1 else min(base * 2, 3600)
             cooldowns[profile] = {
-                "until": now + max(60, int(cooldown_seconds)),
+                "until": now + effective,
+                "cooldown_seconds": effective,
                 "at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
                 "failures": failures,
                 "reason": "provider quota/entitlement wall",
@@ -7655,9 +12181,17 @@ def record_provider_quota_wall(
             tmp = path.with_suffix(path.suffix + f".tmp.{os.getpid()}")
             tmp.write_text(json.dumps(ledger, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
             os.replace(tmp, path)
-            return True
     except OSError:
         return False
+    # Feed the elastic controller AFTER releasing the ledger lock (flock is
+    # per open file description; re-entering the same lock in-process blocks).
+    try:
+        from hermes_cli import elastic_concurrency as _elastic
+
+        _elastic.note_quota_wall(profile, detail=detail)
+    except Exception:
+        pass
+    return True
 
 
 def clear_provider_quota_cooldown(profile: str) -> bool:
@@ -7689,70 +12223,1122 @@ def clear_provider_quota_cooldown(profile: str) -> bool:
         return False
 
 
-def _b05_blocked_profile_reasons() -> dict[str, str]:
-    """Read the existing resource ledger and return blocked profile reasons.
+# --- B0.5 Resource Watch tick writer ----------------------------------------
+# The Gateway dispatch tick already derives real capacity every tick from the
+# resource ledger, real ``task_runs`` evidence, a real host-pressure read and
+# the live channel readback, then publishes ``capacity.json``. The function
+# below is the ONE system writer that recomposes that same observation into
+# the SAME Owner ledger (no second ledger, no new scheduler, no polling loop):
+# ``updated_at`` becomes the real observation time again, backed by
+# recomposed content — never a bare timestamp bump. Owner policy fields pass
+# through untouched, so this never overrules the Owner, and an absent,
+# unreadable or integrity-invalid ledger is never repaired here (those states
+# stay fail-closed for the consumers).
 
-    The ledger (``<kanban-home>/kanban/resource-state.json``) is the single
-    source of truth for which model pools may take work. It was previously
-    consulted only to size total concurrency, not to filter a task's explicit
-    assignee — so a RED OpenCode pool still got spawned every time an order
-    named ``b05-iceman-worker``, burning a guaranteed failure. This helper
-    closes that gap without introducing a second ledger or scheduler.
+def _b05_compose_resource_watch_observation(detail: Any, *, now: float) -> dict:
+    """Compose the tick's Resource Watch lanes from the real detail dict.
 
-    A profile is blocked when it appears in a pool whose status is not
-    ``green`` or whose ``cooldown_until`` is still in the future. Profiles
-    absent from the ledger are untouched.
+    The host-pressure lane carries per-source timestamps that are re-read
+    every tick, so the composed snapshot is genuinely recomposed content:
+    the SHA-256 ``snapshotHash`` changes whenever the observed reality
+    changes. Derived capacity numbers ride along as a bounded summary; the
+    authoritative full projection stays ``capacity.json``.
     """
+    pressure = detail.get("host_pressure") if isinstance(detail, dict) else None
+    if not isinstance(pressure, dict):
+        pressure = {}
+    host_observation = dict(pressure)
+    host_observation["observedAtMs"] = int(now * 1000)
+    watch: dict = {
+        "schema": "AROVA-B05-RESOURCE-WATCH-SNAPSHOT-V1",
+        "observedAt": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now)),
+        "observedAtMs": int(now * 1000),
+        "source": (
+            "gateway dispatch tick: real host-pressure read + real task_runs "
+            "independent-run evidence + resource ledger readback; per-lane "
+            "observedAt fields stay authoritative for their own lane"
+        ),
+        "hostResourceObservation": host_observation,
+        "dispatchBasis": (
+            detail.get("dispatch_basis")
+            if isinstance(detail.get("dispatch_basis"), dict) else None
+        ),
+        "channels": (
+            detail.get("channels")
+            if isinstance(detail.get("channels"), list) else None
+        ),
+        "capacitySummary": {
+            key: detail.get(key)
+            for key in (
+                "board", "effective", "pool_slots", "dispatch_mode",
+                "dispatch_max_spawn", "queue_depth", "ceiling",
+                "ledger_freshness", "ledger_status",
+            )
+            if key in detail
+        },
+    }
+    hashed = {
+        key: value for key, value in watch.items() if key != "snapshotHash"
+    }
+    digest = hashlib.sha256(
+        json.dumps(hashed, ensure_ascii=False, sort_keys=True,
+                   separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+    watch["snapshotHash"] = digest
+    return watch
+
+
+def persist_resource_watch_snapshot(detail: Any, *, now: Optional[float] = None) -> dict:
+    """Persist one real Resource Watch observation into the existing ledger.
+
+    Reads the ledger inside the same advisory lock the quota-wall writers
+    use, recomposes the observation lanes from the tick's real evidence,
+    advances ``updated_at``/``updated_by`` to the real observation, then
+    atomically replaces the file with a rolling backup and a read-back
+    verify. On-disk bytes that moved between the read and the replace (a
+    concurrent non-locking Owner edit) cause a skip, so an Owner edit can
+    never be silently lost; the next tick writes it cleanly.
+    """
+    current = time.time() if now is None else float(now)
+    if not isinstance(detail, dict):
+        return {"written": False, "reason": "detail_not_a_dict"}
+    pressure = detail.get("host_pressure")
+    if not isinstance(pressure, dict) or not isinstance(pressure.get("sources"), dict):
+        # No real observation anchor this tick: never write a timestamp-only
+        # "fresh" snapshot.
+        return {"written": False, "reason": "no_host_pressure_observation"}
+    path = _ledger_path()
+    lock_path = path.with_suffix(path.suffix + ".lock")
     try:
-        path = _ledger_path()
-        ledger = json.loads(path.read_text(encoding="utf-8"))
+        import stat as stat_module
+        path.parent.mkdir(parents=True, exist_ok=True)
+        with open(lock_path, "a+", encoding="utf-8") as lockf:
+            try:
+                import fcntl
+                fcntl.flock(lockf.fileno(), fcntl.LOCK_EX)
+            except (ImportError, OSError):
+                pass
+            try:
+                before_bytes = path.read_bytes()
+                ledger = json.loads(before_bytes.decode("utf-8"))
+            except (OSError, ValueError, TypeError):
+                return {"written": False, "reason": "ledger_unreadable"}
+            if not isinstance(ledger, dict):
+                return {"written": False, "reason": "not_a_json_object"}
+            problem = _b05_ledger_validation_error(ledger, now=current)
+            if problem is not None:
+                return {"written": False, "reason": problem}
+            watch = _b05_compose_resource_watch_observation(detail, now=current)
+            try:
+                if path.read_bytes() != before_bytes:
+                    return {"written": False, "reason": "concurrent_modification"}
+            except OSError:
+                return {"written": False, "reason": "ledger_unreadable"}
+            prev_updated_by = ledger.get("updated_by")
+            if "policyUpdatedAt" not in ledger or (
+                    prev_updated_by != "gateway-resource-watch-tick-v1"):
+                # ``updated_at`` used to BE the Owner policy-edit time; the
+                # first observation write must carry that fact into its own
+                # field instead of erasing it. Every later non-tick write
+                # (a fresh Owner edit, a lifecycle change, a quota wall) is a
+                # policy-layer change and refreshes the recorded policy time;
+                # tick writes never do, so the observation clock cannot
+                # masquerade as policy provenance.
+                ledger["policyUpdatedAt"] = ledger.get("updated_at")
+                ledger["policyUpdatedBy"] = prev_updated_by
+            ledger["updated_at"] = watch["observedAt"]
+            ledger["updated_by"] = "gateway-resource-watch-tick-v1"
+            ledger["hostResourceObservation"] = watch["hostResourceObservation"]
+            ledger["resourceWatch"] = watch
+            info = path.stat()
+            text = json.dumps(ledger, ensure_ascii=False, indent=2) + "\n"
+            tmp = path.with_name(path.name + f".tmp.watch.{os.getpid()}")
+            tmp.write_text(text, encoding="utf-8")
+            os.chmod(tmp, stat_module.S_IMODE(info.st_mode))
+            backup = path.with_name(path.name + ".bak-watch-tick")
+            backup.write_bytes(before_bytes)
+            os.chmod(backup, stat_module.S_IMODE(info.st_mode))
+            os.replace(tmp, path)
+            try:
+                if json.loads(path.read_text(encoding="utf-8")) != ledger:
+                    raise ValueError("resource watch snapshot read-back mismatch")
+            except BaseException:
+                os.replace(backup, path)
+                return {"written": False, "reason": "readback_mismatch"}
+            return {
+                "written": True,
+                "observedAt": watch["observedAt"],
+                "snapshotHash": watch["snapshotHash"],
+            }
+    except OSError as exc:
+        return {"written": False, "reason": f"io_error:{exc}"}
+
+
+# --- B0.5 resource-ledger trust boundary -----------------------------------
+# The resource ledger is Owner-authoritative, but its consumers must not treat
+# an absent, corrupt, unreadable or identity-ambiguous file as "no profiles are
+# blocked". Age is NOT a blocking condition: an old-but-valid ledger is still
+# the Owner's latest declared fact, so staleness is reported (capacity.json)
+# and never stops ordinary production by itself. Keep one trust-boundary helper
+# here and let both the native dispatcher and the Gateway capacity reader use it.
+B05_LEDGER_FRESHNESS_SECONDS = 300
+B05_LEDGER_FUTURE_SKEW_SECONDS = 60
+# Independent completed-Run evidence window (seconds). A STALE ledger
+# cannot qualify resources by itself (contract GOAL/PASS); a natural Run
+# that actually completed on the profile within this window is the fresh
+# independent evidence that keeps ordinary production running.
+B05_RUN_EVIDENCE_SECONDS = 86400.0
+B05_RUN_EVIDENCE_SECONDS_MAX = 604800.0
+# Profiles known to be governed by the existing production resource ledger.
+# This is a dependency registry for fail-closed handling only — never a source
+# of quota, model identity, or eligibility. A fresh ledger supplies the live
+# profile -> pool mapping; this fallback is used only when that mapping cannot
+# be verified. Operators can extend it with comma-separated profile names in
+# AROVA_B05_MANAGED_PROFILES (or AROVA_B05_LEDGER_MANAGED_PROFILES).
+B05_LEDGER_MANAGED_PROFILES = frozenset({
+    "b05-iceman-worker",
+    "siliconflow-xing",
+    "teleaixing4-0-29b-a4b",
+    "teleaichat3-438b-a24b",
+    "tencent-hy41-flash",
+    "tencent-glm53-flash",
+    "tencent-dsv41-flash",
+})
+_b05_managed_profiles_cache: dict[str, frozenset[str]] = {}
+
+
+def _b05_ledger_freshness_seconds() -> float:
+    """Advisory freshness window; it never gates dispatch."""
+    raw = os.environ.get("AROVA_B05_LEDGER_FRESHNESS_SECONDS", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            value = 0.0
+        if value > 0 and math.isfinite(value):
+            return value
+    return float(B05_LEDGER_FRESHNESS_SECONDS)
+
+
+def _b05_parse_utc_timestamp(value: Any) -> Optional[float]:
+    if not isinstance(value, str) or not value.strip():
+        return None
+    text = value.strip()
+    if text.endswith(("Z", "z")):
+        text = text[:-1] + "+00:00"
+    try:
+        parsed = datetime.fromisoformat(text)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        return None
+    return parsed.timestamp()
+
+
+def _b05_ledger_validation_error(
+    ledger: Any, *, now: Optional[float] = None
+) -> Optional[str]:
+    """Return None for a structurally valid resource ledger.
+
+    Age is deliberately NOT an error: staleness is advisory freshness and
+    must not block ordinary production. Only a missing/unparsable observation
+    time or an impossible future timestamp is rejected here, because those are
+    integrity defects rather than age. Callers must treat any returned reason
+    as UNKNOWN resource qualification and fail closed for ledger-managed
+    profiles. Independent profiles are not part of that dependency registry.
+    """
+    if not isinstance(ledger, dict):
+        return "not_a_json_object"
+    pools = ledger.get("pools")
+    if not isinstance(pools, list) or not pools:
+        return "empty_pools"
+    for index, pool in enumerate(pools):
+        if not isinstance(pool, dict):
+            return "invalid_pool_entry"
+        # A half-valid list is not a valid ledger: one malformed record must
+        # block managed profiles instead of being silently ignored.
+        if _b05_pool_identity(pool, index) is None:
+            return "pool_identity_missing"
+        status = pool.get("status")
+        if not isinstance(status, str) or not status.strip():
+            return "invalid_pool_status"
+        raw_concurrency = pool.get("concurrency")
+        if isinstance(raw_concurrency, bool) or not isinstance(
+            raw_concurrency, (int, float)
+        ):
+            return "invalid_pool_concurrency"
+        concurrency_value = float(raw_concurrency)
+        if (
+            not math.isfinite(concurrency_value)
+            or concurrency_value < 0
+            or concurrency_value != int(concurrency_value)
+        ):
+            return "invalid_pool_concurrency"
+        until = pool.get("cooldown_until")
+        if until is not None:
+            if isinstance(until, bool):
+                return "invalid_pool_cooldown"
+            try:
+                until_value = float(until)
+            except (TypeError, ValueError, OverflowError):
+                return "invalid_pool_cooldown"
+            if not math.isfinite(until_value):
+                return "invalid_pool_cooldown"
+        profiles = pool.get("profiles")
+        if profiles is not None:
+            if not isinstance(profiles, list):
+                return "invalid_pool_profiles"
+            for name in profiles:
+                if not isinstance(name, str) or not name.strip():
+                    return "invalid_pool_profiles"
+    cooldowns = ledger.get("profileQuotaCooldowns")
+    if cooldowns is not None:
+        if not isinstance(cooldowns, dict):
+            return "invalid_profile_quota_cooldowns"
+        for profile, row in cooldowns.items():
+            if not isinstance(profile, str) or not profile.strip():
+                return "invalid_profile_quota_cooldowns"
+            if not isinstance(row, dict):
+                return f"invalid_profile_quota_cooldown:{profile.strip()}"
+            raw_until = row.get("until")
+            if isinstance(raw_until, bool) or not isinstance(
+                raw_until, (int, float)
+            ):
+                return f"invalid_profile_quota_cooldown:{profile.strip()}"
+            if not math.isfinite(float(raw_until)):
+                return f"invalid_profile_quota_cooldown:{profile.strip()}"
+    current = time.time() if now is None else float(now)
+    observed = _b05_parse_utc_timestamp(ledger.get("updated_at"))
+    if observed is None:
+        return "invalid_or_missing_updated_at"
+    if observed - current > B05_LEDGER_FUTURE_SKEW_SECONDS:
+        return "future_updated_at"
+    return None
+
+
+def _b05_ledger_freshness(
+    ledger: Any, *, now: Optional[float] = None
+) -> dict:
+    """Freshness readback with field-level timeliness.
+
+    Structural validity stays in :func:`_b05_ledger_validation_error`; age is
+    reported here and consumed by the contract STALE gate: a STALE ledger
+    qualifies resources only through independent fresh Run evidence (see
+    ``_b05_fresh_run_evidence``). Callers publish this so a dashboard shows
+    STALE/age honestly instead of faking a fresh timestamp.
+    """
+    current = time.time() if now is None else float(now)
+    window = _b05_ledger_freshness_seconds()
+    observed = (
+        _b05_parse_utc_timestamp(ledger.get("updated_at"))
+        if isinstance(ledger, dict) else None
+    )
+    if observed is None:
+        return {
+            "status": "UNKNOWN",
+            "updated_at": None,
+            "age_seconds": None,
+            "freshness_window_seconds": window,
+        }
+    age = max(0.0, current - observed)
+    return {
+        "status": "FRESH" if age <= window else "STALE",
+        "updated_at": ledger.get("updated_at"),
+        "age_seconds": round(age, 3),
+        "freshness_window_seconds": window,
+    }
+
+
+def _b05_run_evidence_seconds() -> float:
+    """Freshness window for independent completed-Run evidence.
+
+    The override is capped at seven days: a window larger than that would
+    let stale Run rows qualify a stale ledger indefinitely, silently
+    disabling the contract's STALE fail-closed gate.
+    """
+    raw = os.environ.get("AROVA_B05_RUN_EVIDENCE_SECONDS", "").strip()
+    if raw:
+        try:
+            value = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            value = 0.0
+        if value > 0 and math.isfinite(value):
+            return min(value, B05_RUN_EVIDENCE_SECONDS_MAX)
+    return float(B05_RUN_EVIDENCE_SECONDS)
+
+
+def _b05_fresh_run_evidence(
+    conn: "Optional[sqlite3.Connection]",
+    profile: str,
+    *,
+    now: Optional[float] = None,
+) -> Optional[float]:
+    """Epoch of the freshest completed natural Run for ``profile``, or None.
+
+    Independent of the resource ledger: a ``task_runs`` row with
+    ``status='done'`` and ``outcome='completed'`` is an observed fact that the
+    profile's resource actually served work within the evidence window — not a
+    declaration. Returns None when there is no usable board connection, the
+    runs table is unavailable, or the freshest completed run is older than the
+    window; callers must treat None as "no independent evidence" and fail
+    closed against a STALE ledger. Read-only: never mutates the board.
+    """
+    if conn is None or not isinstance(profile, str) or not profile.strip():
+        return None
+    current = time.time() if now is None else float(now)
+    try:
+        row = conn.execute(
+            "SELECT MAX(COALESCE(ended_at, started_at)) FROM task_runs "
+            "WHERE profile = ? AND status = 'done' AND outcome = 'completed'",
+            (profile.strip(),),
+        ).fetchone()
+    except Exception:
+        # Any failure to read the board is "no independent evidence": the
+        # caller must fail closed instead of guessing. Broad on purpose — a
+        # broken connection wrapper must never be read as a green light.
+        return None
+    if not row or row[0] is None:
+        return None
+    try:
+        latest = float(row[0])
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(latest) or latest <= 0:
+        return None
+    if latest - current > B05_LEDGER_FUTURE_SKEW_SECONDS:
+        # A future Run completion cannot prove past service and would extend
+        # the qualification window; align with the ledger future_updated_at
+        # skew instead of letting forged timestamps mint evidence.
+        return None
+    if current - latest > _b05_run_evidence_seconds():
+        return None
+    return latest
+
+
+def _b05_pool_quota_identity(pool: dict) -> Optional[str]:
+    """Declared QUOTA identity of one ledger pool record.
+
+    ``resource_id`` names a model/SKU; ``quotaPoolId`` names the account bucket
+    that actually limits concurrency. Only quota/account fields are read here,
+    so a resource id can never be mistaken for a quota pool (or vice versa).
+
+    Alias normalization: ``quotaPoolId`` and ``quota_pool_id`` are the SAME
+    semantic identity (``quota:<value>``); ``account`` and ``account_id`` are
+    the SAME semantic identity (``account:<value>``). An explicit quota field
+    always wins over an account field when both are present.
+    """
+    for key in ("quota_pool_id", "quotaPoolId"):
+        value = pool.get(key)
+        if isinstance(value, str) and value.strip():
+            return f"quota:{value.strip().casefold()}"
+    for key in ("account_id", "account"):
+        value = pool.get(key)
+        if isinstance(value, str) and value.strip():
+            return f"account:{value.strip().casefold()}"
+    return None
+
+
+def _b05_pool_resource_ids(pool: dict) -> set[str]:
+    """Model RESOURCE identities declared by a pool record (never quotas)."""
+    ids: set[str] = set()
+    for key in ("resource_id", "resourceId"):
+        value = pool.get(key)
+        if isinstance(value, str) and value.strip():
+            ids.add(value.strip())
+    for key in ("resource_ids", "resourceIds"):
+        value = pool.get(key)
+        if isinstance(value, list):
+            for item in value:
+                if isinstance(item, str) and item.strip():
+                    ids.add(item.strip())
+    return ids
+
+
+def _b05_pool_exact_resource_id(pool: dict, model: str = "") -> str:
+    """Pick the exact SKU resource id a pool served; never return the pool id.
+
+    A quota pool is an account bucket, a resource id names one model/SKU, so
+    they must never be conflated. One declared resource id is unambiguous;
+    with several, only an exact model-suffix match qualifies. Otherwise the
+    answer is UNKNOWN, which is honest.
+    """
+    ids = sorted(_b05_pool_resource_ids(pool))
+    if not ids:
+        return "UNKNOWN"
+    if len(ids) == 1:
+        return ids[0]
+    wanted = (model or "").strip().lower()
+    if wanted:
+        matches = [
+            rid for rid in ids
+            if wanted.endswith(rid.rsplit(":", 1)[-1].strip().lower())
+        ]
+        if len(matches) == 1:
+            return matches[0]
+    return "UNKNOWN"
+
+
+def _b05_pool_profiles(pool: dict) -> set[str]:
+    profiles = pool.get("profiles")
+    names: set[str] = set()
+    if isinstance(profiles, list):
+        for name in profiles:
+            if isinstance(name, str) and name.strip():
+                names.add(name.strip())
+    return names
+
+
+def _b05_pool_tier_rank(pool: dict) -> int:
+    """Unified resource tier order: L1 free (0) < L2 subscription/prepaid (1) < L3 (2).
+
+    Missing tier defaults to L1 for backward compatibility with historical
+    ledgers. L3 is interface-only and never admitted by the dispatch guard.
+    """
+    if not isinstance(pool, dict):
+        return 0
+    tier = str(pool.get("resource_tier") or "").strip().upper()
+    if tier.startswith("L3") or str(pool.get("dispatch") or "").strip().upper() == "INTERFACE_ONLY_DISABLED":
+        return 2
+    if tier.startswith("L2"):
+        return 1
+    return 0
+
+
+def _b05_pool_identity(pool: dict, index: int) -> Optional[str]:
+    """Quota identity used to avoid double-counting one shared account pool.
+
+    Prefers an explicit quota/account identity; the ledger ``id`` is the pool
+    label fallback. A ``resource_id`` is NEVER used here: two SKUs on one
+    account must collapse, while the same SKU on two accounts must stay
+    distinguishable. No positional ``index:N`` identity is ever synthesized:
+    a record without a stable identity is rejected by the trust boundary.
+    """
+    quota = _b05_pool_quota_identity(pool)
+    if quota:
+        # L1 and L2 on one shared account are separate tier groups so an L1
+        # free-quota cooldown triggers L2 fallback instead of blocking it.
+        # Real quota identity is still preserved in _b05_ledger_identity_conflicts.
+        if _b05_pool_tier_rank(pool) == 1:
+            return f"{quota}::L2"
+        return quota
+    value = pool.get("id")
+    if isinstance(value, str) and value.strip():
+        return f"id:{value.strip().casefold()}"
+    return None
+
+
+def _b05_pool_entries(pools: list) -> list[dict]:
+    """Group duplicate/shared-account pool records under one identity."""
+    groups: dict[str, dict] = {}
+    for index, pool in enumerate(pools):
+        if not isinstance(pool, dict):
+            continue
+        identity = _b05_pool_identity(pool, index)
+        if identity is None:
+            # The trust boundary rejects identity-less records; skipping them
+            # here keeps this helper safe when called directly.
+            continue
+        group = groups.setdefault(
+            identity,
+            {"id": str(pool.get("id") or identity), "pools": []},
+        )
+        group["pools"].append(pool)
+    return list(groups.values())
+
+
+def _b05_pool_paid_path_violation(pool: dict) -> Optional[str]:
+    """Return a violation reason for unauthorized paid/overage or L3 auto-dispatch.
+
+    Explicitly classified L2 subscription/prepaid pools are admitted only when
+    they deduct already-owned credits, carry the unified-pool Owner authorization
+    reference and forbid paid_fallback/overage/auto top-up. L3 pay-as-you-go is
+    interface-only and always rejected. L1 pools keep the existing FREE_ONLY
+    boundary, so an L1 record can never silently switch to paid spend.
+    """
+    if not isinstance(pool, dict):
+        return "paid_path_invalid_pool"
+    tier = str(pool.get("resource_tier") or "").strip().upper()
+    if _b05_pool_tier_rank(pool) == 2:
+        return "l3_pay_as_you_go_disabled"
+    is_l2 = tier.startswith("L2")
+    if is_l2:
+        if pool.get("credits_only") is not True or pool.get("no_auto_topup") is not True:
+            return "l2_credits_only_required"
+        ref = pool.get("authorization_ref") or pool.get("authorizationRef")
+        if not isinstance(ref, str) or not ref.strip():
+            return "l2_authorization_ref_required"
+        for bad in ("auto_topup", "autoTopup", "autoTopUp", "recharge_enabled", "rechargeEnabled"):
+            if pool.get(bad) is True:
+                return "paid_path_forbidden"
+    for key in (
+        "paid_fallback", "paidFallback", "paid_reroute", "paidReroute",
+        "overageEnabled", "overage_enabled",
+    ):
+        if pool.get(key) is True:
+            return "paid_path_forbidden"
+    for key in ("free_only", "freeOnly"):
+        if pool.get(key) is False:
+            return "paid_path_forbidden"
+    for key in ("billing_policy", "billingPolicy", "billing_mode", "billingMode"):
+        value = pool.get(key)
+        if isinstance(value, str) and value.strip():
+            upper = value.strip().upper()
+            if "PAID" in upper or "OVERAGE" in upper or "PREPAID" in upper:
+                if not (is_l2 and _b05_pool_tier_rank(pool) == 1):
+                    return "paid_path_forbidden"
+    entitlement = pool.get("entitlement")
+    if isinstance(entitlement, str) and entitlement.strip():
+        upper = entitlement.strip().upper()
+        if "FREE" not in upper and any(
+            token in upper for token in ("PAID", "OVERAGE", "PREPAID", "BILLABLE")
+        ):
+            if not (is_l2 and _b05_pool_tier_rank(pool) == 1):
+                return "paid_path_forbidden"
+    return None
+
+
+def _b05_pool_group_assessment(
+    group: dict, now: float, *, ledger: Any = None
+) -> tuple[Optional[str], int]:
+    """Return (unavailable_reason, effective_concurrency) for pool group.
+
+    A shared-account group is healthy only when every record is green, not
+    cooling, FREE_ONLY (no paid/overage path), lifecycle-ACTIVE, and has
+    positive capacity.
+    Concurrency is the minimum across the group's records, never a sum, so the
+    same account quota cannot be counted twice. Cooldown expiry is evaluated on
+    every read. When ``ledger`` is supplied, an L1 free group's effective
+    ceiling is overlaid with the closed-loop elastic controller level stored
+    in that ledger (see ``hermes_cli.elastic_concurrency``).
+    """
+    capacities: list[int] = []
+    for pool in group.get("pools", []):
+        if pool.get("id") == "xfyun:account-maas" or "xfyun-spark-x26-4b" in _b05_pool_profiles(pool):
+            from cron.arova_spark_price import spark_free
+            if not spark_free(pool, now, 1800):
+                return "spark_free_window_unavailable", 0
+        paid_violation = _b05_pool_paid_path_violation(pool)
+        if paid_violation is not None:
+            return paid_violation, 0
+        # Resource lifecycle is part of the same ledger fact (install-tree
+        # protection, preserved): a DRAINED resource stops accepting NEW work,
+        # DETACHED leaves the candidate set, and an unknown value fails
+        # closed. In-flight Runs keep their pinned resource identity.
+        from hermes_cli.resource_eligibility import pool_lifecycle_state
+
+        lifecycle = pool_lifecycle_state(pool)
+        if lifecycle != "ACTIVE":
+            return f"lifecycle={lifecycle.lower()}", 0
+        status = str(pool.get("status") or "").strip().lower()
+        if status != "green":
+            return f"status={status or 'UNKNOWN'}", 0
+        until = pool.get("cooldown_until")
+        if until is not None:
+            if isinstance(until, bool):
+                return "cooldown_invalid", 0
+            try:
+                until_value = float(until)
+            except (TypeError, ValueError, OverflowError):
+                return "cooldown_invalid", 0
+            if not math.isfinite(until_value):
+                return "cooldown_invalid", 0
+            if until_value > now:
+                return "cooldown_active", 0
+        raw_concurrency = pool.get("concurrency")
+        if isinstance(raw_concurrency, bool):
+            concurrency = 0
+        else:
+            try:
+                concurrency = int(raw_concurrency or 0)
+            except (TypeError, ValueError, OverflowError):
+                concurrency = 0
+        if concurrency <= 0:
+            return "zero_concurrency", 0
+        # Descriptor-synchronized free entitlement expiry (AROVA #349/#851):
+        # a verified free window ends at an exclusive instant. Evaluated on
+        # every read so an expired free lane drops out automatically and the
+        # dispatcher fails closed instead of falling through to paid spend.
+        if "verifiedEntitlementUntilMs" in pool and pool.get("verifiedEntitlementUntilMs") is not None:
+            raw_expiry = pool.get("verifiedEntitlementUntilMs")
+            if isinstance(raw_expiry, bool):
+                return "entitlement_expiry_invalid", 0
+            try:
+                if isinstance(raw_expiry, str):
+                    expiry_ms = datetime.fromisoformat(
+                        raw_expiry.strip().replace("Z", "+00:00")
+                    ).timestamp() * 1000.0
+                else:
+                    expiry_ms = float(raw_expiry)
+                    if abs(expiry_ms) < 1e11:
+                        expiry_ms *= 1000.0
+            except (TypeError, ValueError, OverflowError):
+                return "entitlement_expiry_invalid", 0
+            if not math.isfinite(expiry_ms):
+                return "entitlement_expiry_invalid", 0
+            if now * 1000.0 >= expiry_ms:
+                return "entitlement_expired", 0
+        capacities.append(concurrency)
+    effective = min(capacities) if capacities else 0
+    # Closed-loop elastic concurrency (Owner 2026-12-31): the shared-account
+    # ceiling is a time-varying observed limit, not a fixed seat count. The
+    # controller level (kept in the same ledger) may sit above the configured
+    # base after clean evidence, or below it after an observed quota wall.
+    # Only L1 free groups are governed; L2 fallback stays static. A missing or
+    # stale controller state falls back to the configured base (fail-safe).
+    if effective > 0 and isinstance(ledger, dict) and group.get("pools"):
+        try:
+            from hermes_cli import elastic_concurrency as _elastic
+
+            members = [p for p in group["pools"] if isinstance(p, dict)]
+            if members and all(_b05_pool_tier_rank(p) == 0 for p in members):
+                key = _b05_pool_identity(members[0], 0)
+                if key:
+                    effective = _elastic.group_limit(ledger, key, effective)
+        except Exception:
+            pass
+    return None, effective
+
+
+def _b05_active_profile_cooldowns(
+    ledger: Any, *, now: Optional[float] = None
+) -> set[str]:
+    """Profiles whose quota cooldown is active or malformed (fail-closed)."""
+    active: set[str] = set()
+    if not isinstance(ledger, dict):
+        return active
+    cooldowns = ledger.get("profileQuotaCooldowns")
+    if not isinstance(cooldowns, dict):
+        return active
+    current = time.time() if now is None else float(now)
+    for profile, row in cooldowns.items():
+        if not isinstance(profile, str) or not profile.strip():
+            continue
+        name = profile.strip()
+        if not isinstance(row, dict):
+            active.add(name)
+            continue
+        raw_until = row.get("until")
+        if raw_until in (None, "") or isinstance(raw_until, bool):
+            active.add(name)
+            continue
+        try:
+            until = float(raw_until)
+        except (TypeError, ValueError, OverflowError):
+            active.add(name)
+            continue
+        if not math.isfinite(until) or until > current:
+            active.add(name)
+    return active
+
+
+def _b05_pool_dispatch_limits(
+    conn: sqlite3.Connection, *, now: Optional[float] = None
+) -> dict[str, dict]:
+    """Per-profile view of its quota pool's remaining concurrency.
+
+    Each quota pool is enforced independently: a pool with concurrency 2 never
+    absorbs a third worker just because another pool has spare slots. Shared
+    account records are grouped first (minimum concurrency), and running tasks
+    of every profile in the group count against that one group. A fully cooling
+    pool contributes no limits (and no capacity). Returns ``{}`` when the
+    ledger is untrusted; the profile guard then fails closed for managed
+    profiles.
+    """
+    current = time.time() if now is None else float(now)
+    try:
+        ledger = json.loads(_ledger_path().read_text(encoding="utf-8"))
     except (OSError, ValueError, TypeError):
         return {}
-    pools = ledger.get("pools") if isinstance(ledger, dict) else None
+    if _b05_ledger_validation_error(ledger, now=current) is not None:
+        return {}
+    if _b05_ledger_identity_conflicts(ledger):
+        return {}
+    pools = ledger.get("pools")
     if not isinstance(pools, list):
         return {}
-    now = time.time()
+    active_cooldowns = _b05_active_profile_cooldowns(ledger, now=current)
+    limits: dict[str, dict] = {}
+    conflicted: set[str] = set()
+    from hermes_cli.resource_eligibility import declared_pool_skus, usable_pool_skus
+    for group in _b05_pool_entries(pools):
+        reason, cap = _b05_pool_group_assessment(group, current, ledger=ledger)
+        if reason is not None or cap <= 0:
+            continue
+        # A pool with declared SKUs but zero usable SKU (all cooling, retired
+        # or disabled) is not dispatchable capacity, even while its Owner
+        # status field remains green.
+        if any(
+            declared_pool_skus(pool) and not usable_pool_skus(ledger, pool, current)
+            for pool in group["pools"]
+        ):
+            continue
+        profiles: set[str] = set()
+        for pool in group["pools"]:
+            profiles |= _b05_pool_profiles(pool)
+        if not profiles or profiles <= active_cooldowns:
+            continue
+        for profile in profiles:
+            info = {
+                "pool_id": group["id"],
+                "tier_rank": min(_b05_pool_tier_rank(p) for p in group["pools"]),
+                "cap": cap,
+                "used": 0,
+                "available": cap,
+            }
+            existing = limits.get(profile)
+            if existing is None:
+                limits[profile] = info
+            elif existing["pool_id"] != info["pool_id"]:
+                # One profile claimed by two quota pools is ambiguous: keep
+                # the tighter cap and force zero availability for this tick.
+                conflicted.add(profile)
+                existing["cap"] = min(existing["cap"], info["cap"])
+                existing["pool_id"] = f"{existing['pool_id']}+{info['pool_id']}"
+    if not limits:
+        return {}
+    if _b05_ledger_freshness(ledger, now=current)["status"] == "STALE":
+        # Contract STALE fail-closed: a stale ledger grants a profile only
+        # through a fresh independent completed-Run record.
+        limits = {
+            profile: info
+            for profile, info in limits.items()
+            if _b05_fresh_run_evidence(conn, profile, now=current) is not None
+        }
+        if not limits:
+            return {}
+    try:
+        rows = conn.execute(
+            "SELECT assignee, COUNT(*) FROM tasks "
+            "WHERE status = 'running' AND assignee IS NOT NULL "
+            "GROUP BY assignee"
+        ).fetchall()
+    except sqlite3.Error:
+        # Unknown use must not read as zero use.
+        for info in limits.values():
+            info["available"] = 0
+        return limits
+    used_by_pool: dict[str, int] = {}
+    for row in rows:
+        assignee, count = row[0], int(row[1])
+        info = limits.get(assignee)
+        if info is None:
+            continue
+        for pool_id in info["pool_id"].split("+"):
+            used_by_pool[pool_id] = used_by_pool.get(pool_id, 0) + count
+    for profile, info in limits.items():
+        used = max(
+            (used_by_pool.get(pool_id, 0) for pool_id in info["pool_id"].split("+")),
+            default=0,
+        )
+        info["used"] = used
+        info["available"] = max(0, info["cap"] - used)
+        if profile in conflicted:
+            info["available"] = 0
+    _exclude_exhausted_round(limits)
+    return limits
+
+
+def _exclude_exhausted_round(limits):
+    paid = limits.get("tencent-hy41-flash-paid")
+    if not paid:
+        return
+    from hermes_cli.task_credit_budget import check_round_cap_available
+    try:
+        exhausted = not check_round_cap_available()
+    except (OSError, TypeError, ValueError, KeyError, ArithmeticError):
+        exhausted = True
+    if exhausted:
+        paid["available"] = 0
+        paid["blocked_reason"] = "ROUND_CREDIT_CAP_EXHAUSTED"
+
+
+def _b05_ledger_identity_conflicts(ledger: Any) -> list[dict]:
+    """Detect ambiguous resource/quota identities. Any hit is fail-closed.
+
+    Two distinct facts are checked, never conflated:
+
+    * one ``resource_id`` claimed by more than one ``quotaPoolId``;
+    * one ledger pool ``id`` claimed by more than one ``quotaPoolId``.
+
+    Multiple resource ids under ONE quota pool are legal (a shared account).
+    """
+    if not isinstance(ledger, dict):
+        return []
+    pools = ledger.get("pools")
+    if not isinstance(pools, list):
+        return []
+    resource_entries: dict[str, list[dict]] = {}
+    pool_entries: dict[str, list[dict]] = {}
+    for index, pool in enumerate(pools):
+        if not isinstance(pool, dict):
+            continue
+        quota = _b05_pool_quota_identity(pool) or _b05_pool_identity(pool, index)
+        if quota is None:
+            continue
+        entry = {
+            "quota": quota,
+            "profiles": _b05_pool_profiles(pool),
+            "pool_id": str(pool.get("id") or quota),
+        }
+        for resource_id in _b05_pool_resource_ids(pool):
+            resource_entries.setdefault(resource_id, []).append(entry)
+        pool_id = pool.get("id")
+        if isinstance(pool_id, str) and pool_id.strip():
+            pool_entries.setdefault(pool_id.strip(), []).append(entry)
+
+    conflicts: list[dict] = []
+    for resource_id, entries in sorted(resource_entries.items()):
+        quotas = sorted({entry["quota"] for entry in entries})
+        if len(quotas) < 2:
+            continue
+        profiles: set[str] = set()
+        for entry in entries:
+            profiles |= entry["profiles"]
+        conflicts.append({
+            "kind": "RESOURCE_QUOTA_CONFLICT",
+            "resource_id": resource_id,
+            "quota_pool_ids": quotas,
+            "profiles": sorted(profiles),
+            "reason": (
+                f"resource_id {resource_id} maps to multiple quotaPoolIds {quotas}"
+            ),
+        })
+    for pool_id, entries in sorted(pool_entries.items()):
+        quotas = sorted({entry["quota"] for entry in entries})
+        if len(quotas) < 2:
+            continue
+        profiles: set[str] = set()
+        for entry in entries:
+            profiles |= entry["profiles"]
+        conflicts.append({
+            "kind": "POOL_QUOTA_CONFLICT",
+            "pool_id": pool_id,
+            "quota_pool_ids": quotas,
+            "profiles": sorted(profiles),
+            "reason": f"pool id {pool_id} maps to multiple quotaPoolIds {quotas}",
+        })
+    return conflicts
+
+
+def _b05_configured_managed_profiles() -> set[str]:
+    profiles = set(B05_LEDGER_MANAGED_PROFILES)
+    for env_name in (
+        "AROVA_B05_MANAGED_PROFILES",
+        "AROVA_B05_LEDGER_MANAGED_PROFILES",
+    ):
+        for item in os.environ.get(env_name, "").split(","):
+            if item.strip():
+                profiles.add(item.strip())
+    return profiles
+
+
+def _b05_ledger_profile_names(ledger: Any) -> set[str]:
+    names: set[str] = set()
+    if not isinstance(ledger, dict):
+        return names
+    pools = ledger.get("pools")
+    if isinstance(pools, list):
+        for pool in pools:
+            if not isinstance(pool, dict):
+                continue
+            profiles = pool.get("profiles")
+            if not isinstance(profiles, list):
+                continue
+            for name in profiles:
+                if isinstance(name, str) and name.strip():
+                    names.add(name.strip())
+    cooldowns = ledger.get("profileQuotaCooldowns")
+    if isinstance(cooldowns, dict):
+        for name in cooldowns:
+            if isinstance(name, str) and name.strip():
+                names.add(name.strip())
+    return names
+
+
+def _b05_remember_managed_profiles(path: Path, names: set[str]) -> None:
+    if not names:
+        return
+    key = str(path)
+    prior = _b05_managed_profiles_cache.get(key, frozenset())
+    _b05_managed_profiles_cache[key] = frozenset(set(prior) | set(names))
+
+
+def _b05_blocked_profile_reasons(
+    now: Optional[float] = None,
+    *,
+    conn: Optional[sqlite3.Connection] = None,
+) -> dict[str, str]:
+    """Read the resource ledger and return fail-closed profile blocks.
+
+    The ledger (``<kanban-home>/kanban/resource-state.json``) is the single
+    source of truth for which model pools may take work. A RED/cooling/zero
+    pool or an active profile quota cooldown blocks its profiles. When the
+    ledger is missing, unreadable, corrupt, structurally empty, or otherwise
+    unverifiable, every ledger-managed profile is blocked instead of
+    defaulting to green. A structurally valid but STALE ledger cannot
+    qualify resources by itself (contract GOAL/PASS): it fails closed
+    unless a fresh independent completed-Run record for the profile proves
+    the resource is currently serving work; ``conn`` supplies that board
+    read, and without one every stale-managed profile is blocked until the
+    ledger is refreshed through the legal maintenance entry. An ambiguous
+    resource/quota identity blocks the affected profiles. Independent
+    profiles are not in the dependency registry and remain untouched.
+    (Contract semantics since the supplement-3 gate; the historical
+    "advisory age" wording applied to the pre-contract candidate only.)
+
+    Pool membership is read only from the ledger's explicit ``profiles``
+    mapping. Profile names are never used to infer a model or provider.
+    """
+    current = time.time() if now is None else float(now)
+    path = _ledger_path()
+    ledger: Any = None
+    failure: Optional[str] = None
+    try:
+        raw = path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        failure = "missing"
+    except PermissionError:
+        failure = "unreadable"
+    except (OSError, UnicodeError):
+        failure = "unreadable"
+    else:
+        try:
+            ledger = json.loads(raw)
+        except (ValueError, TypeError):
+            failure = "corrupt_json"
+        else:
+            failure = _b05_ledger_validation_error(ledger, now=current)
+
+    ledger_profiles = _b05_ledger_profile_names(ledger)
+    if ledger_profiles:
+        _b05_remember_managed_profiles(path, ledger_profiles)
+
+    if failure is not None:
+        managed = _b05_configured_managed_profiles()
+        managed |= set(_b05_managed_profiles_cache.get(str(path), ()))
+        reason = f"resource ledger untrusted: {failure}"
+        return {profile: reason for profile in sorted(managed)}
+
+    pools = ledger.get("pools")
     blocked: dict[str, str] = {}
+    active_cooldowns = _b05_active_profile_cooldowns(ledger, now=current)
+    granted: set[str] = set()
+    conflicts = _b05_ledger_identity_conflicts(ledger)
+    if conflicts:
+        affected: set[str] = set()
+        for conflict in conflicts:
+            affected |= set(conflict.get("profiles") or ())
+        if not affected:
+            affected = _b05_configured_managed_profiles()
+            affected |= set(_b05_managed_profiles_cache.get(str(path), ()))
+        conflict_reason = "resource ledger identity conflict: " + "; ".join(
+            str(conflict.get("reason") or conflict.get("kind"))
+            for conflict in conflicts
+        )[:400]
+        for name in sorted(affected):
+            blocked[name] = conflict_reason
+    from hermes_cli.resource_eligibility import declared_pool_skus, usable_pool_skus
+    for group in _b05_pool_entries(pools):
+        reason, concurrency = _b05_pool_group_assessment(group, current, ledger=ledger)
+        group_profiles: set[str] = set()
+        unusable_profiles: set[str] = set()
+        for pool in group["pools"]:
+            group_profiles |= _b05_pool_profiles(pool)
+            declared = declared_pool_skus(pool)
+            if declared and not usable_pool_skus(ledger, pool, current):
+                unusable_profiles |= _b05_pool_profiles(pool)
+        for name in unusable_profiles:
+            blocked.setdefault(name, f"pool {group['id']} all_skus_cooling")
+        if reason is not None:
+            for name in group_profiles:
+                blocked.setdefault(name, f"pool {group['id']} {reason}")
+            continue
+        if concurrency <= 0:
+            continue
+        usable_profiles = group_profiles - unusable_profiles
+        if not usable_profiles:
+            continue
+        if group_profiles and group_profiles <= active_cooldowns:
+            # Every profile in the pool is cooling: it grants nothing.
+            continue
+        granted |= usable_profiles - active_cooldowns
+
     quota_cooldowns = ledger.get("profileQuotaCooldowns")
     if isinstance(quota_cooldowns, dict):
         for profile, row in quota_cooldowns.items():
             if not isinstance(profile, str) or not profile.strip():
                 continue
+            name = profile.strip()
             if not isinstance(row, dict):
+                blocked[name] = "profile quota cooldown malformed"
                 continue
-            try:
-                until = float(row.get("until") or 0)
-            except (TypeError, ValueError):
-                until = 0
-            if until > now:
-                blocked[profile.strip()] = (
+            raw_until = row.get("until")
+            if raw_until in (None, ""):
+                until = 0.0
+            elif isinstance(raw_until, bool):
+                until = None
+            else:
+                try:
+                    until = float(raw_until)
+                except (TypeError, ValueError, OverflowError):
+                    until = None
+            if until is None or not math.isfinite(until):
+                blocked[name] = "profile quota cooldown malformed"
+            elif until > current:
+                blocked[name] = (
                     f"profile quota cooldown until {int(until)} "
                     f"({row.get('reason') or 'provider wall'})"
                 )
-    for pool in pools:
-        if not isinstance(pool, dict):
-            continue
-        profiles = pool.get("profiles")
-        if not isinstance(profiles, list):
-            continue
-        status = str(pool.get("status") or "").strip().lower()
-        until = pool.get("cooldown_until")
-        cooling = False
-        try:
-            cooling = until is not None and float(until) > now
-        except (TypeError, ValueError):
-            cooling = False
-        if status == "green" and not cooling:
-            continue
-        pool_id = str(pool.get("id") or "unknown")
-        reason = (
-            f"pool {pool_id} status={status or 'UNKNOWN'}"
-            + (" cooldown_active" if cooling else "")
-        )
-        for name in profiles:
-            if isinstance(name, str) and name.strip():
-                blocked[name.strip()] = reason
+
+    # Contract STALE fail-closed: a structurally valid but expired ledger
+    # cannot qualify resources on its own. Dispatch continues only for
+    # profiles with a fresh independent completed-Run record (observed fact
+    # that the resource actually served work); everything else is blocked
+    # until the ledger is refreshed through the legal maintenance entry.
+    # This never blocks a FRESH ledger and never turns a RED pool green.
+    freshness = _b05_ledger_freshness(ledger, now=current)
+    if freshness["status"] == "STALE":
+        stale_age = freshness.get("age_seconds")
+        for name in sorted(granted):
+            if _b05_fresh_run_evidence(conn, name, now=current) is None:
+                granted.discard(name)
+                blocked.setdefault(
+                    name,
+                    "resource ledger stale unqualified: "
+                    f"age_seconds={stale_age} independent_run_evidence=none",
+                )
+    managed = _b05_configured_managed_profiles()
+    managed |= set(_b05_managed_profiles_cache.get(str(path), ()))
+    for name in sorted(managed):
+        if name not in granted and name not in blocked:
+            blocked[name] = "not granted by any valid green resource pool"
+    # Supplier-level common Xfyun qualification: expire only individual SKU
+    # profiles whose own free window ended, never a blanket per-model drain.
+    try:
+        from cron.arova_spark_price import xfyun_expired_profiles as _xfyun_expired
+        for _name, _reason in _xfyun_expired(ledger, current).items():
+            blocked.setdefault(_name, _reason)
+    except (ImportError, ValueError, TypeError, OverflowError):
+        pass
     return blocked
+
+
+def _write_domain_key(task_id: object, workspace_kind: object, workspace_path: object) -> str:
+    """Stable write-domain key for one task.
+
+    Worktrees and auto-created scratch workspaces receive a per-task domain;
+    an explicit shared directory/workspace path is the same domain for every
+    task naming it, so two workers can never write it concurrently.
+    """
+    path = workspace_path.strip() if isinstance(workspace_path, str) else workspace_path
+    kind = str(workspace_kind or "").strip().lower()
+    if not path or kind == "worktree":
+        return f"task:{task_id}"
+    try:
+        resolved = Path(str(path)).expanduser().resolve(strict=False)
+        return f"path:{resolved}"
+    except (OSError, RuntimeError, ValueError):
+        return f"path:{path}"
 
 
 def dispatch_once(
@@ -7768,6 +13354,8 @@ def dispatch_once(
     board: Optional[str] = None,
     default_assignee: Optional[object] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    exclusive_write_domains: bool = True,
+    first_start_only: bool = False,
 ) -> DispatchResult:
     """Run one dispatcher tick under the board's single-writer lock.
 
@@ -7787,6 +13375,8 @@ def dispatch_once(
     try:
         db_path = kanban_db_path(board=board)
     except Exception:
+        if first_start_only:
+            raise
         # Path resolution should never fail, but if it somehow does we
         # must not lose the tick — fall through to an unguarded dispatch
         # rather than dropping work.
@@ -7802,6 +13392,8 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            exclusive_write_domains=exclusive_write_domains,
+            first_start_only=first_start_only,
         )
     with _dispatch_tick_lock(db_path) as held:
         if not held:
@@ -7818,6 +13410,8 @@ def dispatch_once(
             board=board,
             default_assignee=default_assignee,
             max_in_progress_per_profile=max_in_progress_per_profile,
+            exclusive_write_domains=exclusive_write_domains,
+            first_start_only=first_start_only,
         )
 
 
@@ -7834,6 +13428,8 @@ def _dispatch_once_locked(
     board: Optional[str] = None,
     default_assignee: Optional[object] = None,
     max_in_progress_per_profile: Optional[int] = None,
+    exclusive_write_domains: bool = True,
+    first_start_only: bool = False,
 ) -> DispatchResult:
     """Run one dispatcher tick.
 
@@ -7868,30 +13464,62 @@ def _dispatch_once_locked(
     reap_worker_zombies()
 
     result = DispatchResult()
-    result.reclaimed = release_stale_claims(conn)
-    result.stale = detect_stale_running(
-        conn, stale_timeout_seconds=stale_timeout_seconds,
-    )
-    result.crashed = detect_crashed_workers(conn)
-    # detect_crashed_workers stashes protocol-violation auto-blocks on
-    # itself so the public list-return stays stable. Pull them into the
-    # DispatchResult here so telemetry / tests see the trip.
-    _crash_auto_blocked = getattr(
-        detect_crashed_workers, "_last_auto_blocked", []
-    )
-    if _crash_auto_blocked:
-        result.auto_blocked.extend(_crash_auto_blocked)
-    # Rate-limited requeues (quota wall, no failure counted) — surface for
-    # telemetry / tests. These tasks went back to ``ready`` and the respawn
-    # guard will defer them until the quota window clears.
-    _crash_rate_limited = getattr(
-        detect_crashed_workers, "_last_rate_limited", []
-    )
-    if _crash_rate_limited:
-        result.rate_limited.extend(_crash_rate_limited)
-    result.timed_out = enforce_max_runtime(conn)
-    result.retried = reconcile_retryable_blocks(conn)
-    result.promoted = recompute_ready(conn, failure_limit=failure_limit)
+    # A first-start tick must leave all lifecycle transitions to the resident gateway.
+    if not first_start_only:
+        result.synthetic_archived = archive_synthetic_test_orders(conn)
+        result.reclaimed = release_stale_claims(conn)
+        result.stale = detect_stale_running(
+            conn, stale_timeout_seconds=stale_timeout_seconds,
+        )
+        result.crashed = detect_crashed_workers(conn)
+        # detect_crashed_workers stashes protocol-violation auto-blocks on
+        # itself so the public list-return stays stable. Pull them into the
+        # DispatchResult here so telemetry / tests see the trip.
+        _crash_auto_blocked = getattr(
+            detect_crashed_workers, "_last_auto_blocked", []
+        )
+        if _crash_auto_blocked:
+            result.auto_blocked.extend(_crash_auto_blocked)
+        # Rate-limited requeues (quota wall, no failure counted) — surface for
+        # telemetry / tests. These tasks went back to ``ready`` and the respawn
+        # guard will defer them until the quota window clears.
+        _crash_rate_limited = getattr(
+            detect_crashed_workers, "_last_rate_limited", []
+        )
+        if _crash_rate_limited:
+            result.rate_limited.extend(_crash_rate_limited)
+        result.timed_out = enforce_max_runtime(conn)
+        result.retried = reconcile_retryable_blocks(conn)
+        result.promoted = recompute_ready(conn, failure_limit=failure_limit)
+        try:
+            result.requalified = reconcile_root_cause_eliminated_blocks(conn)
+        except Exception:
+            result.requalified = []
+        # Native publish stage: publish verified MAIN artifacts that stopped at
+        # the completion publish gate through the existing authorized publisher,
+        # then requalify them for a receipt-only completion run.
+        try:
+            _native_publish_requalified_stage(conn)
+        except Exception as exc:
+            _log.warning('native publish stage failed: %s', exc)
+
+    # Write-domain occupancy from real RUNNING tasks (fail-safe: a read error
+    # only disables this extra guard; the unique claim/atomic workspace rules
+    # remain unchanged).
+    _active_write_domains: set[str] = set()
+    if exclusive_write_domains:
+        try:
+            for _wrow in conn.execute(
+                "SELECT id, workspace_kind, workspace_path FROM tasks "
+                "WHERE status = 'running'"
+            ):
+                _wkey = _write_domain_key(
+                    _wrow["id"], _wrow["workspace_kind"], _wrow["workspace_path"]
+                )
+                if _wkey:
+                    _active_write_domains.add(_wkey)
+        except sqlite3.Error:
+            _active_write_domains = set()
 
     # Count tasks already running so max_spawn enforces concurrency rather
     # than a per-tick spawn budget. See the docstring above for the full
@@ -7908,10 +13536,15 @@ def _dispatch_once_locked(
             ).fetchone()[0]
         )
 
+    first_filter = (
+        "AND title LIKE 'Native order %' AND assignee IS NOT NULL AND assignee != '' "
+        "AND NOT EXISTS (SELECT 1 FROM task_runs WHERE task_id = tasks.id) "
+        if first_start_only else ""
+    )
     ready_rows = conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, model_override, workspace_kind, workspace_path FROM tasks "
         "WHERE status = 'ready' AND claim_lock IS NULL "
-        "ORDER BY priority DESC, created_at ASC"
+        + first_filter + "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
     # Honour kanban.max_in_progress: if the board already has enough running
     # tasks, skip spawning this tick so slow workers (local LLMs,
@@ -7967,12 +13600,16 @@ def _dispatch_once_locked(
     _default_assignee = _default_assignee_pool[0] if len(_default_assignee_pool) == 1 else None
     _default_assignee_resolved = bool(_default_assignee_pool)
 
+    def _has_slot(profile):
+        limit = _pool_limits.get(profile)
+        return limit is None or limit.get("available", 0) > 0
+
     def _pick_default_assignee() -> str | None:
         if not _default_assignee_pool:
             return None
         eligible = []
         for p in _default_assignee_pool:
-            if p in _blocked_profiles:
+            if p in _blocked_profiles or not _has_slot(p):
                 continue
             if _per_profile_cap is not None:
                 if _per_profile_running.get(p, 0) >= _per_profile_cap:
@@ -7980,7 +13617,13 @@ def _dispatch_once_locked(
             eligible.append(p)
         if not eligible:
             return None
-        return min(eligible, key=lambda p: _per_profile_running.get(p, 0))
+        return min(
+            eligible,
+            key=lambda p: (
+                (_pool_limits.get(p) or {}).get("tier_rank", 0),
+                _per_profile_running.get(p, 0),
+            ),
+        )
 
     def _pick_pool_spillover(current_assignee: str) -> str | None:
         """Pick an idle pool member to take over a capped assignee's task.
@@ -7997,7 +13640,7 @@ def _dispatch_once_locked(
         eligible = [
             p for p in _default_assignee_pool
             if p != current_assignee
-            and p not in _blocked_profiles
+            and p not in _blocked_profiles and _has_slot(p)
             and (
                 _per_profile_cap is None
                 or _per_profile_running.get(p, 0) < _per_profile_cap
@@ -8012,22 +13655,49 @@ def _dispatch_once_locked(
     # or put on cooldown. Spawning it is a guaranteed wasted attempt. Move the
     # original card (same id, same workspace) to a legal green default pool
     # member when one has capacity; otherwise leave it ready and report why.
-    _blocked_profiles = _b05_blocked_profile_reasons()
-
-    def _green_pool_target() -> str | None:
-        eligible = [
-            p for p in _default_assignee_pool
-            if p not in _blocked_profiles
-            and (_per_profile_cap is None
-                 or _per_profile_running.get(p, 0) < _per_profile_cap)
-        ]
-        if not eligible:
-            return None
-        return min(eligible, key=lambda p: _per_profile_running.get(p, 0))
+    _blocked_profiles = _b05_blocked_profile_reasons(conn=conn)
+    # Per-pool remaining concurrency for this tick (shared account records are
+    # already grouped). Empty when the ledger is untrusted; managed profiles
+    # then fail closed through _blocked_profiles above.
+    _pool_limits = _b05_pool_dispatch_limits(conn)
 
     for row in ready_rows:
         if max_spawn is not None and running_count + spawned >= max_spawn:
             break
+        # Gate before any pool choice. Claim still repeats the checks inside
+        # its transaction. A publication proof is consumed only by claim.
+        if _dispatch_excluded(row["id"]):
+            continue
+        candidate = conn.execute(
+            "SELECT * FROM tasks WHERE id=? AND status='ready' AND claim_lock IS NULL",
+            (row["id"],)).fetchone()
+        if candidate is None or candidate["assignee"] != row["assignee"]:
+            continue
+        if _is_native_direct_order_task(candidate):
+            barrier, _ = _native_claim_preflight(conn, row["id"], candidate)
+            barrier = barrier or _native_order_write_domain_block_reason(
+                conn, row["id"], candidate["title"], candidate["body"])
+            if barrier == 'MAIN_ARTIFACT_DIVERGED':
+                # Leave the original claim transaction to record divergence.
+                # Never route it to another profile or consume a pool slot.
+                if not dry_run:
+                    with write_txn(conn):
+                        fresh = conn.execute("SELECT * FROM tasks WHERE id=? AND status='ready' AND claim_lock IS NULL",
+                                             (row["id"],)).fetchone()
+                        if fresh:
+                            deferred = {}
+                            _native_claim_preflight(conn, row["id"], fresh, deferred=deferred)
+                            if deferred:
+                                conn.execute("UPDATE tasks SET status='blocked' WHERE id=?", (row["id"],))
+                                _append_event(conn, row["id"], 'publish_deferred', dict(deferred, reason=barrier))
+                continue
+            if barrier:
+                if not dry_run and barrier != 'OWNER_EXCLUDED':
+                    with write_txn(conn):
+                        if conn.execute("SELECT 1 FROM tasks WHERE id=? AND status='ready' AND claim_lock IS NULL",
+                                        (row["id"],)).fetchone():
+                            _defer_once(conn, row["id"], 'claim_preflight_deferred', barrier)
+                continue
         row_assignee = row["assignee"]
         if not row_assignee:
             # Honour kanban.default_assignee: when the dispatcher hits an
@@ -8101,8 +13771,19 @@ def _dispatch_once_locked(
         # explicitly. Move the SAME card to a legal green pool member; the
         # original id, workspace and contract are preserved.
         _blocked_reason = _blocked_profiles.get(row_assignee)
+        if not _blocked_reason and not _has_slot(row_assignee):
+            _blocked_reason = "quota pool at capacity"
         if _blocked_reason:
-            _green_target = _green_pool_target()
+            # Only interchangeable members of the operator's default pool may
+            # be re-selected. An explicit assignment outside that pool keeps
+            # its resource contract: stay ready on the original profile and
+            # record why, never silently move to a different resource.
+            if row["model_override"] or row_assignee not in _default_assignee_pool:
+                result.skipped_pool_blocked.append(
+                    (row["id"], row_assignee, _blocked_reason)
+                )
+                continue
+            _green_target = None if first_start_only else _pick_default_assignee()
             if _green_target is None:
                 result.skipped_pool_blocked.append(
                     (row["id"], row_assignee, _blocked_reason)
@@ -8137,6 +13818,19 @@ def _dispatch_once_locked(
                     continue
             result.spilled.append((row["id"], row_assignee, _green_target))
             row_assignee = _green_target
+        # Per-pool concurrency cap: one shared account quota must never be
+        # over-subscribed because a DIFFERENT pool has spare global slots.
+        _pool_limit = _pool_limits.get(row_assignee)
+        if _pool_limit is not None and _pool_limit.get("available", 0) <= 0:
+            result.skipped_pool_blocked.append(
+                (
+                    row["id"],
+                    row_assignee,
+                    f"pool {_pool_limit['pool_id']} concurrency cap "
+                    f"{_pool_limit['cap']} reached",
+                )
+            )
+            continue
         # Per-profile concurrency cap (#21582): even if there's global
         # headroom, refuse to spawn for an assignee that's already at
         # its in-flight cap. Prevents one profile's local model / API
@@ -8158,7 +13852,7 @@ def _dispatch_once_locked(
                 # but 0 workers spawned" while idle capacity sits unused
                 # (observed 2026-12-04: 4 ready, 2 running, 3 idle
                 # profiles, 0 spawns for 11 consecutive ticks).
-                _spill_target = _pick_pool_spillover(row_assignee)
+                _spill_target = None if first_start_only or row["model_override"] else _pick_pool_spillover(row_assignee)
                 if _spill_target is None:
                     result.skipped_per_profile_capped.append(
                         (row["id"], row_assignee, current)
@@ -8195,6 +13889,7 @@ def _dispatch_once_locked(
                     (row["id"], row_assignee, _spill_target)
                 )
                 row_assignee = _spill_target
+                _pool_limit = _pool_limits.get(row_assignee)
         # Respawn guard: refuse to re-spawn when useful work is already
         # in-flight/recent, or when the last failure is a deterministic
         # blocker (quota / auth). The guard defers the spawn this tick so
@@ -8204,6 +13899,11 @@ def _dispatch_once_locked(
         # consecutive failures, so a persistent auth error eventually
         # blocks via the normal path rather than on first occurrence.
         guard_reason = check_respawn_guard(conn, row["id"])
+        if (guard_reason == "rate_limit_cooldown" and not row["model_override"]
+                and row_assignee in _default_assignee_pool and row_assignee not in _blocked_profiles
+                and _pool_limit and _pool_limit["available"] > 0
+                and _independent_rate_handoff(conn, row["id"], row_assignee)):
+            guard_reason = None
         if guard_reason is not None:
             result.respawn_guarded.append((row["id"], guard_reason))
             # Emit an event so operators can see why the task was
@@ -8216,8 +13916,18 @@ def _dispatch_once_locked(
                         {"reason": guard_reason},
                     )
             continue
+        _row_write_domain = _write_domain_key(
+            row["id"], row["workspace_kind"], row["workspace_path"]
+        )
+        if exclusive_write_domains and _row_write_domain in _active_write_domains:
+            result.skipped_write_domain_conflict.append(
+                (row["id"], _row_write_domain)
+            )
+            continue
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))
+            if _row_write_domain:
+                _active_write_domains.add(_row_write_domain)
             # Increment per-profile counter even in dry_run so the cap
             # check sees the would-be spawn on subsequent iterations.
             # Without this, dry_run reports every task as spawnable and
@@ -8226,6 +13936,8 @@ def _dispatch_once_locked(
                 _per_profile_running[row_assignee] = (
                     _per_profile_running.get(row_assignee, 0) + 1
                 )
+            if _pool_limit is not None:
+                _pool_limit["available"] = max(0, _pool_limit["available"] - 1)
             continue
         claimed = claim_task(conn, row["id"], ttl_seconds=ttl_seconds)
         if claimed is None:
@@ -8249,6 +13961,11 @@ def _dispatch_once_locked(
         if claimed.workspace_kind == "worktree":
             set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
+        # The claim already owns this write domain even when the spawn call
+        # below fails: no second worker may enter the same directory during
+        # this tick while the claimed run still holds it.
+        if _row_write_domain:
+            _active_write_domains.add(_row_write_domain)
         _spawn = spawn_fn if spawn_fn is not None else _default_spawn
         try:
             # Back-compat: older spawn_fn signatures accept only
@@ -8281,6 +13998,8 @@ def _dispatch_once_locked(
                 _per_profile_running[claimed.assignee] = (
                     _per_profile_running.get(claimed.assignee, 0) + 1
                 )
+            if _pool_limit is not None:
+                _pool_limit["available"] = max(0, _pool_limit["available"] - 1)
         except Exception as exc:
             auto = _record_spawn_failure(
                 conn, claimed.id, str(exc),
@@ -8288,6 +14007,9 @@ def _dispatch_once_locked(
             )
             if auto:
                 result.auto_blocked.append(claimed.id)
+
+    if first_start_only:
+        return result
 
     # ---- review column dispatch ----
     # Review tasks are tasks that a worker moved to 'review' after
@@ -8299,7 +14021,7 @@ def _dispatch_once_locked(
     # against max_spawn alongside ready tasks, so the total number of
     # running workers stays bounded.
     review_rows = conn.execute(
-        "SELECT id, assignee FROM tasks "
+        "SELECT id, assignee, workspace_kind, workspace_path FROM tasks "
         "WHERE status = 'review' AND claim_lock IS NULL "
         "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
@@ -8329,8 +14051,36 @@ def _dispatch_once_locked(
                 (row["id"], row["assignee"], _review_blocked)
             )
             continue
+        _review_pool_limit = _pool_limits.get(row["assignee"])
+        if (
+            _review_pool_limit is not None
+            and _review_pool_limit.get("available", 0) <= 0
+        ):
+            result.skipped_pool_blocked.append(
+                (
+                    row["id"],
+                    row["assignee"],
+                    f"pool {_review_pool_limit['pool_id']} concurrency cap "
+                    f"{_review_pool_limit['cap']} reached",
+                )
+            )
+            continue
+        _row_write_domain = _write_domain_key(
+            row["id"], row["workspace_kind"], row["workspace_path"]
+        )
+        if exclusive_write_domains and _row_write_domain in _active_write_domains:
+            result.skipped_write_domain_conflict.append(
+                (row["id"], _row_write_domain)
+            )
+            continue
         if dry_run:
             result.spawned.append((row["id"], row["assignee"], ""))
+            if _row_write_domain:
+                _active_write_domains.add(_row_write_domain)
+            if _review_pool_limit is not None:
+                _review_pool_limit["available"] = max(
+                    0, _review_pool_limit["available"] - 1
+                )
             continue
         claimed = claim_review_task(conn, row["id"], ttl_seconds=ttl_seconds)
         if claimed is None:
@@ -8354,6 +14104,8 @@ def _dispatch_once_locked(
         if claimed.workspace_kind == "worktree":
             set_branch_name(conn, claimed.id, resolved_branch_name or (claimed.branch_name or "").strip() or f"wt/{claimed.id}")
         _maybe_emit_scratch_tip(conn, claimed.id, claimed.workspace_kind)
+        if _row_write_domain:
+            _active_write_domains.add(_row_write_domain)
         # Force-load the sdlc-review skill for review agents — it carries
         # the review logic (AC verification, merge, etc.). The mandatory
         # kanban lifecycle is already injected into every worker's system
@@ -8375,6 +14127,10 @@ def _dispatch_once_locked(
                 _set_worker_pid(conn, claimed.id, int(pid))
             result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
             spawned += 1
+            if _review_pool_limit is not None:
+                _review_pool_limit["available"] = max(
+                    0, _review_pool_limit["available"] - 1
+                )
         except Exception as exc:
             auto = _record_spawn_failure(
                 conn, claimed.id, str(exc),
@@ -8622,7 +14378,9 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
     explicit ``--toolsets`` pin so worker startup cannot fall back to a stale
     root/active-profile config or a profile whose top-level ``toolsets`` entry
     is only the kanban orchestrator surface. ``model_tools`` still appends the
-    task-scoped kanban lifecycle tools when ``HERMES_KANBAN_TASK`` is set.
+    task-scoped kanban lifecycle tools when ``HERMES_KANBAN_TASK`` is set,
+    but dispatch must also carry the full effective worker surface (kanban,
+    file, terminal) so task-scoped execution never loses the terminal tools.
     """
     if not hermes_home:
         return None
@@ -8634,17 +14392,263 @@ def _resolve_worker_cli_toolsets(hermes_home: Optional[str]) -> Optional[list[st
         token = set_hermes_home_override(hermes_home)
         try:
             cfg = load_config()
-            toolsets = sorted(_get_platform_tools(cfg, "cli"))
+            toolsets = list(sorted(_get_platform_tools(cfg, "cli")))
+            # Effective worker surface: always include kanban/file/terminal.
+            # A profile may declare only "file" (e.g. Run2241 xfyun spark x2.6-4b)
+            # which drops terminal+kanban from the CLI subset and leaves the
+            # worker unable to call kanban_complete/kanban_block.
+            for required in ("kanban", "file", "terminal"):
+                if required not in toolsets:
+                    toolsets.append(required)
+            if "kanban" not in toolsets:
+                raise RuntimeError("DISPATCHER_KANBAN_TOOLSET_MISSING")
         finally:
             reset_hermes_home_override(token)
-        return toolsets or None
+        return toolsets
     except Exception as exc:
-        _log.debug(
+        _log.warning(
             "kanban worker: could not resolve CLI toolsets for HERMES_HOME=%r (%s)",
             hermes_home,
             exc,
         )
-        return None
+        raise
+
+
+# macOS Keychain-backed credentials a native worker profile may declare via a
+# custom provider's ``key_env``. The service/account pair is the existing AROVA
+# CredentialProvider identity (server/credential/types.ts
+# ``DEFAULT_CREDENTIAL_OPTIONS.serviceName`` = "com.hermes.design-workbench").
+# Only FREE_ONLY construction channels admitted by the Owner resource ledger
+# are listed here (Qiniu Conatus Free, iFlytek Spark X2.6-4B). Any other
+# provider still needs an explicit entry; there is no automatic spread.
+_KEYCHAIN_CREDENTIALS: dict[str, tuple[str, str]] = {
+    "QINIU_API_KEY": ("com.hermes.design-workbench", "QINIU_API_KEY"),
+    "XFYUN_API_KEY": ("com.hermes.design-workbench", "XFYUN_API_KEY"),
+}
+
+
+def _declared_key_env_names(cfg: dict) -> set[str]:
+    """Return the provider ``key_env`` names a profile config declares."""
+    names: set[str] = set()
+    providers = cfg.get("custom_providers")
+    if isinstance(providers, list):
+        for item in providers:
+            if isinstance(item, dict):
+                value = item.get("key_env")
+                if isinstance(value, str) and value.strip():
+                    names.add(value.strip())
+    return names
+
+
+def _read_keychain_secret(service: str, account: str) -> str:
+    """Read a generic-password item without exposing it to argv or logs.
+
+    ``security find-generic-password -w`` prints the secret on stdout; the
+    secret itself never appears in the command line. Callers keep the returned
+    value in process memory only.
+    """
+    if sys.platform != "darwin":
+        raise RuntimeError(f"B05_CREDENTIAL_UNAVAILABLE:{account}: platform {sys.platform}")
+    try:
+        proc = subprocess.run(
+            ["security", "find-generic-password", "-s", service, "-a", account, "-w"],
+            capture_output=True,
+            text=True,
+            timeout=10,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError) as exc:
+        raise RuntimeError(f"B05_CREDENTIAL_UNAVAILABLE:{account}") from exc
+    if proc.returncode == 44:  # errSecItemNotFound
+        raise RuntimeError(f"B05_CREDENTIAL_NOT_FOUND:{account}")
+    if proc.returncode != 0:
+        raise RuntimeError(
+            f"B05_CREDENTIAL_ACCESS_DENIED:{account}: security exit {proc.returncode}"
+        )
+    secret = (proc.stdout or "").strip()
+    if not secret:
+        raise RuntimeError(f"B05_CREDENTIAL_NOT_FOUND:{account}")
+    return secret
+
+
+def _validate_managed_profile_route(
+    profile: str, hermes_home: Optional[str], route: dict,
+) -> tuple[Optional[str], Optional[str], Optional[str]]:
+    """Map the ledger route onto the profile's Provider/Endpoint/Credential.
+
+    The ledger is authoritative for which pool/model is eligible; the profile
+    config must be a compatible socket for the same protocol/provider. A
+    mismatch fails closed before spawn instead of falling back to a stale
+    hardcoded default or an unrelated paid path.
+    """
+    if not hermes_home:
+        return None, "PROFILE_HOME_UNAVAILABLE", None
+    try:
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from hermes_cli.config import load_config
+
+        token = set_hermes_home_override(hermes_home)
+        try:
+            cfg = load_config()
+        finally:
+            reset_hermes_home_override(token)
+    except Exception as exc:  # noqa: BLE001
+        return None, f"PROFILE_CONFIG_UNREADABLE:{exc}", None
+    if not isinstance(cfg, dict):
+        return None, "PROFILE_CONFIG_UNREADABLE", None
+    # Prefer the target profile's own provider/endpoint socket over the global
+    # management default; fallback to global config when no profile config is
+    # readable. The ledger remains authoritative for eligibility and endpoint.
+    cfg_provider = ""
+    cfg_url = ""
+    preferred_model = None
+    try:
+        import yaml as _yaml
+        from hermes_cli import profiles as _profiles
+
+        _profile_dir = _profiles.get_profile_dir(profile)
+        _profile_yaml = Path(_profile_dir) / "config.yaml" if _profile_dir else None
+        profile_cfg = (
+            _yaml.safe_load(_profile_yaml.read_text(encoding="utf-8"))
+            if _profile_yaml and _profile_yaml.is_file()
+            else None
+        )
+        if isinstance(profile_cfg, dict) and isinstance(profile_cfg.get("model"), dict):
+            pm = profile_cfg["model"]
+            cfg_provider = str(pm.get("provider") or "").strip()
+            cfg_url = str(pm.get("base_url") or "").strip().rstrip("/")
+            preferred_model = (
+                str(pm.get("default") or pm.get("model") or "").strip() or None
+            )
+    except Exception:
+        profile_cfg = None
+    if not cfg_provider:
+        model_cfg = cfg.get("model") if isinstance(cfg.get("model"), dict) else {}
+        cfg_provider = str(model_cfg.get("provider") or "").strip()
+        cfg_url = str(model_cfg.get("base_url") or "").strip().rstrip("/")
+        preferred_model = preferred_model or (
+            str(model_cfg.get("default") or model_cfg.get("model") or "").strip() or None
+        )
+    route_provider = str(route.get("provider") or "").strip()
+    route_url = str(route.get("baseUrl") or "").strip().rstrip("/")
+    if not route_provider:
+        return None, "ROUTE_PROVIDER_MISSING", preferred_model
+    # Protocol-equivalent ACP adapter naming: the unified ledger calls the
+    # WorkBuddy/CodeBuddy local ACP socket `codebuddy-acp`, while an existing
+    # profile config may still name the same `acp://copilot` socket
+    # `copilot-acp`. Only accept this alias when the ledger specifically says
+    # `codebuddy-acp` and its endpoint is `acp://copilot`; every other provider
+    # stays on strict equality.
+    _acp_alias_only = (
+        route_provider.lower() == "codebuddy-acp"
+        and cfg_provider.lower() == "copilot-acp"
+        and route_url == "acp://copilot"
+        and cfg_url == "acp://copilot"
+    )
+    chosen_provider: Optional[str] = None
+    if cfg_provider and (
+        cfg_provider.lower() == route_provider.lower() or _acp_alias_only
+    ):
+        chosen_provider = cfg_provider
+    matched_custom: Optional[dict] = None
+    providers = cfg.get("custom_providers")
+    if isinstance(providers, list):
+        for entry in providers:
+            if not isinstance(entry, dict):
+                continue
+            name = str(entry.get("name") or "").strip()
+            entry_url = str(entry.get("base_url") or "").strip().rstrip("/")
+            if not name:
+                continue
+            same_name = route_provider.lower() in {
+                name.lower(), f"custom:{name.lower()}",
+            }
+            if same_name:
+                matched_custom = entry
+                if chosen_provider is None:
+                    if cfg_provider.lower() in {
+                        name.lower(), f"custom:{name.lower()}",
+                    } or cfg_provider.lower() == f"custom:{name.lower()}":
+                        chosen_provider = cfg_provider
+                    else:
+                        chosen_provider = f"custom:{name}"
+                break
+    if chosen_provider is None:
+        return None, (
+            f"PROVIDER_MISMATCH:profile={cfg_provider or 'unset'},"
+            f"ledger={route_provider}"
+        ), preferred_model
+    if route_url and cfg_url and cfg_url != route_url:
+        return None, f"ENDPOINT_MISMATCH:profile={cfg_url},ledger={route_url}", preferred_model
+    credential_source = str(route.get("credentialSource") or "").strip().upper()
+    credential_env = str(route.get("credentialEnv") or "").strip()
+    if credential_source == "MACOS_KEYCHAIN":
+        if not credential_env:
+            return None, "CREDENTIAL_REF_MISSING", preferred_model
+        if matched_custom is not None:
+            key_env = str(matched_custom.get("key_env") or "").strip()
+            if key_env and key_env != credential_env:
+                return None, (
+                    f"CREDENTIAL_REF_MISMATCH:profile={key_env},"
+                    f"ledger={credential_env}"
+                ), preferred_model
+    return chosen_provider, None, preferred_model
+
+
+def _inject_route_credential(env: dict, route: dict) -> None:
+    """Resolve the selected route's credential reference fail-closed.
+
+    Uses the pool's own ``credential_source`` / ``keychain_service`` /
+    ``credential_id`` fields, so a new same-protocol channel needs ledger +
+    profile configuration only, never a hardcoded credential-name registry.
+    """
+    source = str(route.get("credentialSource") or "").strip().upper()
+    if source != "MACOS_KEYCHAIN":
+        return
+    name = str(route.get("credentialEnv") or route.get("credentialId") or "").strip()
+    account = str(route.get("credentialId") or name).strip()
+    if not name or not account:
+        raise RuntimeError("B05_CREDENTIAL_REF_UNRESOLVED")
+    service = str(
+        route.get("keychainService") or "com.hermes.design-workbench"
+    ).strip()
+    env.pop(name, None)
+    env[name] = _read_keychain_secret(service, account)
+
+
+def _inject_worker_keychain_credentials(env: dict, hermes_home: Optional[str]) -> None:
+    """Inject Keychain-only credentials into a spawned worker's environment.
+
+    Environment fallback is permanently disabled for these credentials: any
+    inherited value is removed first, so a stale shell or ``.env`` copy can
+    never be used. The value lives only in the child process environment dict
+    and is never written to disk, ``argv``, logs or receipts. A profile that
+    declares one of these ``key_env`` names fails closed (raises) when its
+    Keychain item is missing, denied or unreadable instead of spawning
+    unauthenticated.
+    """
+    if not hermes_home:
+        return
+    try:
+        from hermes_constants import reset_hermes_home_override, set_hermes_home_override
+        from hermes_cli.config import load_config
+
+        token = set_hermes_home_override(hermes_home)
+        try:
+            cfg = load_config()
+        finally:
+            reset_hermes_home_override(token)
+    except Exception as exc:  # noqa: BLE001 - unreadable profile config means no injection
+        _log.debug("kanban worker: keychain credential check skipped (%s)", exc)
+        return
+    for name in sorted(_declared_key_env_names(cfg if isinstance(cfg, dict) else {})):
+        spec = _KEYCHAIN_CREDENTIALS.get(name)
+        if spec is None:
+            continue
+        # Environment fallback = false: never inherit a value.
+        env.pop(name, None)
+        env[name] = _read_keychain_secret(*spec)
+        _log.info("kanban worker: resolved %s from macOS Keychain", name)
 
 
 def _default_spawn(
@@ -8673,7 +14677,12 @@ def _default_spawn(
 
     profile_arg = normalize_profile_name(task.assignee)
 
+    receipt_only = getattr(task, '_receipt_only', False) is True
     prompt = f"work kanban task {task.id}"
+    if receipt_only:
+        prompt += (". Receipt verification only. Call kanban_complete for this original task. "
+                   "If the gate refuses, use kanban_block with the exact failure. "
+                   "No edits, git operations, new tasks, assignment or implementation.")
     env = dict(os.environ)
 
     # Inject HERMES_HOME so the worker reads the profile-scoped config.yaml
@@ -8698,6 +14707,49 @@ def _default_spawn(
         env["HERMES_TENANT"] = task.tenant
     env["HERMES_KANBAN_TASK"] = task.id
     env["HERMES_KANBAN_WORKSPACE"] = workspace
+    # Task-level hard credit budget (existing resource ledger path, no new
+    # scheduler or ledger). Persisted per task across retries; pre-spawn check
+    # refuses to spawn when the budget is already exhausted.
+    from hermes_cli.task_credit_budget import (
+        budget_state_path,
+        check_round_cap_available,
+        parse_task_credit_cap,
+        read_actual_credits,
+        read_state,
+    )
+    _credit_cap, _credit_worst = parse_task_credit_cap(task.body)
+    if _credit_cap is not None:
+        # Shared root state: L1 and L2 profiles must not split one task's
+        # cumulative cap into two independent budgets.
+        _budget_path = budget_state_path(None, task.id)
+        _state = read_state(_budget_path)
+        _actual = read_actual_credits(cwd=str(workspace), since_ts=time.time() - 86400)
+        _max_calls = int(
+            (_state or {}).get("max_calls") or (_credit_cap // _credit_worst)
+        )
+        _calls = int((_state or {}).get("calls") or 0)
+        _reserved = float((_state or {}).get("reserved") or 0.0)
+        if (
+            _calls >= _max_calls
+            or _reserved + _credit_worst > _credit_cap
+            or _actual + _credit_worst > _credit_cap
+        ):
+            raise RuntimeError("TASK_CREDIT_CAP_EXHAUSTED")
+        env["HERMES_TASK_CREDIT_CAP"] = str(_credit_cap)
+        env["HERMES_TASK_CREDIT_WORST_CASE_PER_CALL"] = str(_credit_worst)
+        env["HERMES_TASK_CREDIT_BUDGET_FILE"] = str(_budget_path)
+        env["HERMES_TASK_START_TS"] = str(time.time())
+    # A round-wide cumulative cap covers L2 paid CodeBuddy credits only.
+    # Scope the pre-spawn gate to the exact paid SKU/profile boundary
+    # (tencent-hy41-flash-paid): free L1 lanes (OpenCode/xfyun/qiniu/hy4.1-flash
+    # free) cannot consume those paid credits and must not be serialized by an
+    # exhausted paid round cap. Paid-cap enforcement remains unchanged in-worker.
+    if profile_arg == "tencent-hy41-flash-paid" and not check_round_cap_available():
+        raise RuntimeError("ROUND_CREDIT_CAP_EXHAUSTED")
+    # Prevent the task workspace from shadowing installed Hermes Python modules
+    # (agent.*, hermes_cli.*) when the worker interpreter is launched with -m
+    # or a different shim. The worker must always load the deployed runtime.
+    env["PYTHONSAFEPATH"] = "1"
     # Mark the subprocess as a worker for the gateway guard
     # (hermes_cli.worker_guard): a worker may not start or replace the
     # production gateway. The marker is inherited by every tool call the
@@ -8760,6 +14812,63 @@ def _default_spawn(
     # what the tool reads — set it explicitly here so comments are
     # attributed correctly regardless of how the child loads config.
     env["HERMES_PROFILE"] = profile_arg
+    # Dynamic resource route: the ONE ledger selects the eligible Provider /
+    # Endpoint / Credential reference / Model for this managed profile. The
+    # profile config stays a protocol socket, not a hardcoded model list.
+    _resource_route: Optional[dict] = None
+    if not task.model_override:
+        try:
+            from hermes_cli.resource_eligibility import (
+                is_managed_profile,
+                resolve_profile_route,
+            )
+
+            if is_managed_profile(profile_arg):
+                _resource_route = resolve_profile_route(profile_arg)
+                if not _resource_route.get("eligible"):
+                    raise RuntimeError(
+                        "B05_RESOURCE_NOT_ELIGIBLE:"
+                        + str(_resource_route.get("reason") or "UNKNOWN")
+                    )
+                _profile_provider, _binding_error, _preferred_model = (
+                    _validate_managed_profile_route(
+                        profile_arg, env.get("HERMES_HOME"), _resource_route,
+                    )
+                )
+                if _binding_error is not None:
+                    raise RuntimeError(_binding_error)
+                _models = list(_resource_route.get("models") or [])
+                if (
+                    _preferred_model
+                    and _preferred_model in _models
+                    and _models[0] != _preferred_model
+                ):
+                    _models = [_preferred_model] + [
+                        m for m in _models if m != _preferred_model
+                    ]
+                    _resource_route["models"] = _models
+                    _resource_route["model"] = _models[0]
+                    _resource_route["resourceId"] = (
+                        f"native:{_resource_route.get('poolId')}:{_models[0]}"
+                    )
+                _resource_route["profileProvider"] = _profile_provider
+                env["HERMES_KANBAN_RESOURCE_ROUTE"] = json.dumps(
+                    _resource_route, ensure_ascii=False, sort_keys=True,
+                )
+        except RuntimeError:
+            raise
+        except Exception as _route_exc:  # noqa: BLE001 - fail closed
+            raise RuntimeError(
+                f"B05_RESOURCE_ROUTE_UNRESOLVED:{type(_route_exc).__name__}"
+            ) from _route_exc
+
+    # Keychain-only construction credentials (Qiniu Conatus Free / Xfyun).
+    # The value is resolved from the existing macOS Keychain item in THIS
+    # process and handed to the child environment only; it is never persisted,
+    # logged or placed in argv. Missing/denied credentials abort the spawn.
+    _inject_worker_keychain_credentials(env, env.get("HERMES_HOME"))
+    if _resource_route is not None:
+        _inject_route_credential(env, _resource_route)
 
     cmd = [
         *_resolve_hermes_argv(),
@@ -8775,13 +14884,16 @@ def _default_spawn(
     # accepts both forms (action='append' + comma-split), but
     # per-name pairs are easier to read in `ps` output and avoid any
     # quoting ambiguity if a skill name ever contains unusual chars.
-    if task.skills:
+    if task.skills and not receipt_only:
         for sk in task.skills:
             if sk:
                 cmd.extend(["--skills", sk])
-    if task.model_override:
-        cmd.extend(["-m", task.model_override])
-    worker_toolsets = _resolve_worker_cli_toolsets(env.get("HERMES_HOME"))
+    _spawn_model = task.model_override or (
+        _resource_route.get("model") if _resource_route else None
+    )
+    if _spawn_model:
+        cmd.extend(["-m", _spawn_model])
+    worker_toolsets = ["kanban"] if receipt_only else _resolve_worker_cli_toolsets(env.get("HERMES_HOME"))
     if worker_toolsets:
         cmd.extend(["--toolsets", ",".join(worker_toolsets)])
     cmd.extend([
@@ -8888,6 +15000,29 @@ def run_daemon(
 # Worker context builder (what a spawned worker sees)
 # ---------------------------------------------------------------------------
 
+def _prior_repair_hint(conn, task):
+    """Only the most recent completed attempt under the unchanged contract."""
+    try:
+        from hermes_cli.kanban_delivery import repair_hint
+        event = conn.execute(
+            """SELECT e.payload FROM task_events e
+               JOIN task_runs r ON r.task_id=e.task_id AND r.id=e.run_id
+               WHERE e.task_id=? AND e.kind='completion_blocked_acceptance'
+                 AND r.id=(SELECT MAX(id) FROM task_runs WHERE task_id=e.task_id AND ended_at IS NOT NULL)
+                 AND r.outcome IN ('blocked','failed','crashed')
+                 AND NOT EXISTS (SELECT 1 FROM task_events x WHERE x.task_id=e.task_id
+                   AND x.id>e.id AND x.kind IN ('contract_amended','completed','acceptance_passed','completion_blocked_acceptance'))
+               ORDER BY e.id DESC LIMIT 1""", (task.id,),
+        ).fetchone()
+        if event:
+            payload = json.loads(event[0])
+            if payload.get("body_sha256") == hashlib.sha256((task.body or "").encode()).hexdigest():
+                return repair_hint(payload.get("repair_targets"), task.body or "")
+    except (ImportError, AttributeError, TypeError, ValueError, sqlite3.Error):
+        pass
+    return ""
+
+
 def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
     """Return the full text a worker should read to understand its task.
 
@@ -8949,6 +15084,24 @@ def build_worker_context(conn: sqlite3.Connection, task_id: str) -> str:
         lines.append("## Body")
         lines.append(_cap(task.body, _CTX_MAX_BODY_BYTES))
         lines.append("")
+
+    if task.current_run_id:
+        handoff = _publication_handoff(conn, task.id, task.current_run_id)
+        if handoff.get('main_delivery_verified') is True:
+            # Do not include unrelated repair prompts, old work orders or
+            # previous attempts in a receipt-only context.
+            return (f"Task {task.id}, Run {task.current_run_id}. Receipt verification only. "
+                    f"Original commit {handoff['head']}, MAIN {handoff.get('published_head', handoff['head'])}. "
+                    "Use kanban_complete now. The native verifier runs the original PASS. "
+                    "If refused, kanban_block with the exact reason. Never edit, publish or delegate.")
+        if handoff:
+            lines.extend(["Resume the existing unpublished commit at HEAD. Check current main and prior "
+                          "publication evidence first. Preserve work, rerun the original PASS, and use "
+                          "the authorized publication path. Do not repeat implementation.", ""])
+
+    focus = _prior_repair_hint(conn, task)
+    if focus:
+        lines.extend([focus, ""])
 
     # Attachments — files uploaded to this task (PDFs, source docs,
     # images). Surface the absolute on-disk path so the worker, which has
@@ -9141,7 +15294,20 @@ def board_stats(conn: sqlite3.Connection) -> dict:
         if oldest_row and oldest_row["ts"] is not None else None
     )
 
+    # Additive only. Unknown and unclassified events stay separate.
+    blocked = {}
+    for event in conn.execute(
+        "SELECT e.payload FROM tasks t LEFT JOIN task_events e ON e.id=("
+        "SELECT max(x.id) FROM task_events x WHERE x.task_id=t.id AND x.kind IN "
+        "('exception_classified','publish_deferred','blocked','unblocked','claimed')) "
+        "WHERE t.status='blocked'"
+    ):
+        payload = _contract_event_payload(event)
+        category = payload.get('class') if isinstance(payload, dict) else None
+        key = category if isinstance(category, str) and category else "UNCLASSIFIED"
+        blocked[key] = blocked.get(key, 0) + 1
     return {
+        "blocked_by_class": blocked,
         "by_status": by_status,
         "by_assignee": by_assignee,
         "oldest_ready_age_seconds": oldest_ready_age,
@@ -9424,7 +15590,7 @@ def gc_events(
     cutoff = int(time.time()) - int(older_than_seconds)
     with write_txn(conn):
         cur = conn.execute(
-            "DELETE FROM task_events WHERE created_at < ? AND task_id IN "
+            "DELETE FROM task_events WHERE created_at < ? AND kind != 'contract_amended' AND task_id IN "
             "(SELECT id FROM tasks WHERE status IN ('done', 'archived'))",
             (cutoff,),
         )
@@ -9619,6 +15785,650 @@ def get_run(conn: sqlite3.Connection, run_id: int) -> Optional[Run]:
         "SELECT * FROM task_runs WHERE id = ?", (int(run_id),),
     ).fetchone()
     return Run.from_row(row) if row else None
+
+
+def get_run_identity(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: Optional[int] = None,
+) -> Optional[dict]:
+    """Return the durable run-identity record for one run of ``task_id``.
+
+    Native run identity (AROVA #590) readback: maps a task + run to the
+    ``{"run_identity": {...}}`` metadata seeded at claim time and extended
+    by :func:`bind_run_identity`. When ``run_id`` is omitted the most
+    recent run is used. Returns ``None`` when the task has no runs or no
+    identity record yet.
+    """
+    if run_id is None:
+        row = conn.execute(
+            "SELECT id FROM task_runs WHERE task_id = ? "
+            "ORDER BY started_at DESC, id DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
+        if not row:
+            return None
+        run_id = int(row["id"])
+    row = conn.execute(
+        "SELECT metadata FROM task_runs WHERE id = ? AND task_id = ?",
+        (int(run_id), task_id),
+    ).fetchone()
+    if not row or not row["metadata"]:
+        return None
+    try:
+        meta = json.loads(row["metadata"])
+    except Exception:
+        return None
+    return meta.get("run_identity") if isinstance(meta, dict) else None
+
+
+def bind_run_identity(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: Optional[int] = None,
+    actual: Optional[dict] = None,
+    source: Optional[str] = None,
+    evidence_digest: Optional[str] = None,
+    observed_at: Optional[int] = None,
+) -> Optional[dict]:
+    """Bind real execution evidence onto a run's identity record.
+
+    Native run identity (AROVA #590): the claim-time record carries
+    ``selected`` (configuration facts known up front) and ``actual``
+    starting UNKNOWN. Once the worker's real session / model / provider /
+    channel / resource evidence lands, call this to merge it into
+    ``actual`` WITHOUT guessing — fields absent from ``actual`` stay
+    UNKNOWN.
+
+    The write is scoped to the exact ``task_id`` + ``run_id`` pair, and
+    preserves every other key already stored in the run metadata (identity
+    evidence is merged, never clobbered). A late/stale bind for a prior run
+    can only touch that prior run; it can never overwrite a newer run.
+    """
+    if not isinstance(task_id, str) or not task_id.strip():
+        return None
+    if run_id is None or isinstance(run_id, bool):
+        return None
+    try:
+        rid = int(run_id)
+    except (TypeError, ValueError):
+        return None
+    if rid <= 0:
+        return None
+    if actual is not None and not isinstance(actual, dict):
+        return None
+    row = conn.execute(
+        "SELECT metadata FROM task_runs WHERE id = ? AND task_id = ?",
+        (rid, task_id),
+    ).fetchone()
+    if not row or not row["metadata"]:
+        return None
+    try:
+        meta = json.loads(row["metadata"])
+    except Exception:
+        return None
+    if not isinstance(meta, dict):
+        return None
+    identity = meta.get("run_identity")
+    if not isinstance(identity, dict):
+        return None
+    if identity.get("task_id") not in (None, task_id):
+        return None
+    if identity.get("run_id") not in (None, rid):
+        return None
+    identity = dict(identity)
+    merged_actual = dict(identity.get("actual") or {})
+    for key, value in (actual or {}).items():
+        if value is not None:
+            merged_actual[str(key)] = value
+    identity["actual"] = merged_actual
+    if source:
+        identity["last_bind_source"] = source
+    if evidence_digest:
+        identity["evidence_digest"] = evidence_digest
+    if observed_at is not None:
+        identity["observed_at"] = observed_at
+    meta = dict(meta)
+    meta["run_identity"] = identity
+    conn.execute(
+        "UPDATE task_runs SET metadata = ? WHERE id = ? AND task_id = ?",
+        (json.dumps(meta, ensure_ascii=False), rid, task_id),
+    )
+    return identity
+
+
+def _ledger_quota_pool_for_resource(resource_id: str) -> Optional[str]:
+    """Resolve one exact resource id to its unique quota pool in the ledger."""
+    try:
+        ledger = json.loads(_ledger_path().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    pools = ledger.get("pools") if isinstance(ledger, dict) else None
+    if not isinstance(pools, list):
+        return None
+    matches = [
+        pool for pool in pools
+        if isinstance(pool, dict) and resource_id in _b05_pool_resource_ids(pool)
+    ]
+    if len(matches) != 1:
+        return None
+    pool_id = matches[0].get("id")
+    return str(pool_id) if pool_id else None
+
+
+def bind_run_resource(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: Optional[int] = None,
+    resource_id: str,
+    quota_pool_id: Optional[str] = None,
+    provider: Optional[str] = None,
+    model: Optional[str] = None,
+    profile: Optional[str] = None,
+    session_id: Optional[str] = None,
+    endpoint: Optional[str] = None,
+    sku: Optional[str] = None,
+    channel: Optional[str] = None,
+    billing_policy: Optional[str] = None,
+    identity_source: str = "OWNER_NATIVE_BIND_RESOURCE",
+    evidence_digest: Optional[str] = None,
+    receipt_digest: Optional[str] = None,
+    extra_actual: Optional[dict] = None,
+    observed_at: Optional[int] = None,
+) -> dict:
+    """Bind the resource identity that actually served one exact Run.
+
+    Native ``hermes kanban bind-resource`` write path. It targets exactly one
+    ``task_id`` + ``run_id`` pair (resolved once, never "whatever is latest"
+    afterwards), merges into ``task_runs.metadata.run_identity.actual`` through
+    :func:`bind_run_identity`, and appends an auditable ``resource_bound``
+    event. Missing run-identity metadata is seeded from the task row first, so
+    an older Run can still be repaired; a bind can never move to another Run.
+
+    ``quota_pool_id`` is resolved from the Owner resource ledger when omitted,
+    and a caller-supplied value must agree with the ledger. Secrets never pass
+    through this API.
+    """
+    if not isinstance(task_id, str) or not task_id.strip():
+        raise ValueError("bind-resource requires a task id")
+    exact_resource = resource_id.strip() if isinstance(resource_id, str) else ""
+    if not exact_resource:
+        raise ValueError("bind-resource requires a resource id")
+    task = get_task(conn, task_id)
+    if task is None:
+        raise ValueError(f"no such task: {task_id}")
+    if run_id is None:
+        run_id = task.current_run_id
+        if run_id is None:
+            row = conn.execute(
+                "SELECT id FROM task_runs WHERE task_id = ? "
+                "ORDER BY started_at DESC, id DESC LIMIT 1",
+                (task_id,),
+            ).fetchone()
+            run_id = int(row["id"]) if row else None
+    if run_id is None:
+        raise ValueError(f"task {task_id} has no run to bind")
+    if isinstance(run_id, bool):
+        raise ValueError("run id must be an integer")
+    try:
+        rid = int(run_id)
+    except (TypeError, ValueError) as exc:
+        raise ValueError("run id must be an integer") from exc
+    run = get_run(conn, rid)
+    if run is None or run.task_id != task_id:
+        raise ValueError(f"run {rid} does not belong to task {task_id}")
+    run_profile = (run.profile or task.assignee or "").strip() or None
+    if profile is not None:
+        wanted_profile = str(profile).strip()
+        if run_profile and wanted_profile != run_profile:
+            raise ValueError(
+                f"profile {wanted_profile!r} does not match run {rid} "
+                f"profile {run_profile!r}"
+            )
+        profile = wanted_profile
+    else:
+        profile = run_profile
+    ledger_pool = _ledger_quota_pool_for_resource(exact_resource)
+    if quota_pool_id is None:
+        quota_pool_id = ledger_pool
+    else:
+        quota_pool_id = str(quota_pool_id).strip()
+        if ledger_pool and quota_pool_id != ledger_pool:
+            raise ValueError(
+                f"quota pool {quota_pool_id!r} conflicts with ledger mapping "
+                f"{ledger_pool!r} for {exact_resource}"
+            )
+    if not quota_pool_id:
+        raise ValueError(
+            f"quota pool unknown for resource {exact_resource!r}; "
+            "pass --quota-pool"
+        )
+    actual: dict[str, Any] = dict(extra_actual or {})
+    actual["resource"] = exact_resource
+    actual["resourceId"] = exact_resource
+    actual["quotaPoolId"] = quota_pool_id
+    if provider:
+        actual["provider"] = provider
+    if model:
+        actual["model"] = model
+        actual.setdefault("observed_model", model)
+    if sku or model:
+        actual["sku"] = sku or model
+    if profile:
+        actual["profile"] = profile
+    if session_id:
+        actual["session_id"] = session_id
+    if endpoint:
+        actual["endpoint"] = endpoint
+    if channel or provider:
+        actual["channel"] = channel or provider
+    if billing_policy:
+        actual["billingPolicy"] = billing_policy
+    if identity_source:
+        actual["identitySource"] = identity_source
+    if evidence_digest:
+        actual["evidenceDigest"] = evidence_digest
+    if receipt_digest:
+        actual["receiptDigest"] = receipt_digest
+
+    row = conn.execute(
+        "SELECT metadata FROM task_runs WHERE id = ? AND task_id = ?",
+        (rid, task_id),
+    ).fetchone()
+    if row is None:
+        raise ValueError(f"run {rid} does not belong to task {task_id}")
+    try:
+        meta = json.loads(row["metadata"]) if row["metadata"] else {}
+    except Exception as exc:
+        raise ValueError(f"run {rid} metadata is not valid JSON") from exc
+    if not isinstance(meta, dict):
+        raise ValueError(f"run {rid} metadata is not a JSON object")
+    identity = meta.get("run_identity")
+    if not isinstance(identity, dict):
+        # Older Run predating claim-time identity seeding: repair in place,
+        # scoped to this exact row and never moved to a newer Run.
+        identity = {
+            "worker": profile,
+            "profile": profile,
+            "run_id": rid,
+            "task_id": task_id,
+            "selected": {
+                "model": task.model_override,
+                "session_id": task.session_id,
+            },
+            "actual": {
+                "session_id": "UNKNOWN",
+                "model": "UNKNOWN",
+                "provider": "UNKNOWN",
+                "channel": "UNKNOWN",
+                "resource": "UNKNOWN",
+            },
+        }
+        meta = dict(meta)
+        meta["run_identity"] = identity
+        conn.execute(
+            "UPDATE task_runs SET metadata = ? WHERE id = ? AND task_id = ?",
+            (json.dumps(meta, ensure_ascii=False), rid, task_id),
+        )
+    elif identity.get("task_id") not in (None, task_id) or identity.get(
+        "run_id"
+    ) not in (None, rid):
+        raise ValueError(f"run {rid} identity record belongs to another task/run")
+    now = int(time.time()) if observed_at is None else int(observed_at)
+    bound = bind_run_identity(
+        conn,
+        task_id,
+        run_id=rid,
+        actual=actual,
+        source=identity_source,
+        evidence_digest=evidence_digest,
+        observed_at=now,
+    )
+    if bound is None:
+        raise ValueError(f"could not bind run {rid} of task {task_id}")
+    payload: dict[str, Any] = {
+        "run_id": rid,
+        "resourceId": exact_resource,
+        "quotaPoolId": quota_pool_id,
+        "source": identity_source,
+    }
+    for key, value in (
+        ("provider", provider),
+        ("model", model),
+        ("profile", profile),
+        ("billingPolicy", billing_policy),
+    ):
+        if value:
+            payload[key] = value
+    _append_event(conn, task_id, "resource_bound", payload, run_id=rid)
+    return bound
+
+
+# Model-attestation vocabulary (AROVA #590 live projection v2). Only an
+# attested identity may be presented as the actual model; an ACP/client
+# session export names a client-requested model, not a provider-signed one.
+MODEL_ATTESTATION_UNATTESTED = "UNATTESTED"
+MODEL_ATTESTATION_SESSION_EXPORT = "SESSION_EXPORT"
+
+
+def _b05_profile_state_db_path(profile: str):
+    """Resolve the profile's ONE state.db; 0 or 2+ candidates is UNKNOWN.
+
+    A read never guesses between two candidate files: an ambiguous profile
+    export would attribute one profile's session to another.
+    """
+    if not isinstance(profile, str) or not re.fullmatch(
+        r"[A-Za-z0-9][A-Za-z0-9._-]{0,79}", profile
+    ):
+        return None
+    home = os.environ.get("HERMES_HOME") or str(Path.home() / ".hermes")
+    root = Path(home)
+    candidates = [root / "profiles" / profile / "state.db"]
+    if root.name == profile:
+        candidates.insert(0, root / "state.db")
+    existing = []
+    seen = set()
+    for candidate in candidates:
+        try:
+            real = candidate.resolve()
+        except OSError:
+            continue
+        if real in seen or not candidate.is_file():
+            continue
+        seen.add(real)
+        existing.append(candidate)
+    return existing[0] if len(existing) == 1 else None
+
+
+def _b05_unique_ledger_pool_for_profile(profile: str) -> Optional[dict]:
+    """Exactly ONE owner-ledger pool lists this profile, else None.
+
+    This is the only accepted source of a native resource id. A similar pool
+    name, a SKU candidate or a provider label is never an identity
+    substitute; two matching pools are ambiguous and stay UNKNOWN.
+    """
+    try:
+        ledger = json.loads(_ledger_path().read_text(encoding="utf-8"))
+    except Exception:
+        return None
+    pools = ledger.get("pools") if isinstance(ledger, dict) else None
+    if not isinstance(pools, list):
+        return None
+    matches = []
+    ids = set()
+    for pool in pools:
+        if not isinstance(pool, dict):
+            continue
+        profiles = pool.get("profiles")
+        if not isinstance(profiles, list) or profile not in profiles:
+            continue
+        pool_id = pool.get("id")
+        if not isinstance(pool_id, str) or not pool_id.strip() or pool_id in ids:
+            return None
+        ids.add(pool_id)
+        matches.append(pool)
+    return matches[0] if len(matches) == 1 else None
+
+
+def _b05_native_resource_id(profile: str, *, attested_sku: Optional[str] = None):
+    """(resourceId, pool): UNKNOWN unless pool/profile (and SKU) are exact.
+
+    The board's resource row id is ``native:<pool id>:<sku>``. The pool id is
+    exact from the ledger; the SKU is usable when that ONE pool lists exactly
+    one, OR when a trusted (non-ACP, attested) session export names exactly
+    one of the pool's declared SKUs. An UNATTESTED ACP client model is never
+    permitted to select a SKU — that would infer identity from a candidate.
+    """
+    pool = _b05_unique_ledger_pool_for_profile(profile)
+    if pool is None:
+        return "UNKNOWN", None
+    pool_id = str(pool.get("id")).strip()
+    skus = {
+        sku.strip()
+        for sku in (pool.get("skus") or [])
+        if isinstance(sku, str) and sku.strip()
+    }
+    if len(skus) == 1:
+        return f"native:{pool_id}:{next(iter(skus))}", pool
+    exact_sku = _js_trim(attested_sku) if attested_sku else ""
+    if exact_sku and exact_sku in skus:
+        return f"native:{pool_id}:{exact_sku}", pool
+    return "UNKNOWN", pool
+
+
+def _b05_read_session_export(profile: str, session_id: str):
+    """Read ONLY the whitelist columns of ONE session row.
+
+    No transcript, no message content, no credential and no other session
+    column is selected. The profile must resolve to exactly one state.db.
+    """
+    if not isinstance(session_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-]{8,100}", session_id
+    ):
+        return None
+    state_db = _b05_profile_state_db_path(profile)
+    if state_db is None:
+        return None
+    try:
+        pconn = sqlite3.connect(
+            f"file:{state_db}?mode=ro", uri=True, timeout=5
+        )
+        pconn.row_factory = sqlite3.Row
+        try:
+            columns = {
+                row["name"]
+                for row in pconn.execute("PRAGMA table_info(sessions)")
+            }
+            wanted = [
+                name for name in
+                ("id", "model", "billing_provider", "billing_base_url")
+                if name in columns
+            ]
+            if "id" not in wanted:
+                return None
+            rows = pconn.execute(
+                f"SELECT {', '.join(wanted)} FROM sessions WHERE id = ?",
+                (session_id,),
+            ).fetchall()
+        finally:
+            pconn.close()
+    except Exception:
+        return None
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    model = str(row["model"] or "").strip()
+    provider = str(row["billing_provider"] or "").strip()
+    base_url = str(row["billing_base_url"] or "").strip()
+    if not model or not provider or not base_url:
+        return None
+    return {
+        "session_id": session_id,
+        "model": model[:160],
+        "provider": provider[:80],
+        "base_url": base_url[:240],
+    }
+
+
+def _b05_is_acp_client(provider: str, base_url: str) -> bool:
+    """ACP/OpenCode client records are not provider-signed identity."""
+    provider_norm = (provider or "").lower()
+    return (
+        provider_norm.split(":")[0] in {"opencode", "opencode-acp"}
+        or (base_url or "").lower().startswith(("acp://", "opencode://"))
+    )
+
+
+def _b05_observed_identity(profile: str, session_id: str) -> Optional[dict]:
+    """Observed model/attestation layering from ONE whitelisted session row.
+
+    ``observedModel`` is what the client session requested; it is display
+    evidence only. ``modelAttestation`` is UNATTESTED for ACP/client rows
+    (provider model stays UNKNOWN) and SESSION_EXPORT for a trusted profile
+    session row. ``resourceId`` comes solely from the unique exact native
+    pool/profile mapping and is UNKNOWN when that mapping is missing or
+    ambiguous.
+    """
+    session = _b05_read_session_export(profile, session_id)
+    if session is None:
+        return None
+    provider = session["provider"]
+    base_url = session["base_url"]
+    model = session["model"]
+    acp = _b05_is_acp_client(provider, base_url)
+    attestation = (
+        MODEL_ATTESTATION_UNATTESTED if acp
+        else MODEL_ATTESTATION_SESSION_EXPORT
+    )
+    # Only a trusted profile session export (attestation SESSION_EXPORT) may
+    # narrow a multi-SKU pool to one exact SKU. ACP client rows stay UNKNOWN.
+    resource_id, pool = _b05_native_resource_id(
+        profile, attested_sku=None if acp else model,
+    )
+    actual = {
+        "session_id": session_id,
+        "observedModel": model,
+        "modelAttestation": attestation,
+        # Existing consumers read ``attestation``; keep one vocabulary.
+        "attestation": attestation,
+        "provider": "UNKNOWN" if acp else provider,
+        "endpoint": base_url,
+        # Raw client labels stay visible as observed-only facts; they are
+        # never promoted into provider/model identity.
+        "observedProvider": provider,
+        "model": "UNKNOWN" if acp else model,
+        "sku": "UNKNOWN" if acp else model,
+        "channel": (
+            str(pool.get("provider"))
+            if isinstance(pool, dict) and pool.get("provider")
+            else "UNKNOWN"
+        ),
+        "resource": resource_id,
+        "resourceId": resource_id,
+        "quotaPoolId": (
+            str(pool.get("id"))
+            if isinstance(pool, dict) and pool.get("id")
+            else "UNKNOWN"
+        ),
+        "profile": profile,
+        "identitySource": (
+            "OPENCODE_ACP_SESSION_EXPORT" if acp
+            else "HERMES_PROFILE_SESSION_EXPORT"
+        ),
+        "vendorSigned": False,
+    }
+    payload = {
+        "session_id": session_id,
+        "profile": profile,
+        "model": model,
+        "billing_provider": provider,
+        "billing_base_url": base_url,
+        "modelAttestation": attestation,
+        "resourceId": resource_id,
+    }
+    digest = hashlib.sha256(
+        json.dumps(
+            payload, sort_keys=True, separators=(",", ":"), default=str
+        ).encode("utf-8")
+    ).hexdigest()
+    actual["evidenceDigest"] = digest
+    actual["observedAt"] = int(time.time())
+    return actual
+
+
+def bind_active_run_identity(
+    conn: sqlite3.Connection,
+    task_id: str,
+    *,
+    run_id: Optional[int] = None,
+    session_id: Optional[str] = None,
+    provenance: Optional[str] = None,
+) -> Optional[dict]:
+    """Bind observed identity onto a RUNNING run from trusted worker env.
+
+    The only accepted provenance is the dispatcher-injected worker
+    environment marker (``HERMES_KANBAN_TASK`` / ``HERMES_KANBAN_RUN_ID`` /
+    ``HERMES_SESSION_ID`` read by the caller from its own env). A caller
+    supplied session id without that marker is never trusted.
+    """
+    if provenance != "HERMES_KANBAN_TOOL_ENV":
+        return None
+    if not isinstance(task_id, str) or not task_id.strip():
+        return None
+    if run_id is None or isinstance(run_id, bool):
+        return None
+    try:
+        rid = int(run_id)
+    except (TypeError, ValueError):
+        return None
+    if rid <= 0:
+        return None
+    task = conn.execute(
+        "SELECT assignee FROM tasks WHERE id = ?", (task_id,),
+    ).fetchone()
+    run = conn.execute(
+        "SELECT status, profile FROM task_runs WHERE id = ? AND task_id = ?",
+        (rid, task_id),
+    ).fetchone()
+    if not task or not run or str(run["status"] or "").lower() != "running":
+        return None
+    profile = str(task["assignee"] or run["profile"] or "").strip()
+    actual = _b05_observed_identity(profile, session_id)
+    if actual is None:
+        return None
+    return bind_run_identity(
+        conn,
+        task_id,
+        run_id=rid,
+        actual=actual,
+        source=actual["identitySource"],
+        evidence_digest=actual["evidenceDigest"],
+        observed_at=actual["observedAt"],
+    )
+
+
+def _bind_run_identity_from_worker_evidence(
+    conn: sqlite3.Connection,
+    task_id: str,
+    run_id: int,
+    metadata: Optional[dict],
+) -> Optional[dict]:
+    """Bind observed identity from trusted worker completion evidence.
+
+    Trust boundary: ``worker_session_id`` + ``worker_identity_provenance``
+    are stamped by ``tools.kanban_tools._stamp_worker_session_metadata``
+    from the worker's own dispatcher-injected env; callers cannot forge the
+    session id through tool arguments. The bind reads only the whitelisted
+    session fields (see :func:`_b05_read_session_export`).
+    """
+    if not isinstance(metadata, dict):
+        return None
+    session_id = metadata.get("worker_session_id")
+    if not isinstance(session_id, str) or not re.fullmatch(
+        r"[A-Za-z0-9_-]{8,100}", session_id
+    ):
+        return None
+    if metadata.get("worker_identity_provenance") != "HERMES_KANBAN_TOOL_ENV":
+        return None
+    raw_stamp_run = metadata.get("worker_run_id")
+    if raw_stamp_run is not None:
+        try:
+            if int(raw_stamp_run) != int(run_id):
+                return None
+        except (TypeError, ValueError):
+            return None
+    return bind_active_run_identity(
+        conn,
+        task_id,
+        run_id=run_id,
+        session_id=session_id,
+        provenance="HERMES_KANBAN_TOOL_ENV",
+    )
+
+
 
 
 def latest_run(conn: sqlite3.Connection, task_id: str) -> Optional[Run]:

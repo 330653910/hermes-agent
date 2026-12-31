@@ -468,17 +468,30 @@ def _strip_historical_media(messages: List[Dict[str, Any]]) -> List[Dict[str, An
     return result if changed else messages
 
 
+def _tail_evidence_bounded(content: str) -> str:
+    """Extract bounded critical evidence from the tail of tool output.
+
+    Bounded by _MAX_CRITICAL_EVIDENCE_CHARS so failure receipts, test
+    tallies and other key evidence survive pruning without unbounded growth.
+    """
+    return extract_critical_evidence(content[-2000:] if len(content) > 2000 else content)
+
+
 def _summarize_tool_result(tool_name: str, tool_args: str, tool_content: str) -> str:
-    """Create an informative 1-line summary of a tool call + result.
+    """Create an informative summary of a tool call + result.
 
     Used during the pre-compression pruning pass to replace large tool
     outputs with a short but useful description of what the tool did,
     rather than a generic placeholder that carries zero information.
 
+    Failure / evidence-bearing outputs additionally carry a bounded tail
+    evidence excerpt (receipt codes, test tallies, error identifiers) so
+    key evidence is not silently lost when the full copy is pruned.
+
     Returns strings like::
 
-        [terminal] ran `npm test` -> exit 0, 47 lines output
-        [read_file] read config.py from line 1 (1,200 chars)
+        [terminal] ran `npm test` -> exit 1, 47 lines output + CRITICAL_TEST_RECEIPT_END-77f2c3
+        [read_file] read config.py from line 1 (3,400 chars)
         [search_files] content search for 'compress' in agent/ -> 12 matches
     """
     try:
@@ -495,8 +508,27 @@ def _summarize_tool_result(tool_name: str, tool_args: str, tool_content: str) ->
         if len(cmd) > 80:
             cmd = cmd[:77] + "..."
         exit_match = re.search(r'"exit_code"\s*:\s*(-?\d+)', content)
-        exit_code = exit_match.group(1) if exit_match else "?"
-        return f"[terminal] ran `{cmd}` -> exit {exit_code}, {line_count} lines output"
+        prose_match = None
+        if exit_match:
+            exit_code = exit_match.group(1)
+        else:
+            # Real terminal output often carries the exit code in prose
+            # ("exit_code=1") without the full JSON envelope. Fail open to
+            # a bounded prose match so failure evidence is still detectable.
+            prose_match = re.search(r'\bexit[_ ]?code\s*[:=]\s*(-?\d+)', content)
+            exit_code = prose_match.group(1) if prose_match else "?"
+        summary = f"[terminal] ran `{cmd}` -> exit {exit_code}, {line_count} lines output"
+        # Preserve bounded tail evidence for failures and evidence-bearing
+        # outputs (receipts, test tallies) — the full copy may be pruned soon.
+        failed = bool(
+            (exit_match and int(exit_match.group(1)) != 0)
+            or (prose_match and int(prose_match.group(1)) != 0)
+        )
+        if failed:
+            evidence = _tail_evidence_bounded(content)
+            if evidence:
+                summary += " + " + evidence.replace("\n", "; ")
+        return summary
 
     if tool_name == "read_file":
         path = args.get("path", "?")
@@ -590,6 +622,136 @@ def _summarize_tool_result(tool_name: str, tool_args: str, tool_content: str) ->
     return f"[{tool_name}]{first_arg} ({content_len:,} chars result)"
 
 
+__all__ = [
+    "ContextCompressor",
+    "classify_delta_evidence",
+    "derive_dedup_identity",
+    "extract_critical_evidence",
+]
+
+
+# ---------------------------------------------------------------------------
+# E1 evidence-inheritance helpers (evidence-preservation-only delta).
+#
+# The pruning pass below keeps tool results as *evidence*, so every decision
+# must be grounded in the verifiable call identity + semantic arguments +
+# content, never in call_id or a content hash alone.  These helpers are pure
+# and side-effect free so they can be unit-tested in isolation and reused by
+# both the dedup pass and the summarizer.
+# ---------------------------------------------------------------------------
+
+_CRITICAL_MARKER_RES = (
+    # Explicit receipt / evidence markers.
+    re.compile(r"\b(CRITICAL_[A-Z0-9_]{4,})\b"),
+    re.compile(r"\[[A-Z0-9_\-]*RECEIPT[A-Z0-9_\-]*\]", re.I),
+    re.compile(r"\b(RECEIPT_[A-Z0-9_\-]{4,})\b", re.I),
+    # Key-value style test/acceptance evidence.
+    re.compile(r"\b(test|tests|suite|acceptance)\s*[:=]\s*\d+/\d+\b", re.I),
+    re.compile(r"\bPASS[_\s]*\d+/\d+\b", re.I),
+    re.compile(r"\bsession_id\s*[:=]", re.I),
+    re.compile(r"\bpublish(?:ed)?_(?:ref|commit|at)\s*[:=]", re.I),
+    re.compile(r"\bsha256\s*[:=]\s*[0-9a-f]{64}\b", re.I),
+)
+
+_MAX_CRITICAL_EVIDENCE_CHARS = 400
+
+
+def _args_semantic_key(tool_args: str) -> Optional[str]:
+    """Return a canonical JSON key of the semantic arguments, or None.
+
+    Only a JSON object of arguments yields a key; unparseable or non-object
+    argument strings yield None so the caller fails closed (treats the call
+    as unknown, preserving content rather than deduping on text alone).
+    """
+    if not tool_args:
+        return None
+    try:
+        obj = json.loads(tool_args)
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(obj, dict):
+        return None
+    return json.dumps(obj, sort_keys=True, ensure_ascii=False, separators=(",", ":"))
+
+
+def derive_dedup_identity(
+    tool_name: str,
+    tool_args: str,
+    content: str,
+) -> Optional[str]:
+    """Derive the evidence-equivalence identity of a tool result.
+
+    Two results count as the same evidence ONLY when they come from the same
+    tool with the same semantic arguments AND the same content.  Content is
+    folded into the identity so an identical text produced for *different*
+    targets (different arguments) is never equivalent, and a changed result
+    for the same target is never equivalent either.  Returns None whenever
+    the identity cannot be proven from verifiable inputs — callers must then
+    preserve the content and must not dedupe.
+    """
+    key = _args_semantic_key(tool_args)
+    if key is None:
+        return None
+    if not isinstance(content, str):
+        return None
+    if len(content) < 200:
+        return None
+    return hashlib.sha256(
+        f"{tool_name}\0{key}\0{content}".encode("utf-8", errors="replace")
+    ).hexdigest()[:16]
+
+
+def classify_delta_evidence(  # noqa: N802 - stable helper name
+    old_tool: str,
+    old_args: str,
+    old_content: str,
+    new_tool: str,
+    new_args: str,
+    new_content: str,
+) -> str:
+    """Classify whether a newer tool result supersedes an older one.
+
+    Returns:
+      - "identical": same tool, same semantic arguments, same content —
+        an in-pair pure duplicate whose older copy may be dropped.
+      - "changed": same tool but different semantic arguments or different
+        content — NOT a duplicate; both copies are distinct evidence and
+        must both be preserved.
+      - "unknown": identity cannot be proven — preserve both copies.
+    """
+    old_id = derive_dedup_identity(old_tool, old_args, old_content)
+    new_id = derive_dedup_identity(new_tool, new_args, new_content)
+    if old_id is None or new_id is None:
+        return "unknown"
+    if old_id == new_id:
+        return "identical"
+    return "changed"
+
+
+def extract_critical_evidence(content: str) -> str:
+    """Extract bounded critical evidence lines from tool output.
+
+    Preserves receipt codes, test tallies, session/commit identifiers in the
+    generic fallbacks and summaries.  Caps at ``_MAX_CRITICAL_EVIDENCE_CHARS``
+    so evidence is bounded and can never grow the message budget unboundedly.
+    """
+    if not isinstance(content, str) or not content:
+        return ""
+    lines = []
+    for line in content.splitlines():
+        if any(p.search(line) for p in _CRITICAL_MARKER_RES):
+            lines.append(line.strip())
+    if not lines:
+        return ""
+    joined = "\n".join(lines)
+    if len(joined) > _MAX_CRITICAL_EVIDENCE_CHARS:
+        joined = (
+            joined[: _MAX_CRITICAL_EVIDENCE_CHARS - 32].rstrip()
+            + " ...[critical evidence truncated]"
+        )
+    return joined
+
+
 class ContextCompressor(ContextEngine):
     """Default context engine — compresses conversation context via lossy summarization.
 
@@ -623,6 +785,7 @@ class ContextCompressor(ContextEngine):
         self.last_compression_rough_tokens = 0
         self.last_rough_tokens_when_real_prompt_fit = 0
         self.awaiting_real_usage_after_compression = False
+        self._post_compaction_prompt = None
 
     def on_session_end(self, session_id: str, messages: List[Dict[str, Any]]) -> None:
         """Clear per-session compaction state at a real session boundary.
@@ -639,6 +802,8 @@ class ContextCompressor(ContextEngine):
         owning session ends.
         """
         self._previous_summary = None
+        self.awaiting_real_usage_after_compression = False
+        self._post_compaction_prompt = None
 
     def update_model(
         self,
@@ -687,6 +852,7 @@ class ContextCompressor(ContextEngine):
         self.last_rough_tokens_when_real_prompt_fit = 0
         self.last_compression_rough_tokens = 0
         self.awaiting_real_usage_after_compression = False
+        self._post_compaction_prompt = None
         self._ineffective_compression_count = 0
 
     # When the MINIMUM_CONTEXT_LENGTH floor meets/exceeds a small context
@@ -796,6 +962,7 @@ class ContextCompressor(ContextEngine):
         self.last_compression_rough_tokens = 0
         self.last_rough_tokens_when_real_prompt_fit = 0
         self.awaiting_real_usage_after_compression = False
+        self._post_compaction_prompt = None
 
         self.summary_model = summary_model_override or ""
 
@@ -834,6 +1001,19 @@ class ContextCompressor(ContextEngine):
 
     def update_from_response(self, usage: Dict[str, Any]):
         """Update tracked token usage from API response."""
+        # One real response may immediately cross the soft threshold again
+        # because the system prompt and tool schemas survive compaction.
+        # Do not move the threshold or carry the exception into another turn.
+        self._post_compaction_prompt = None
+        prompt = usage.get("prompt_tokens")
+        output = usage.get("completion_tokens")
+        if (self.awaiting_real_usage_after_compression
+                and type(prompt) is int and prompt > 0
+                and type(output) is int and output >= 0
+                and self.threshold_tokens <= prompt
+                and prompt + output < min(self.context_length * 5 // 8,
+                                          self.threshold_tokens + self.context_length // 8)):
+            self._post_compaction_prompt = prompt
         self.last_prompt_tokens = usage.get("prompt_tokens", 0)
         self.last_completion_tokens = usage.get("completion_tokens", 0)
         self.last_total_tokens = usage.get("total_tokens", self.last_prompt_tokens + self.last_completion_tokens)
@@ -885,6 +1065,12 @@ class ContextCompressor(ContextEngine):
         """
         tokens = prompt_tokens if prompt_tokens is not None else self.last_prompt_tokens
         if tokens < self.threshold_tokens:
+            return False
+        recent = getattr(self, "_post_compaction_prompt", None)
+        self._post_compaction_prompt = None  # missing subsequent usage must not extend grace
+        if (tokens == self.last_prompt_tokens == recent
+                and not self.awaiting_real_usage_after_compression
+                and tokens + self.last_completion_tokens < self.context_length * 5 // 8):
             return False
         # Anti-thrashing: back off if recent compressions were ineffective
         if self._ineffective_compression_count >= 2:
@@ -980,10 +1166,15 @@ class ContextCompressor(ContextEngine):
         else:
             prune_boundary = len(result) - protect_tail_count
 
-        # Pass 1: Deduplicate identical tool results.
-        # When the same file is read multiple times, keep only the most recent
-        # full copy and replace older duplicates with a back-reference.
-        content_hashes: dict = {}  # hash -> (index, tool_call_id)
+        # Pass 1: Deduplicate identical tool results — evidence-equivalence only.
+        # A tool result is EVIDENCE. Two results are treated as one only when
+        # they come from the same tool, with the same semantic arguments
+        # (target, parameters), and the same content. Identical text for
+        # different targets is NOT the same evidence and must both survive;
+        # a re-read with changed parameters is also distinct evidence. When
+        # the identity cannot be proven we fail closed and preserve the
+        # content rather than deduping on text alone.
+        seen_identities: dict = {}  # identity -> index of newest kept copy
         for i in range(len(result) - 1, -1, -1):
             msg = result[i]
             if msg.get("role") != "tool":
@@ -998,13 +1189,32 @@ class ContextCompressor(ContextEngine):
                 continue
             if len(content) < 200:
                 continue
-            h = hashlib.md5(content.encode("utf-8", errors="replace")).hexdigest()[:12]
-            if h in content_hashes:
-                # This is an older duplicate — replace with back-reference
+            call_id = msg.get("tool_call_id", "") or ""
+            tool_name, tool_args = call_id_to_tool.get(call_id, ("", ""))
+            identity = derive_dedup_identity(tool_name, tool_args, content)
+            if identity is None:
+                # Unknown call identity (unparseable args, missing mapping):
+                # never treat as duplicate — preserve the content.
+                continue
+            if identity in seen_identities:
+                newer_index = seen_identities[identity]
+                newer_args = call_id_to_tool.get(
+                    result[newer_index].get("tool_call_id", ""), ("", "")
+                )
+                if classify_delta_evidence(
+                    tool_name, tool_args, content,
+                    newer_args[0], newer_args[1],
+                    result[newer_index].get("content") or "",
+                ) != "identical":
+                    # Content or arguments changed since the newer copy:
+                    # this is distinct evidence, keep the full copy.
+                    continue
+                # This is an older in-pair duplicate of a more recent
+                # identical result — replace with a back-reference.
                 result[i] = {**msg, "content": "[Duplicate tool output — same content as a more recent call]"}
                 pruned += 1
             else:
-                content_hashes[h] = (i, msg.get("tool_call_id", "?"))
+                seen_identities[identity] = i
 
         # Pass 2: Replace old tool results with informative summaries
         for i in range(prune_boundary):

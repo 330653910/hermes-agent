@@ -1514,6 +1514,12 @@ class AIAgent:
 
         Ensures conversations are never lost, even on errors or early returns.
         """
+        if getattr(self, "_skip_session_persist", False):
+            # Internal forks (e.g. background review) share the parent's
+            # session_id for prompt-cache parity but must not write their
+            # transcript into the parent session store.
+            self._session_messages = messages
+            return
         self._drop_trailing_empty_response_scaffolding(messages)
         self._apply_persist_user_message_override(messages)
         self._session_messages = messages

@@ -219,6 +219,34 @@ _parallel_pool: Optional[concurrent.futures.ThreadPoolExecutor] = None
 _parallel_pool_max_workers: Optional[int] = None
 _running_job_ids: set = set()
 _running_lock = threading.Lock()
+_B05_JOB = "63412bffaf4e"
+_B05_SCRIPT = "b05-supply-with-autonomous.sh"
+_b05_planning = threading.Event()
+_b05_refill = threading.Event()
+
+
+def _b05_due_during_planning(job, pool):
+    # Called under _running_lock on the existing schedule only. Never run
+    # another planner or touch its observation marker.
+    if (job.get("id") != _B05_JOB or job.get("script") != _B05_SCRIPT
+            or not _b05_planning.is_set() or _b05_refill.is_set()):
+        return None
+    _b05_refill.set()
+
+    def refill():
+        try:
+            ok, _ = _run_job_script("b05-supply-program-only.sh")
+            if not ok:
+                logger.warning("B05 overlapping program refill failed")
+            return ok
+        finally:
+            _b05_refill.clear()
+    try:
+        return pool.submit(refill)
+    except Exception:
+        _b05_refill.clear()
+        raise
+
 
 # Sequential (env-mutating) cron jobs — workdir jobs that touch
 # process-global runtime state — must run one at a time, but must NOT block the
@@ -1700,6 +1728,8 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
     if script_path:
         prerun_script = _run_job_script(script_path)
         _ran_ok, _script_output = prerun_script
+        if job.get("id") == _B05_JOB and script_path == _B05_SCRIPT and _ran_ok:
+            _b05_planning.set()
         if _ran_ok and not _parse_wake_gate(_script_output):
             logger.info(
                 "Job '%s' (ID: %s): wakeAgent=false, skipping agent run",
@@ -1711,6 +1741,14 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 f"**Run Time:** {_hermes_now().strftime('%Y-%m-%d %H:%M:%S')}\n\n"
                 "Script gate returned `wakeAgent=false` — agent skipped.\n"
             )
+            # Persist only bounded, machine-readable supply observation lines.
+            # Never include arbitrary pre-check stdout in a silent run.
+            _supply_observation = [
+                line for line in _script_output.splitlines()
+                if re.fullmatch(r"SOS_OBSERVATION level=(CRITICAL|SOS|WARNING|NORMAL) running=[0-9]+ ready=[0-9]+ blocked=[0-9]+", line)
+            ]
+            if len(_supply_observation) == 1:
+                silent_doc += "\n## Script Output\n\n" + _supply_observation[0] + "\n"
             return True, silent_doc, SILENT_MARKER, None
 
     try:
@@ -1978,6 +2016,28 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
         fallback_model = _cfg.get("fallback_providers") or _cfg.get("fallback_model") or None
         credential_pool = None
         runtime_provider = str(runtime.get("provider") or "").strip().lower()
+        agent_type = AIAgent
+        # Unified Model Pool / Model Routes (#349/#851): the supply job
+        # consumes the ONE resource ledger through the existing eligibility
+        # decision. No vendor/provider hardcoding and no parallel selector.
+        try:
+            from agent.arova_opencode_free import cron_supply_runtime
+            alt = cron_supply_runtime(
+                job=job, runtime=runtime, cfg=_cfg,
+                resolve_runtime_provider=resolve_runtime_provider,
+                agent_type=AIAgent,
+            )
+        except RuntimeError:
+            # Applicable supply job but no eligible resource: safe wait.
+            raise
+        except Exception as _supply_exc:
+            logger.debug("Job '%s': unified supply route unavailable: %s", job_id, _supply_exc)
+            alt = None
+        if alt:
+            agent_type, runtime, model = alt
+            fallback_model = None
+            runtime_provider = None
+            logger.info("B05 supply unified resource route via %s", model)
         if runtime_provider:
             try:
                 from agent.credential_pool import load_pool
@@ -2014,7 +2074,7 @@ def run_job(job: dict) -> tuple[bool, str, str, Optional[str]]:
                 job_id, _mcp_exc,
             )
 
-        agent = AIAgent(
+        agent = agent_type(
             model=model,
             api_key=runtime.get("api_key"),
             base_url=runtime.get("base_url"),
@@ -2437,9 +2497,17 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
             """
             job_id = job["id"]
             with _running_lock:
+                if job_id == _B05_JOB and _b05_refill.is_set():
+                    return None
                 if job_id in _running_job_ids:
+                    future = (_b05_due_during_planning(job, _get_parallel_pool(_max_workers))
+                              if job_id == _B05_JOB else None)
+                    if future is not None:
+                        return future
                     logger.info("Job '%s' already running — skipping", job.get("name", job_id))
                     return None
+                if job_id == _B05_JOB:
+                    _b05_planning.clear()
                 _running_job_ids.add(job_id)
             _ctx = contextvars.copy_context()
 
@@ -2448,6 +2516,8 @@ def tick(verbose: bool = True, adapters=None, loop=None, sync: bool = True) -> i
                     return ctx.run(_process_job, j)
                 finally:
                     with _running_lock:
+                        if j["id"] == _B05_JOB:
+                            _b05_planning.clear()
                         _running_job_ids.discard(j["id"])
 
             return pool.submit(_run_and_release)
