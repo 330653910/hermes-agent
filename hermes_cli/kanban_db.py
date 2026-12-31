@@ -9891,6 +9891,13 @@ class DispatchResult:
     DB writes this tick — the lock holder is making progress on the same
     board. This is the steady-state signal that a single-writer guard is
     actively preventing two dispatchers from racing on ``kanban.db``."""
+    skipped_meta_cap: list[str] = field(default_factory=list)
+    """Meta-work task ids deferred this tick by ``kanban.meta_ratio_cap``:
+    the in-flight meta share (running + this tick's spawns) already met the
+    cap, so these candidates were left ready instead of spawned. Deliberately
+    never blocked — the task retries next tick. When ALL candidates are meta
+    the fleet idles by design: the idle slots surface the product-spec supply
+    gap instead of burning the whole chain on self-maintenance."""
 
 
 # Bounded registry of recently-reaped worker child exits, populated by the
@@ -13685,6 +13692,69 @@ def _write_domain_key(task_id: object, workspace_kind: object, workspace_path: o
         return f"path:{path}"
 
 
+# ---------------------------------------------------------------------------
+# Meta-work share cap (AROVA-META-CAP-V1, 2026-12-31)
+# ---------------------------------------------------------------------------
+# The ready queue can silently fill with construction-chain self-maintenance
+# ("meta") orders — cost research, readback audits, ledger reconciliation —
+# while genuine product specs wait, or are never written, because every
+# worker slot is busy polishing the chain itself. ``kanban.meta_ratio_cap``
+# bounds the share of in-flight workers (running + this tick's spawns) that
+# may be spent on meta work:
+#   * ``1.0`` disables the cap (every slot may be meta — old behavior);
+#   * ``0.0`` forbids meta dispatch entirely;
+#   * default ``0.5`` — chain self-repair may use at most half the fleet.
+# Classification is a deliberately dumb, transparent keyword match on the
+# task title, fail-open: a title that matches nothing is PRODUCT work and is
+# never blocked by the cap. Env ``HERMES_KANBAN_META_RATIO_CAP`` and config
+# ``kanban.meta_ratio_cap`` let the operator retune without a code change.
+META_TITLE_KEYWORDS: tuple[str, ...] = (
+    "research", "audit", "rereview", "independent-review", "cost",
+    "kanban", "governance", "dispatch", "ledger", "readback",
+    "telemetry", "schema", "gateway", "dispatcher", "runtime-port",
+    "reconcil", "amend", "supply", "capacity", "resource",
+    "continuation", "successor", "recovery", "unblock", "policy",
+    "projection", "entitlement", "qualification", "parity",
+    "acceptance", "handoff", "verify", "attribution",
+)
+
+DEFAULT_META_RATIO_CAP = 0.5
+
+
+def is_meta_work_title(title: object) -> bool:
+    """Return True when the title looks like construction-chain meta work.
+
+    Deliberately naive lowercase substring matching: transparent, cheap and
+    testable. ``None``/empty titles classify as product (fail-open)."""
+    if not title:
+        return False
+    lowered = str(title).lower()
+    return any(keyword in lowered for keyword in META_TITLE_KEYWORDS)
+
+
+def meta_ratio_cap() -> float:
+    """Resolve the meta-work share cap, clamped to ``[0.0, 1.0]``.
+
+    Resolution order: env ``HERMES_KANBAN_META_RATIO_CAP`` wins, then
+    config ``kanban.meta_ratio_cap``, then ``DEFAULT_META_RATIO_CAP``.
+    Unparseable values fall back to the default rather than crashing a
+    dispatch tick."""
+    raw = os.environ.get("HERMES_KANBAN_META_RATIO_CAP", "").strip()
+    if not raw:
+        try:
+            from hermes_cli.config import load_config
+            raw = str(
+                ((load_config() or {}).get("kanban") or {}).get("meta_ratio_cap") or ""
+            ).strip()
+        except Exception:
+            raw = ""
+    try:
+        cap = float(raw)
+    except (TypeError, ValueError):
+        cap = DEFAULT_META_RATIO_CAP
+    return min(1.0, max(0.0, cap))
+
+
 def dispatch_once(
     conn: sqlite3.Connection,
     *,
@@ -13886,10 +13956,28 @@ def _dispatch_once_locked(
         if first_start_only else ""
     )
     ready_rows = conn.execute(
-        "SELECT id, assignee, model_override, workspace_kind, workspace_path FROM tasks "
+        "SELECT id, assignee, model_override, title, workspace_kind, workspace_path FROM tasks "
         "WHERE status = 'ready' AND claim_lock IS NULL "
         + first_filter + "ORDER BY priority DESC, created_at ASC"
     ).fetchall()
+    # Meta-work share cap (AROVA-META-CAP-V1): when the cap is active, count
+    # how many of the currently running workers are on meta work so the
+    # per-candidate check below can bound the share across the whole fleet.
+    _meta_share_cap = meta_ratio_cap()
+    _meta_cap_active = _meta_share_cap < 1.0 and max_spawn is not None
+    _running_total_count = 0
+    _running_meta_count = 0
+    if _meta_cap_active:
+        _running_titles = conn.execute(
+            "SELECT title FROM tasks WHERE status = 'running'"
+        ).fetchall()
+        _running_total_count = len(_running_titles)
+        _running_meta_count = sum(
+            1 for _rrow in _running_titles
+            if is_meta_work_title(_rrow["title"])
+        )
+    _spawned_total = 0
+    _spawned_meta = 0
     # Honour kanban.max_in_progress: if the board already has enough running
     # tasks, skip spawning this tick so slow workers (local LLMs,
     # resource-constrained hosts) can finish what they have before more tasks
@@ -14008,6 +14096,24 @@ def _dispatch_once_locked(
     for row in ready_rows:
         if max_spawn is not None and running_count + spawned >= max_spawn:
             break
+        # Meta-work share cap (AROVA-META-CAP-V1): admit a meta candidate
+        # only while the in-flight meta count stays under
+        # ``max(1, round(cap * in-flight total))`` — an idle fleet may keep
+        # exactly one meta worker alive so the chain stays minimally
+        # repairable, but it can never regrow to a fully self-consuming
+        # fleet. ``cap == 0.0`` forbids meta outright. Product candidates
+        # are never touched by this gate (fail-open classification).
+        if _meta_cap_active and is_meta_work_title(row["title"]):
+            if _meta_share_cap <= 0.0:
+                result.skipped_meta_cap.append(row["id"])
+                continue
+            _inflight_total = _running_total_count + _spawned_total
+            _inflight_meta = _running_meta_count + _spawned_meta
+            if _inflight_meta >= max(
+                1, round(_meta_share_cap * _inflight_total)
+            ):
+                result.skipped_meta_cap.append(row["id"])
+                continue
         # Gate before any pool choice. Claim still repeats the checks inside
         # its transaction. A publication proof is consumed only by claim.
         if _dispatch_excluded(row["id"]):
@@ -14281,6 +14387,9 @@ def _dispatch_once_locked(
             continue
         if dry_run:
             result.spawned.append((row["id"], row_assignee, ""))
+            _spawned_total += 1
+            if is_meta_work_title(row["title"]):
+                _spawned_meta += 1
             if _row_write_domain:
                 _active_write_domains.add(_row_write_domain)
             # Increment per-profile counter even in dry_run so the cap
@@ -14346,6 +14455,9 @@ def _dispatch_once_locked(
             # complete_task).
             result.spawned.append((claimed.id, claimed.assignee or "", str(workspace)))
             spawned += 1
+            _spawned_total += 1
+            if is_meta_work_title(claimed.title):
+                _spawned_meta += 1
             # Track the new in-flight count for this profile so later
             # iterations in this same tick respect the per-profile cap
             # (#21582). Subsequent ticks re-query from the DB.
